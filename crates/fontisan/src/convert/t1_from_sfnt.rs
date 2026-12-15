@@ -602,8 +602,7 @@ mod vvwidth_dump {
         );
 
         let mut out = std::collections::BTreeMap::new();
-        for gid in 0..cff.charstrings.len() {
-            let cs = &cff.charstrings[gid];
+        for (gid, cs) in cff.charstrings.iter().enumerate() {
             let mut ops = parse_charstring(cs);
             apply_scale(&mut ops, scale.0, scale.1);
             let width = extract_width(&ops, default);
