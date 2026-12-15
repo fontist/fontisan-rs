@@ -34,6 +34,7 @@ enum OpName {
     Hlineto,
     Vlineto,
     Rrcurveto,
+    Vvcurveto,
     Hhcurveto,
     Hvcurveto,
     Vhcurveto,
@@ -77,6 +78,7 @@ fn name_of(op: u32) -> OpName {
         6 => OpName::Hlineto,
         7 => OpName::Vlineto,
         8 => OpName::Rrcurveto,
+        26 => OpName::Vvcurveto,
         27 => OpName::Hhcurveto,
         31 => OpName::Hvcurveto,
         30 => OpName::Vhcurveto,
@@ -195,6 +197,8 @@ fn extract_width(ops: &[Op], default_width: i64) -> i64 {
                 | OpName::Vmoveto
                 | OpName::Rcurveline
                 | OpName::Rrcurveto
+                | OpName::Vvcurveto
+                | OpName::Hhcurveto
         )
     }) else {
         return default_width;
@@ -338,7 +342,7 @@ fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
                 out.push(subr_op_code(op.name));
                 first_move = false;
             }
-            OpName::Hintmask | OpName::Other => {
+            OpName::Hintmask | OpName::Vvcurveto | OpName::Other => {
                 first_move = false;
             }
         }
@@ -558,3 +562,94 @@ const WEIGHT_NAMES: [&str; 9] = [
     "ExtraBold",
     "Black",
 ];
+
+#[cfg(test)]
+mod vvwidth_dump {
+    //! Dumps the per-glyph Type 1 charstrings for a fixture OTF, mirroring
+    //! convert_cff's pipeline, for a byte-diff against the Ruby converter's
+    //! output (fontist/fontisan corpus fixtures).
+    use super::*;
+    use crate::sfnt::tables::{Head, Name, Post};
+
+    #[test]
+    fn dump_source_sans3_charstrings() {
+        let Some(path) = std::env::var_os("FONTISAN_T1_OTF") else {
+            return; // fixture not provided
+        };
+        let input = std::fs::read(&path).expect("read fixture");
+        let tag = |t: &[u8]| find_table(&input, t).map(|(start, len)| &input[start..start + len]);
+        let cff_data = tag(b"CFF ").expect("CFF table");
+        let cff = crate::cffread::parse(cff_data).expect("parse CFF");
+        let name = tag(b"name").and_then(|d| Name::parse(d).ok());
+        let post = tag(b"post").and_then(|d| Post::parse(d).ok());
+        let head = tag(b"head").and_then(|d| Head::parse(d).ok());
+
+        let upm = i64::from(head.as_ref().map_or(0, |h| h.units_per_em));
+        let scale = if upm > 0 {
+            (rational_round(1000, upm), upm)
+        } else {
+            (1, 1)
+        };
+        let default = rational_round(
+            cff.private_ops
+                .iter()
+                .find(|(o, _)| *o == 20)
+                .and_then(|(_, v)| v.first())
+                .copied()
+                .unwrap_or(0)
+                * scale.0,
+            scale.1,
+        );
+
+        let mut out = std::collections::BTreeMap::new();
+        for (gid, cs) in cff.charstrings.iter().enumerate() {
+            let mut ops = parse_charstring(cs);
+            apply_scale(&mut ops, scale.0, scale.1);
+            let width = extract_width(&ops, default);
+            let bytes = convert_operations(&ops, width);
+            out.insert(format!("glyph{gid}"), bytes);
+        }
+        let _ = (name, post);
+        let dump: Vec<String> = out
+            .iter()
+            .map(|(name, bytes)| format!("{name} {}", bytes.len()))
+            .collect();
+        std::fs::write(
+            std::env::var("FONTISAN_T1_DUMP")
+                .unwrap_or_else(|_| "/tmp/t1-parity/rust-charstrings.txt".into()),
+            dump.join("\n"),
+        )
+        .expect("write dump");
+        // also the raw bytes, concatenated in the same order
+        let all: Vec<u8> = out.values().flatten().copied().collect();
+        std::fs::write(
+            std::env::var("FONTISAN_T1_RAW")
+                .unwrap_or_else(|_| "/tmp/t1-parity/rust-raw.bin".into()),
+            all,
+        )
+        .expect("write raw");
+    }
+
+    fn find_table(data: &[u8], tag: &[u8]) -> Option<(usize, usize)> {
+        let num = u16::from_be_bytes([data[4], data[5]]) as usize;
+        for i in 0..num {
+            let off = 12 + i * 16;
+            if &data[off..off + 4] == tag {
+                let start = u32::from_be_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                ]) as usize;
+                let len = u32::from_be_bytes([
+                    data[off + 12],
+                    data[off + 13],
+                    data[off + 14],
+                    data[off + 15],
+                ]) as usize;
+                return Some((start, len));
+            }
+        }
+        None
+    }
+}
