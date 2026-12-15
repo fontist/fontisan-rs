@@ -17,7 +17,26 @@ const ENDCHAR: u8 = 14;
 #[derive(Clone, Debug)]
 struct Op {
     name: OpName,
-    operands: Vec<i64>,
+    operands: Vec<Num>,
+}
+
+/// A Type 2 operand as Ruby's CharStringParser yields it: integers stay
+/// integers, 16.16 fixed-point values (the 255 escape) are Floats until
+/// `encode_number` rounds them.
+#[derive(Clone, Copy, Debug)]
+enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    /// Ruby's `encode_number` prelude: `num.round unless num.is_a?(Integer)`.
+    fn rounded(self) -> i64 {
+        match self {
+            Num::Int(v) => v,
+            Num::Float(f) => f.round() as i64,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +89,7 @@ fn name_of(op: u32) -> OpName {
         1 => OpName::Hstem,
         3 => OpName::Vstem,
         18 => OpName::Hstemhm,
+        23 => OpName::Vstemhm,
         19 | 20 => OpName::Hintmask,
         21 => OpName::Rmoveto,
         22 => OpName::Hmoveto,
@@ -93,10 +113,11 @@ fn name_of(op: u32) -> OpName {
 
 /// The Type 2 charstring walk (Ruby's `CharStringParser#parse`): operands
 /// accumulate until an operator byte; stems count as they arrive; hintmask
-/// consumes `(stems + 7) / 8` mask bytes.
-fn parse_charstring(data: &[u8]) -> Vec<Op> {
+/// consumes `(stems + 7) / 8` mask bytes. A truncated operand is the
+/// `CorruptedTableError` Ruby raises, message and all.
+fn parse_charstring(data: &[u8]) -> Result<Vec<Op>, String> {
     let mut ops = Vec::new();
-    let mut operands: Vec<i64> = Vec::new();
+    let mut operands: Vec<Num> = Vec::new();
     let mut stems: usize = 0;
     let mut i = 0usize;
     while i < data.len() {
@@ -105,7 +126,7 @@ fn parse_charstring(data: &[u8]) -> Vec<Op> {
         if b0 <= 31 && b0 != 28 {
             let name = if b0 == 12 {
                 if data.get(i).is_none() {
-                    break;
+                    return Err(parse_error("Unexpected end of CharString"));
                 }
                 i += 1;
                 // Escape operators are outside the converter's vocabulary;
@@ -129,36 +150,62 @@ fn parse_charstring(data: &[u8]) -> Vec<Op> {
                 operands: std::mem::take(&mut operands),
             });
         } else {
-            let Some((value, consumed)) = read_number(&data[i.saturating_sub(1)..]) else {
-                break;
-            };
+            let (value, consumed) =
+                read_number(&data[i.saturating_sub(1)..]).map_err(|e| parse_error(&e))?;
             operands.push(value);
             i += consumed - 1;
         }
     }
-    ops
+    Ok(ops)
+}
+
+fn parse_error(detail: &str) -> String {
+    format!("Failed to parse CharString: {detail}")
 }
 
 /// CFF number encodings (byte offsets relative to the first byte).
-fn read_number(data: &[u8]) -> Option<(i64, usize)> {
-    match data.first()? {
-        28 if data.len() >= 3 => Some((i16::from_be_bytes([data[1], data[2]]) as i64, 3)),
-        29 if data.len() >= 5 => Some((
-            i32::from_be_bytes([data[1], data[2], data[3], data[4]]) as i64,
-            5,
-        )),
-        32..=246 => Some((i64::from(data[0]) - 139, 1)),
-        247..=250 if data.len() >= 2 => {
-            Some((i64::from(data[0] - 247) * 256 + i64::from(data[1]) + 108, 2))
+fn read_number(data: &[u8]) -> Result<(Num, usize), String> {
+    let b = *data
+        .first()
+        .ok_or_else(|| "Unexpected end of CharString".to_string())?;
+    match b {
+        28 => {
+            if data.len() < 3 {
+                return Err("Unexpected end of CharString reading shortint".to_string());
+            }
+            Ok((Num::Int(i16::from_be_bytes([data[1], data[2]]) as i64), 3))
         }
-        251..=254 if data.len() >= 2 => {
-            Some(-(i64::from(data[0] - 251) * 256 + i64::from(data[1]) + 108)).map(|v| (v, 2))
+        32..=246 => Ok((Num::Int(i64::from(b) - 139), 1)),
+        247..=250 => {
+            if data.len() < 2 {
+                return Err("Unexpected end of CharString reading positive integer".to_string());
+            }
+            Ok((
+                Num::Int(i64::from(b - 247) * 256 + i64::from(data[1]) + 108),
+                2,
+            ))
         }
-        255 if data.len() >= 5 => Some((
-            i32::from_be_bytes([data[1], data[2], data[3], data[4]]) as i64,
-            5,
-        )),
-        _ => None,
+        251..=254 => {
+            if data.len() < 2 {
+                return Err("Unexpected end of CharString reading negative integer".to_string());
+            }
+            Ok((
+                Num::Int(-(i64::from(b - 251) * 256 + i64::from(data[1]) + 108)),
+                2,
+            ))
+        }
+        255 => {
+            if data.len() < 5 {
+                return Err("Unexpected end of CharString reading fixed-point".to_string());
+            }
+            Ok((
+                Num::Float(
+                    f64::from(i32::from_be_bytes([data[1], data[2], data[3], data[4]])) / 65536.0,
+                ),
+                5,
+            ))
+        }
+        _ => Err(format!("Invalid CharString number byte: {b}")),
     }
 }
 
@@ -173,21 +220,34 @@ fn rational_round(num: i64, den: i64) -> i64 {
 }
 
 /// Multiply every coordinate operand by the scale factor, rounding to whole
-/// font units (Ruby's `apply_scale!`).
+/// font units (Ruby's `apply_scale!`). Ruby only runs this when the scale
+/// differs from 1; a Float operand rounds as a Float there (not as an
+/// exact rational), matching the Integer/Float split of the parser.
 fn apply_scale(ops: &mut [Op], num: i64, den: i64) {
+    if num == den {
+        return;
+    }
+    let scale = num as f64 / den as f64;
     for op in ops.iter_mut() {
         op.operands = op
             .operands
             .iter()
-            .map(|v| rational_round(v * num, den))
+            .map(|v| {
+                Num::Int(match v {
+                    Num::Int(value) => rational_round(value * num, den),
+                    Num::Float(value) => (value * scale).round() as i64,
+                })
+            })
             .collect();
     }
 }
 
-/// The odd-stack width before the first move (Ruby's `extract_width`).
-fn extract_width(ops: &[Op], default_width: i64) -> i64 {
+/// The odd-stack width before the first move (Ruby's `extract_width`). The
+/// candidate operators are Ruby's list minus its `rrcurveline` typo — which
+/// no parser ever yields — so `rrcurveto` is not a width anchor.
+fn extract_width(ops: &[Op], default_width: i64) -> Num {
     if ops.is_empty() {
-        return default_width;
+        return Num::Int(default_width);
     }
     let Some(idx) = ops.iter().position(|op| {
         matches!(
@@ -196,12 +256,11 @@ fn extract_width(ops: &[Op], default_width: i64) -> i64 {
                 | OpName::Hmoveto
                 | OpName::Vmoveto
                 | OpName::Rcurveline
-                | OpName::Rrcurveto
                 | OpName::Vvcurveto
                 | OpName::Hhcurveto
         )
     }) else {
-        return default_width;
+        return Num::Int(default_width);
     };
     let before: usize = ops[..idx].iter().map(|op| op.operands.len()).sum();
     if before % 2 == 1 {
@@ -209,7 +268,7 @@ fn extract_width(ops: &[Op], default_width: i64) -> i64 {
             return *first;
         }
     }
-    default_width
+    Num::Int(default_width)
 }
 
 /// Ruby's `CffToType1Converter#encode_number`: one cutoff at 107, then the
@@ -224,10 +283,14 @@ fn cff_encode_number(num: i64) -> Vec<u8> {
     }
 }
 
+fn push_number(out: &mut Vec<u8>, num: Num) {
+    out.extend_from_slice(&cff_encode_number(num.rounded()));
+}
+
 /// The Type 1 byte conversion (Ruby's `convert_operations`).
-fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
+fn convert_operations(ops: &[Op], width: Num) -> Vec<u8> {
     let mut out = cff_encode_number(0);
-    out.extend_from_slice(&cff_encode_number(width));
+    push_number(&mut out, width);
     out.push(HSBW_ESCAPE);
     out.push(HSBW_OP);
 
@@ -241,7 +304,8 @@ fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
                     | OpName::Hmoveto
                     | OpName::Vmoveto
                     | OpName::Rcurveline
-                    | OpName::Rrcurveto
+                    | OpName::Vvcurveto
+                    | OpName::Hhcurveto
             )
         }) {
             let before: usize = ops[..idx].iter().map(|op| op.operands.len()).sum();
@@ -256,7 +320,7 @@ fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
         match op.name {
             OpName::Hstem | OpName::Vstem | OpName::Hstemhm | OpName::Vstemhm => {
                 for val in &op.operands {
-                    out.extend_from_slice(&cff_encode_number(*val));
+                    push_number(&mut out, *val);
                 }
                 out.push(stem_op_code(op.name));
             }
@@ -267,64 +331,67 @@ fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
                     skip_first_operand = false;
                 }
                 if operands.len() >= 2 {
-                    out.extend_from_slice(&cff_encode_number(operands[0]));
-                    out.extend_from_slice(&cff_encode_number(operands[1]));
+                    push_number(&mut out, operands[0]);
+                    push_number(&mut out, operands[1]);
                     out.push(21);
                 } else if operands.len() == 1 {
-                    out.extend_from_slice(&cff_encode_number(operands[0]));
+                    push_number(&mut out, operands[0]);
                     out.push(4);
                 }
                 first_move = false;
             }
             OpName::Hmoveto => {
                 let mut operands = op.operands.as_slice();
-                if first_move && skip_first_operand && operands.len() > 1 {
-                    operands = &operands[..1];
+                if first_move && skip_first_operand && !operands.is_empty() {
+                    if operands.len() > 1 {
+                        operands = &operands[..1];
+                    }
                     skip_first_operand = false;
                 }
                 if let Some(&dx) = operands.first() {
-                    out.extend_from_slice(&cff_encode_number(dx));
+                    push_number(&mut out, dx);
                 }
                 out.push(22);
                 first_move = false;
             }
             OpName::Vmoveto => {
                 if let Some(&dy) = op.operands.first() {
-                    out.extend_from_slice(&cff_encode_number(dy));
+                    push_number(&mut out, dy);
                 }
                 out.push(4);
                 first_move = false;
             }
             OpName::Rlineto => {
-                if op.operands.len() >= 2 {
-                    let (dx, dy) = (op.operands[0], op.operands[1]);
-                    out.extend_from_slice(&cff_encode_number(dx));
-                    out.extend_from_slice(&cff_encode_number(dy));
-                    out.push(5);
+                if op.operands.len() < 2 {
+                    continue;
                 }
+                push_number(&mut out, op.operands[0]);
+                push_number(&mut out, op.operands[1]);
+                out.push(5);
                 first_move = false;
             }
             OpName::Hlineto => {
                 if let Some(&dx) = op.operands.first() {
-                    out.extend_from_slice(&cff_encode_number(dx));
+                    push_number(&mut out, dx);
                 }
                 out.push(6);
                 first_move = false;
             }
             OpName::Vlineto => {
                 if let Some(&dy) = op.operands.first() {
-                    out.extend_from_slice(&cff_encode_number(dy));
+                    push_number(&mut out, dy);
                 }
                 out.push(7);
                 first_move = false;
             }
             OpName::Rrcurveto => {
-                if op.operands.len() >= 6 {
-                    for val in &op.operands[..6] {
-                        out.extend_from_slice(&cff_encode_number(*val));
-                    }
-                    out.push(8);
+                if op.operands.len() < 6 {
+                    continue;
                 }
+                for val in &op.operands[..6] {
+                    push_number(&mut out, *val);
+                }
+                out.push(8);
                 first_move = false;
             }
             OpName::Hhcurveto
@@ -333,7 +400,7 @@ fn convert_operations(ops: &[Op], width: i64) -> Vec<u8> {
             | OpName::Rcurveline
             | OpName::Rlinecurve => {
                 for val in &op.operands {
-                    out.extend_from_slice(&cff_encode_number(*val));
+                    push_number(&mut out, *val);
                 }
                 out.push(flex_op_code(op.name));
                 first_move = false;
@@ -476,16 +543,19 @@ pub fn otf_to_type1(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, ConvertErr
         ("password", "5839".to_string()),
         ("MinFeature", "{16 16}".to_string()),
     ];
-    if let Some(blue) = op_value(6) {
-        private_entries[0].1 = blue;
+    if cff.has_private {
+        if let Some(blue) = op_value(6) {
+            private_entries[0].1 = blue;
+        }
+        if let Some(hw) = op_value(10) {
+            private_entries.push(("StdHW", hw));
+        }
+        if let Some(vw) = op_value(11) {
+            private_entries.push(("StdVW", vw));
+        }
+        let force_bold = op_value(1214).unwrap_or_else(|| "false".to_string());
+        private_entries.push(("ForceBold", force_bold));
     }
-    if let Some(hw) = op_value(10) {
-        private_entries.push(("StdHW", hw));
-    }
-    if let Some(vw) = op_value(11) {
-        private_entries.push(("StdVW", vw));
-    }
-    private_entries.push(("ForceBold", "false".to_string()));
 
     // The converter's widths from the Private DICT (ops 21/20), scaled.
     let scalar = |op: u32| -> i64 {
@@ -516,7 +586,7 @@ pub fn otf_to_type1(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, ConvertErr
 
     let mut charstrings = Vec::with_capacity(cff.charstrings.len());
     for (gid, cs) in cff.charstrings.iter().enumerate() {
-        let mut ops = parse_charstring(cs);
+        let mut ops = parse_charstring(cs).map_err(ConvertError::transform)?;
         apply_scale(&mut ops, scale.0, scale.1);
         let width = extract_width(&ops, default);
         charstrings.push((names[gid].as_str(), convert_operations(&ops, width)));
@@ -533,21 +603,10 @@ pub fn otf_to_type1(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, ConvertErr
     .write()
 }
 
-/// Ruby's `Charset#glyph_name` over the parsed SIDs: standard strings for
-/// SID 0-390, the font's String INDEX above, `.notdef` for dangling SIDs,
-/// nil beyond the charset's length.
+/// Ruby's `charset&.glyph_name(gid)`: nil when the charset has no name at
+/// that position.
 fn charset_name(cff: &crate::cffread::Cff, gid: usize) -> Option<String> {
-    let sids = cff.charset_sids.as_ref()?;
-    let sid = (*sids.get(gid)?)?;
-    let sid = usize::try_from(sid).ok()?;
-    if sid <= 390 {
-        Some(crate::sfnt::standard_strings::STANDARD[sid].to_string())
-    } else {
-        cff.strings
-            .get(sid - 391)
-            .map(|b| String::from_utf8_lossy(b).to_string())
-            .or_else(|| Some(".notdef".to_string()))
-    }
+    cff.charset_names.as_ref()?.get(gid)?.clone()
 }
 
 /// Ruby's `PFBGenerator::WEIGHT_NAMES`.
@@ -562,6 +621,66 @@ const WEIGHT_NAMES: [&str; 9] = [
     "ExtraBold",
     "Black",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_operand_stays_float_until_encoded() {
+        let ops = parse_charstring(&[255, 0, 0x3e, 0x80, 0x00, ENDCHAR]).unwrap();
+        assert!(matches!(ops[0].operands[0], Num::Float(v) if v == 62.5));
+    }
+
+    #[test]
+    fn scaled_fixed_point_rounds_as_a_float() {
+        let mut ops = vec![Op {
+            name: OpName::Hstem,
+            operands: vec![Num::Float(62.5)],
+        }];
+        apply_scale(&mut ops, 1000, 2048);
+        assert!(matches!(ops[0].operands[0], Num::Int(31)));
+    }
+
+    #[test]
+    fn vstemhm_counts_stems_for_the_hintmask_length() {
+        let data = [139, 139, 139, 139, 23, 19, 0x00, ENDCHAR];
+        let ops = parse_charstring(&data).unwrap();
+        let names: Vec<OpName> = ops.iter().map(|op| op.name).collect();
+        assert_eq!(
+            names,
+            vec![OpName::Vstemhm, OpName::Hintmask, OpName::Endchar]
+        );
+    }
+
+    #[test]
+    fn extract_width_ignores_rrcurveto_as_a_move_anchor() {
+        let ops = vec![
+            Op {
+                name: OpName::Hstem,
+                operands: vec![Num::Int(5)],
+            },
+            Op {
+                name: OpName::Rrcurveto,
+                operands: vec![Num::Int(10); 6],
+            },
+            Op {
+                name: OpName::Rmoveto,
+                operands: vec![Num::Int(111), Num::Int(222)],
+            },
+        ];
+        assert!(matches!(extract_width(&ops, 100), Num::Int(111)));
+    }
+
+    #[test]
+    fn truncated_fixed_point_is_the_ruby_parse_error() {
+        let err = parse_charstring(&[255, 0, 1]).unwrap_err();
+        assert_eq!(
+            err,
+            "Failed to parse CharString: Unexpected end of CharString reading fixed-point"
+        );
+    }
+}
 
 #[cfg(test)]
 mod vvwidth_dump {
@@ -585,11 +704,7 @@ mod vvwidth_dump {
         let head = tag(b"head").and_then(|d| Head::parse(d).ok());
 
         let upm = i64::from(head.as_ref().map_or(0, |h| h.units_per_em));
-        let scale = if upm > 0 {
-            (rational_round(1000, upm), upm)
-        } else {
-            (1, 1)
-        };
+        let scale = if upm > 0 { (1000, upm) } else { (1, 1) };
         let default = rational_round(
             cff.private_ops
                 .iter()
@@ -603,7 +718,7 @@ mod vvwidth_dump {
 
         let mut out = std::collections::BTreeMap::new();
         for (gid, cs) in cff.charstrings.iter().enumerate() {
-            let mut ops = parse_charstring(cs);
+            let mut ops = parse_charstring(cs).expect("parse charstring");
             apply_scale(&mut ops, scale.0, scale.1);
             let width = extract_width(&ops, default);
             let bytes = convert_operations(&ops, width);
