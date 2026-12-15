@@ -8,7 +8,12 @@ use fontisan::convert::{self, Target};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> Vec<PathBuf> {
-    let dir = std::env::var("FONTISAN_T1_FIXTURES").expect("FONTISAN_T1_FIXTURES");
+    // Env-gated: the fixture corpus lives in the fontisan gem's checkout;
+    // without it the test has nothing to convert.
+    let Some(dir) = std::env::var_os("FONTISAN_T1_FIXTURES") else {
+        return Vec::new();
+    };
+    let dir = dir.into_string().expect("fixture dir utf8");
     let mut paths: Vec<PathBuf> = Vec::new();
     walk(Path::new(&dir), &mut paths);
     paths.sort();
@@ -23,7 +28,11 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
             walk(&path, paths);
             continue;
         }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if name.ends_with(".otf") && (name.contains("sourcesans3") || name.contains("notosansjp")) {
             paths.push(path);
         }
@@ -32,7 +41,10 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
 
 #[test]
 fn cff_to_type1_matches_ruby() {
-    let out_dir = PathBuf::from(std::env::var("FONTISAN_T1_OUT").expect("FONTISAN_T1_OUT"));
+    let Ok(out_dir) = std::env::var("FONTISAN_T1_OUT") else {
+        return;
+    };
+    let out_dir = PathBuf::from(out_dir);
     std::fs::create_dir_all(&out_dir).expect("out dir");
     for path in fixtures() {
         let input = std::fs::read(&path).expect("read fixture");

@@ -569,7 +569,7 @@ mod vvwidth_dump {
     //! convert_cff's pipeline, for a byte-diff against the Ruby converter's
     //! output (fontist/fontisan corpus fixtures).
     use super::*;
-    use crate::sfnt::tables::{Head, Name, Os2, Post};
+    use crate::sfnt::tables::{Head, Name, Post};
 
     #[test]
     fn dump_source_sans3_charstrings() {
@@ -577,9 +577,7 @@ mod vvwidth_dump {
             return; // fixture not provided
         };
         let input = std::fs::read(&path).expect("read fixture");
-        let tag = |t: &[u8]| {
-            find_table(&input, t).map(|(start, len)| &input[start..start + len])
-        };
+        let tag = |t: &[u8]| find_table(&input, t).map(|(start, len)| &input[start..start + len]);
         let cff_data = tag(b"CFF ").expect("CFF table");
         let cff = crate::cffread::parse(cff_data).expect("parse CFF");
         let name = tag(b"name").and_then(|d| Name::parse(d).ok());
@@ -612,33 +610,44 @@ mod vvwidth_dump {
             let bytes = convert_operations(&ops, width);
             out.insert(format!("glyph{gid}"), bytes);
         }
-        let _ = name;
-        let _ = post;
+        let _ = (name, post);
         let dump: Vec<String> = out
             .iter()
             .map(|(name, bytes)| format!("{name} {}", bytes.len()))
             .collect();
         std::fs::write(
-            std::env::var("FONTISAN_T1_DUMP").unwrap_or_else(|_| "/tmp/t1-parity/rust-charstrings.txt".into()),
+            std::env::var("FONTISAN_T1_DUMP")
+                .unwrap_or_else(|_| "/tmp/t1-parity/rust-charstrings.txt".into()),
             dump.join("\n"),
         )
         .expect("write dump");
         // also the raw bytes, concatenated in the same order
         let all: Vec<u8> = out.values().flatten().copied().collect();
         std::fs::write(
-            std::env::var("FONTISAN_T1_RAW").unwrap_or_else(|_| "/tmp/t1-parity/rust-raw.bin".into()),
+            std::env::var("FONTISAN_T1_RAW")
+                .unwrap_or_else(|_| "/tmp/t1-parity/rust-raw.bin".into()),
             all,
         )
         .expect("write raw");
     }
 
-    fn find_table<'a>(data: &'a [u8], tag: &[u8]) -> Option<(usize, usize)> {
+    fn find_table(data: &[u8], tag: &[u8]) -> Option<(usize, usize)> {
         let num = u16::from_be_bytes([data[4], data[5]]) as usize;
         for i in 0..num {
             let off = 12 + i * 16;
             if &data[off..off + 4] == tag {
-                let start = u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
-                let len = u32::from_be_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]) as usize;
+                let start = u32::from_be_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                ]) as usize;
+                let len = u32::from_be_bytes([
+                    data[off + 12],
+                    data[off + 13],
+                    data[off + 14],
+                    data[off + 15],
+                ]) as usize;
                 return Some((start, len));
             }
         }
