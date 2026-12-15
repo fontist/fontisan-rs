@@ -136,9 +136,12 @@ pub(crate) struct Cff<'a> {
     /// defaultWidthX 20, nominalWidthX 21) - the Type 1 reverse conversion
     /// carries them into the PFB's Private dictionary.
     pub private_ops: Vec<(u32, Vec<i64>)>,
-    /// The charset's SIDs per glyph (None when the charset is absent or
-    /// cannot be parsed); the Type 1 conversion names glyphs from it.
-    pub charset_sids: Option<Vec<Option<i64>>>,
+    /// The charset's glyph names per glyph (None entries where Ruby's
+    /// `Charset#glyph_name` returns nil - a truncated charset or a
+    /// predefined one shorter than the glyph count). None when the charset
+    /// table is absent or unparseable; the Type 1 conversion names glyphs
+    /// from it.
+    pub charset_names: Option<Vec<Option<String>>>,
     /// The String INDEX's items (SID 391+ resolve here).
     pub strings: Vec<&'a [u8]>,
 }
@@ -165,7 +168,7 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         local_subrs: None,
         has_private: false,
         private_ops: vec![],
-        charset_sids: None,
+        charset_names: None,
         strings: strings.items,
     };
     let Some(cs) = get(&top, 17) else {
@@ -174,6 +177,23 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
     let off = *cs.first().ok_or("missing CharStrings offset")?;
     let off = usize::try_from(off).map_err(|_| "negative seek".to_string())?;
     cff.charstrings = index(data, off)?.items;
+    // charset (op 15): the Top DICT default is 0 (ISOAdobe). 0/1/2 are the
+    // predefined charsets, built like Ruby's Charset; above 2 the charset
+    // is an absolute offset whose SIDs resolve through the string tables.
+    // Parsed before the Private DICT because CID-keyed fonts have no
+    // top-level Private DICT and the private block returns early.
+    let coff = get(&top, 15).and_then(|c| c.first().copied()).unwrap_or(0);
+    if (0..=2).contains(&coff) {
+        let names = predefined_charset(coff, cff.charstrings.len(), &cff.strings);
+        cff.charset_names = Some(names);
+    } else if (coff as usize) < data.len() {
+        let sids = parse_charset(data, coff as usize, cff.charstrings.len());
+        let names = sids
+            .into_iter()
+            .map(|sid| sid.map(|s| sid_to_glyph_name(&cff.strings, s)))
+            .collect();
+        cff.charset_names = Some(names);
+    }
     // private_dict: [size, offset]; size <= 0 / offset past the end -> nil.
     let Some(p) = get(&top, 18) else {
         return Ok(cff);
@@ -198,21 +218,55 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         let abs = usize::try_from(abs).map_err(|_| "negative seek".to_string())?;
         cff.local_subrs = Some(index(data, abs)?.items);
     }
-    // charset (op 15): the offset is absolute; 0/1/2 are the predefined
-    // charsets (ISOAdobe 0, Expert 1, ExpertSubset 2) - Ruby resolves their
-    // SIDs from the standard tables, but the Type 1 conversion only needs
-    // names for the custom-SID case, so predefined charsets resolve through
-    // the same ISOAdobe identity table (sid == gid) and expert ones yield
-    // None (no charset names).
-    if let Some(c) = get(&top, 15) {
-        if c.len() == 1 {
-            let coff = c[0];
-            if coff > 2 && (coff as usize) < data.len() {
-                cff.charset_sids = Some(parse_charset(data, coff as usize, cff.charstrings.len()));
+    Ok(cff)
+}
+
+/// Ruby's `string_for_sid` + `sid_to_glyph_name`: the standard string for
+/// SID 0-390, the font's String INDEX above, `.notdef` for a dangling SID.
+fn sid_to_glyph_name(strings: &[&[u8]], sid: i64) -> String {
+    if sid < 0 {
+        return ".notdef".to_string();
+    }
+    let sid = sid as usize;
+    if sid <= 390 {
+        crate::sfnt::standard_strings::STANDARD[sid].to_string()
+    } else {
+        strings
+            .get(sid - 391)
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .unwrap_or_else(|| ".notdef".to_string())
+    }
+}
+
+/// Ruby's `Charset` for a predefined charset id: ISOAdobe (0) stops at 229
+/// names (glyph_name is nil beyond), the expert lists fill the remainder
+/// with `gidN`.
+fn predefined_charset(id: i64, glyphs: usize, strings: &[&[u8]]) -> Vec<Option<String>> {
+    match id {
+        1 => filled_names(&EXPERT, glyphs),
+        2 => filled_names(&EXPERT_SUBSET, glyphs),
+        _ => {
+            let mut names = vec![Some(".notdef".to_string())];
+            let mut sid = 1;
+            while sid <= 228 && names.len() < glyphs {
+                names.push(Some(sid_to_glyph_name(strings, sid)));
+                sid += 1;
             }
+            names
         }
     }
-    Ok(cff)
+}
+
+fn filled_names(list: &[&str], glyphs: usize) -> Vec<Option<String>> {
+    let available = glyphs.min(list.len());
+    let mut names: Vec<Option<String>> = list[..available]
+        .iter()
+        .map(|name| Some((*name).to_string()))
+        .collect();
+    for i in available..glyphs {
+        names.push(Some(format!("gid{i}")));
+    }
+    names
 }
 
 /// The SIDs of a charset (format 0 array, formats 1/2 ranges); gid 0 is
@@ -262,3 +316,271 @@ fn parse_charset(data: &[u8], at: usize, glyphs: usize) -> Vec<Option<i64>> {
     sids.resize(glyphs, None);
     sids
 }
+
+/// Ruby's `ExpertCharsets::EXPERT` (Adobe TN 5176 section 19).
+const EXPERT: [&str; 167] = [
+    ".notdef",
+    "space",
+    "exclamsmall",
+    "Hungarumlautsmall",
+    "dollaroldstyle",
+    "dollarsuperior",
+    "ampersandsmall",
+    "Acutesmall",
+    "parenleftsuperior",
+    "parenrightsuperior",
+    "twodotenleader",
+    "onedotenleader",
+    "comma",
+    "hyphen",
+    "period",
+    "fraction",
+    "zerooldstyle",
+    "oneoldstyle",
+    "twooldstyle",
+    "threeoldstyle",
+    "fouroldstyle",
+    "fiveoldstyle",
+    "sixoldstyle",
+    "sevenoldstyle",
+    "eightoldstyle",
+    "nineoldstyle",
+    "colon",
+    "semicolon",
+    "commasuperior",
+    "threequartersemdash",
+    "periodsuperior",
+    "questionsmall",
+    "asuperior",
+    "bsuperior",
+    "centsuperior",
+    "dsuperior",
+    "esuperior",
+    "isuperior",
+    "lsuperior",
+    "msuperior",
+    "nsuperior",
+    "osuperior",
+    "rsuperior",
+    "ssuperior",
+    "tsuperior",
+    "ff",
+    "ffi",
+    "ffl",
+    "parenleftinferior",
+    "parenrightinferior",
+    "Circumflexsmall",
+    "hyphensuperior",
+    "Gravesmall",
+    "Asmall",
+    "Bsmall",
+    "Csmall",
+    "Dsmall",
+    "Esmall",
+    "Fsmall",
+    "Gsmall",
+    "Hsmall",
+    "Ismall",
+    "Jsmall",
+    "Ksmall",
+    "Lsmall",
+    "Msmall",
+    "Nsmall",
+    "Osmall",
+    "Psmall",
+    "Qsmall",
+    "Rsmall",
+    "Ssmall",
+    "Tsmall",
+    "Usmall",
+    "Vsmall",
+    "Wsmall",
+    "Xsmall",
+    "Ysmall",
+    "Zsmall",
+    "colonmonetary",
+    "onefitted",
+    "rupiah",
+    "Tildesmall",
+    "exclamdownsmall",
+    "centinferior",
+    "lirasuperior",
+    "Brevesmall",
+    "Caronsmall",
+    "Dotaccentsmall",
+    "Macronsmall",
+    "figuredash",
+    "hypheninferior",
+    "Ogoneksmall",
+    "Ringsmall",
+    "Cedillasmall",
+    "questiondownsmall",
+    "oneeighth",
+    "threeeighths",
+    "fiveeighths",
+    "seveneighths",
+    "onethird",
+    "twothirds",
+    "zerosuperior",
+    "foursuperior",
+    "fivesuperior",
+    "sixsuperior",
+    "sevensuperior",
+    "eightsuperior",
+    "ninesuperior",
+    "zeroinferior",
+    "oneinferior",
+    "twoinferior",
+    "threeinferior",
+    "fourinferior",
+    "fiveinferior",
+    "sixinferior",
+    "seveninferior",
+    "eightinferior",
+    "nineinferior",
+    "centinferior",
+    "dollarinferior",
+    "periodinferior",
+    "commainferior",
+    "Agravesmall",
+    "Aacutesmall",
+    "Acircumflexsmall",
+    "Atildesmall",
+    "Adieresissmall",
+    "Aringsmall",
+    "AEsmall",
+    "Ccedillasmall",
+    "Egravesmall",
+    "Eacutesmall",
+    "Ecircumflexsmall",
+    "Edieresissmall",
+    "Igravesmall",
+    "Iacutesmall",
+    "Icircumflexsmall",
+    "Idieresissmall",
+    "Ethsmall",
+    "Ntildesmall",
+    "Ogravesmall",
+    "Oacutesmall",
+    "Ocircumflexsmall",
+    "Otildesmall",
+    "Odieresissmall",
+    "OEsmall",
+    "Oslashsmall",
+    "Ugravesmall",
+    "Uacutesmall",
+    "Ucircumflexsmall",
+    "Udieresissmall",
+    "Yacutesmall",
+    "Thornsmall",
+    "Ydieresissmall",
+    "001.000",
+    "001.001",
+    "001.002",
+    "001.003",
+    "Black",
+    "Bold",
+    "Book",
+    "Light",
+    "Medium",
+    "Regular",
+    "Roman",
+    "Semibold",
+];
+/// Ruby's `ExpertCharsets::EXPERT_SUBSET` (Adobe TN 5176 section 19).
+const EXPERT_SUBSET: [&str; 94] = [
+    ".notdef",
+    "space",
+    "dollaroldstyle",
+    "dollarsuperior",
+    "parenleftsuperior",
+    "parenrightsuperior",
+    "twodotenleader",
+    "onedotenleader",
+    "comma",
+    "hyphen",
+    "period",
+    "fraction",
+    "zerooldstyle",
+    "oneoldstyle",
+    "twooldstyle",
+    "threeoldstyle",
+    "fouroldstyle",
+    "fiveoldstyle",
+    "sixoldstyle",
+    "sevenoldstyle",
+    "eightoldstyle",
+    "nineoldstyle",
+    "colon",
+    "semicolon",
+    "commasuperior",
+    "threequartersemdash",
+    "periodsuperior",
+    "asuperior",
+    "bsuperior",
+    "centsuperior",
+    "dsuperior",
+    "esuperior",
+    "isuperior",
+    "lsuperior",
+    "msuperior",
+    "nsuperior",
+    "osuperior",
+    "rsuperior",
+    "ssuperior",
+    "tsuperior",
+    "ff",
+    "ffi",
+    "ffl",
+    "parenleftinferior",
+    "parenrightinferior",
+    "hyphensuperior",
+    "colonmonetary",
+    "onefitted",
+    "rupiah",
+    "centinferior",
+    "lirasuperior",
+    "Brevesmall",
+    "Caronsmall",
+    "figuredash",
+    "hypheninferior",
+    "oneeighth",
+    "threeeighths",
+    "fiveeighths",
+    "seveneighths",
+    "onethird",
+    "twothirds",
+    "zerosuperior",
+    "foursuperior",
+    "fivesuperior",
+    "sixsuperior",
+    "sevensuperior",
+    "eightsuperior",
+    "ninesuperior",
+    "zeroinferior",
+    "oneinferior",
+    "twoinferior",
+    "threeinferior",
+    "fourinferior",
+    "fiveinferior",
+    "sixinferior",
+    "seveninferior",
+    "eightinferior",
+    "nineinferior",
+    "centinferior",
+    "dollarinferior",
+    "periodinferior",
+    "commainferior",
+    "Agravesmall",
+    "Aacutesmall",
+    "Acircumflexsmall",
+    "Adieresissmall",
+    "AEsmall",
+    "Ccedillasmall",
+    "Egravesmall",
+    "Eacutesmall",
+    "Ecircumflexsmall",
+    "Edieresissmall",
+    "Igravesmall",
+    "Iacutesmall",
+];
