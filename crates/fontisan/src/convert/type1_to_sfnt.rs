@@ -696,6 +696,49 @@ pub(crate) fn to_otf_tables(font: &Type1Font) -> Result<Tables, ConvertError> {
     Ok(tables)
 }
 
+/// The production-profile checks that can fail on a Type 1 converter's
+/// output: the name/OS2/head/hhea rules depend on the source's parsed
+/// dictionary (bbox, blue values, font name); the rest of the generated
+/// tables are fixed values that pass.
+fn validate_output(font: &Type1Font) -> Result<(), ConvertError> {
+    let bbox = font.font.font_bbox;
+    let blue = &font.private.blue_values;
+    let name = font
+        .font
+        .font_name
+        .clone()
+        .unwrap_or_else(|| "Unnamed".to_string());
+    let mut errors = Vec::new();
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        errors.push("Table 'name' failed validation");
+    }
+    let typo_ascender = if blue.len() >= 4 { blue[3] } else { bbox[3] };
+    if typo_ascender <= 0 {
+        errors.push("Table 'OS/2' failed validation");
+    }
+    if !(bbox[0] < bbox[2] && bbox[1] < bbox[3]) {
+        errors.push("Table 'head' failed validation");
+    }
+    let hhea_ascent = if blue.len() >= 4 {
+        blue[3]
+    } else if blue.len() >= 3 {
+        blue[2]
+    } else {
+        bbox[3]
+    };
+    if hhea_ascent <= 0 {
+        errors.push("Table 'hhea' failed validation");
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ConvertError::transform(format!(
+            "Transformation failed: Output validation failed: {}",
+            errors.join(", ")
+        )))
+    }
+}
+
 /// The Type 1 → OTF conversion as written bytes (OTTO).
 pub(crate) fn convert_to_otf(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
     let font = Type1Font::parse(input).map_err(|e| {
@@ -705,6 +748,7 @@ pub(crate) fn convert_to_otf(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
         )
     })?;
     let tables = to_otf_tables(&font)?;
+    validate_output(&font)?;
     Ok(super::write_font(&tables, 0x4F54_544F))
 }
 
@@ -718,5 +762,6 @@ pub(crate) fn convert_to_ttf(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
     })?;
     let otf_tables = to_otf_tables(&font)?;
     let ttf_tables = super::outline_o2t::convert(&otf_tables)?;
+    validate_output(&font)?;
     Ok(super::write_font(&ttf_tables, 0x0001_0000))
 }

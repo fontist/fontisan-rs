@@ -162,3 +162,35 @@ fn pfb_to_ttf_matches_the_ruby_golden() {
     assert_eq!(out.len(), want_size, "size");
     assert_eq!(sha(&out), want_sha, "pfb→ttf bytes vs the ruby golden");
 }
+
+/// The Ruby tier's production validation rejects the quicksand fixture's
+/// converter output in both targets; the engine reproduces that surface.
+#[test]
+fn pfb_conversion_reports_the_ruby_output_validation_error() {
+    let Some(fontisan) = fontisan_root() else {
+        return;
+    };
+    let fixture = fontisan.join("spec/fixtures/fonts/type1/quicksand.pfb");
+    let Ok(input) = std::fs::read(fixture) else {
+        return;
+    };
+    for target in [
+        fontisan::convert::Target::Otf,
+        fontisan::convert::Target::Ttf,
+    ] {
+        let err = fontisan::convert::convert(
+            &input,
+            target,
+            fontisan::convert::SourceType::Ttc,
+            1_735_689_600,
+        )
+        .expect_err("validation rejects quicksand");
+        assert_eq!(err.class, "Fontisan::Error");
+        assert_eq!(
+            err.message,
+            "Conversion failed: Transformation failed: Transformation failed: \
+             Output validation failed: Table 'OS/2' failed validation, \
+             Table 'head' failed validation, Table 'hhea' failed validation"
+        );
+    }
+}
