@@ -214,10 +214,12 @@ int main(int argc, char **argv) {
   fontisan_result_free(res);
   free(dfont);
 
-  /* scan + audit_dir over a mixed directory, one call each */
+  /* scan + audit_dir over a mixed directory, one call each: Type 1 scan is
+   * served since fontisan-rs#18; audit_dir still hands its row back. */
   res = run(FONTISAN_OP_SCAN, 0, (const uint8_t *)g_mixed, strlen(g_mixed), &st);
   CHECK(st == FONTISAN_OK && rows_in(res) == 5); /* ttf, ttc x2, dfont, pfb */
-  CHECK(contains(res->payload, res->payload_len, "\"status\":\"unsupported\""));
+  CHECK(!contains(res->payload, res->payload_len, "\"status\":\"unsupported\""));
+  CHECK(contains(res->payload, res->payload_len, "TestT1-Regular.pfb"));
   CHECK(contains(res->payload, res->payload_len, "\"family_name\":\"Test TTF\""));
   fontisan_result_free(res);
   res = run(FONTISAN_OP_AUDIT_DIR, 0, (const uint8_t *)g_mixed, strlen(g_mixed), &st);
