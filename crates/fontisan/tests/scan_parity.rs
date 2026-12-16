@@ -1,6 +1,5 @@
-//! 1g-scan: every scan golden row, field by field. Unsupported rows (dfont,
-//! Type 1) must be exactly the formats routed to Ruby; every other row must
-//! match whole.
+//! 1g-scan: every scan golden row, field by field. Type 1 rows are served
+//! natively since the Type 1 source reader landed; every row must match whole.
 mod common;
 
 use common::*;
@@ -53,22 +52,28 @@ fn scan_matches_goldens() {
         }
     }
     eprintln!("scan parity: {matched} rows matched, unsupported: {unsupported:?}");
-    // Exactly the formats Ruby keeps: dfont and Type 1 (pfb; the pfa golden's
-    // header is unrecognised by Ruby too, so it is an ordinary error row).
-    let mut kinds: Vec<_> = unsupported.iter().map(|(_, f)| f.as_str()).collect();
-    kinds.sort();
     assert!(
-        kinds.iter().all(|k| ["dfont", "pfa", "pfb"].contains(k)),
-        "{kinds:?}"
+        unsupported.is_empty(),
+        "unexpected unsupported rows: {unsupported:?}"
     );
     assert!(matched >= 40, "too few matched: {matched}");
 }
 
 #[test]
-fn unsupported_rows_carry_no_guessed_fields() {
+fn type1_scan_row_matches_the_facade_surface() {
     let r = &scan::scan_bytes(b"%!PS-AdobeFont-1.0: X 1.0\n", "x.pfa")[0];
-    assert_eq!(r.status, RowStatus::Unsupported);
-    assert!(r.names.is_none() && r.validation.is_none() && r.errors == Default::default());
+    assert_eq!(r.status, RowStatus::Ok);
+    assert_eq!(r.format.as_deref(), Some("pfa"));
+    assert_eq!(r.num_faces, 1);
+    assert!(r.names.is_none() && r.english_names.is_none());
+    let v = r.validation.as_ref().expect("Type 1 validation report");
+    assert!(!v.valid && v.status == "invalid" && v.issues.len() == 8);
+    let e = r.errors.font_file.as_ref().unwrap();
+    assert_eq!(e.class, "Fontist::Errors::FontFileError");
+    assert!(
+        e.message
+            .contains("undefined method 'table' for an instance of Fontisan::Type1Font")
+    );
 }
 
 #[test]

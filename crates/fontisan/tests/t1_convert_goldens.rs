@@ -116,3 +116,49 @@ fn ttf_to_type1_matches_the_ruby_golden() {
     assert_eq!(out.len(), want_size, "size");
     assert_eq!(sha(&out), want_sha, "ttf→type1 bytes vs the ruby golden");
 }
+
+#[test]
+fn pfb_to_otf_matches_the_ruby_golden() {
+    let Some(fontisan) = fontisan_root() else {
+        return;
+    };
+    let goldens = fontisan.join("corpus").join("goldens");
+    let Some((want_sha, want_size)) = golden_sha(&goldens, "fonttools-test-t1-pfb", "format:otf")
+    else {
+        return;
+    };
+    let input = corpus_font(&fontisan, "fonttools-test-t1-pfb", "TestT1-Regular.pfb");
+    let out = fontisan::convert::convert(
+        &input,
+        fontisan::convert::Target::Otf,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect("converts");
+    eprintln!("pfb→otf engine size={} sha={}", out.len(), sha(&out));
+    assert_eq!(out.len(), want_size, "size");
+    assert_eq!(sha(&out), want_sha, "pfb→otf bytes vs the ruby golden");
+}
+
+#[test]
+fn pfb_to_ttf_matches_the_ruby_golden() {
+    let Some(fontisan) = fontisan_root() else {
+        return;
+    };
+    let goldens = fontisan.join("corpus").join("goldens");
+    let Some((want_sha, want_size)) = golden_sha(&goldens, "fonttools-test-t1-pfb", "format:ttf")
+    else {
+        return;
+    };
+    let input = corpus_font(&fontisan, "fonttools-test-t1-pfb", "TestT1-Regular.pfb");
+    let out = fontisan::convert::convert(
+        &input,
+        fontisan::convert::Target::Ttf,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect("converts");
+    eprintln!("pfb→ttf engine size={} sha={}", out.len(), sha(&out));
+    assert_eq!(out.len(), want_size, "size");
+    assert_eq!(sha(&out), want_sha, "pfb→ttf bytes vs the ruby golden");
+}

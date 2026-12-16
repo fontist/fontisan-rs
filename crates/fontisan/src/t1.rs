@@ -25,8 +25,11 @@ use crate::sfnt::{Error, ErrorClass};
 pub const TYPE1_PARSED: &str = "type1 parsed";
 
 /// The PFB segment markers.
+#[cfg(test)]
 const ASCII: u8 = 0x01;
+#[cfg(test)]
 const BINARY: u8 = 0x02;
+#[cfg(test)]
 const EOF: u8 = 0x03;
 
 fn facade(msg: impl Into<String>) -> Error {
@@ -86,42 +89,7 @@ pub fn op_error(accessor: &str) -> Error {
 /// Walk the PFB segments the way Ruby's parser does. `Ok(())` = the loader
 /// would build the Type 1 object; the error is the parser's own surface.
 pub fn parse_pfb(input: &[u8]) -> Result<(), Error> {
-    let mut at = 0usize;
-    let mut chunk = 0usize;
-    loop {
-        let kind = match input.get(at..at + 2) {
-            Some([0x80, t @ (ASCII | BINARY | EOF)]) => *t,
-            Some([a, b]) => {
-                return Err(facade(format!(
-                    "Invalid PFB: unknown chunk marker 0x{a:02X}{b:02X} at offset {at}"
-                )));
-            }
-            // Ruby treats running out of data between segments as a clean end.
-            Some(_) | None => return Ok(()),
-        };
-        at += 2;
-        if kind == EOF {
-            return Ok(());
-        }
-        let len = match input.get(at..at + 4) {
-            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
-            None => {
-                return Err(facade(format!(
-                    "Invalid PFB: chunk {chunk} header truncated at offset {at}"
-                )));
-            }
-        };
-        at += 4;
-        let kind_name = if kind == ASCII { "ASCII" } else { "binary" };
-        let remaining = input.len().saturating_sub(at);
-        if len > remaining {
-            return Err(facade(format!(
-                "Invalid PFB: {kind_name} chunk {chunk} length {len} exceeds remaining data"
-            )));
-        }
-        at += len;
-        chunk += 1;
-    }
+    crate::t1read::parse_pfb_parts(input).map(|_| ())
 }
 
 #[cfg(test)]

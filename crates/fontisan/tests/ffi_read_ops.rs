@@ -300,9 +300,8 @@ fn scan_one_file_matches_scan_goldens_through_the_abi() {
         }
     }
     eprintln!("abi scan: {matched} rows equal, {unsupported} unsupported");
-    // The PFB entries are the only unsupported ones left (dfont is served
-    // since #192 gap 5; the corpus PFA is not detected by either tier).
-    assert!(matched >= 40 && unsupported >= 1, "{matched}/{unsupported}");
+    // Type 1 is served since fontisan-rs#18; every scan golden row matches.
+    assert!(matched >= 40 && unsupported == 0, "{matched}/{unsupported}");
 }
 
 fn mixed_dir(corpus: &Path) -> (PathBuf, Vec<String>) {
@@ -337,8 +336,8 @@ fn scan_and_audit_dir_serve_a_mixed_directory_in_one_call() {
     let (dir, _) = mixed_dir(&corpus);
     let d = dir.to_str().unwrap().as_bytes();
     let scan = rows(call(OP_SCAN, 0, d), "scan dir");
-    // sorted by path; TTC is one row per member; the PFB row stays
-    // unsupported (dfont is served since #192 gap 5)
+    // sorted by path; TTC is one row per member; Type 1 is served natively
+    // since fontisan-rs#18 (dfont is served since #192 gap 5)
     let paths: Vec<_> = scan
         .iter()
         .map(|r| r["path"].as_str().unwrap().to_string())
@@ -354,7 +353,7 @@ fn scan_and_audit_dir_serve_a_mixed_directory_in_one_call() {
             .collect()
     };
     assert_eq!(status("TestDFONT.dfont"), ["ok"], "{paths:?}");
-    assert_eq!(status("TestT1-Regular.pfb"), ["unsupported"]);
+    assert_eq!(status("TestT1-Regular.pfb"), ["ok"]);
     assert_eq!(status("TestTTF.ttf"), ["ok"]);
     assert_eq!(status("TestTTC.ttc"), ["ok", "ok"]);
     let broken = scan
