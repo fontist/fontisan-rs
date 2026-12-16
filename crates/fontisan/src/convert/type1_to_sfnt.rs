@@ -310,13 +310,7 @@ fn build_hhea_table(font: &Type1Font) -> Vec<u8> {
     } else {
         bbox[3]
     };
-    let descent = if blue.len() >= 2 {
-        blue[0]
-    } else if blue.len() >= 1 {
-        blue[0]
-    } else {
-        bbox[1]
-    };
+    let descent = if blue.is_empty() { bbox[1] } else { blue[0] };
     let descent = descent.min(-1);
     let advance_max = (bbox[2] - bbox[0]) + 100;
     let num_glyphs = font.charstrings.len().max(1);
@@ -417,9 +411,7 @@ fn weight_class(weight: &str) -> u16 {
         200
     } else if w.contains("light") {
         300
-    } else if w.contains("regular") || w.contains("normal") {
-        400
-    } else if w.contains("medium") {
+    } else if w.contains("regular") || w.contains("normal") || w.contains("medium") {
         400
     } else if w.contains("semibold") || w.contains("semib") {
         600
@@ -683,16 +675,17 @@ pub(crate) fn to_otf_tables(font: &Type1Font) -> Result<Tables, ConvertError> {
     let font_name = font.font.font_name.clone().unwrap_or_default().into_bytes();
     let cff_data = outline_t2o::cff::cff_table(&values, font_name);
 
-    let mut tables: Tables = Vec::new();
-    tables.push((*b"head", build_head_table(font)));
-    tables.push((*b"hhea", build_hhea_table(font)));
-    tables.push((*b"maxp", build_maxp_table(font)));
-    tables.push((*b"name", build_name_table(font)));
-    tables.push((*b"OS/2", build_os2_table(font)));
-    tables.push((*b"post", build_post_table(font)));
-    tables.push((*b"cmap", build_cmap_table(font)));
-    tables.push((*b"hmtx", build_hmtx_table(&values)));
-    tables.push((*b"CFF ", cff_data));
+    let tables: Tables = vec![
+        (*b"head", build_head_table(font)),
+        (*b"hhea", build_hhea_table(font)),
+        (*b"maxp", build_maxp_table(font)),
+        (*b"name", build_name_table(font)),
+        (*b"OS/2", build_os2_table(font)),
+        (*b"post", build_post_table(font)),
+        (*b"cmap", build_cmap_table(font)),
+        (*b"hmtx", build_hmtx_table(&values)),
+        (*b"CFF ", cff_data),
+    ];
     Ok(tables)
 }
 
