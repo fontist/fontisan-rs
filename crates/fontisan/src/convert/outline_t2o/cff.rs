@@ -184,7 +184,7 @@ fn top_dict(charstrings: usize, private: Option<(usize, usize)>) -> Vec<u8> {
 }
 
 /// `CffTableBuilder#build_cff_table` with no local subrs.
-pub(super) fn cff_table(charstrings: &[Vec<u8>], font_name: Vec<u8>) -> Vec<u8> {
+pub(crate) fn cff_table(charstrings: &[Vec<u8>], font_name: Vec<u8>) -> Vec<u8> {
     let name_idx = index(&[font_name]);
     let string_idx = index(&[]);
     let global_idx = index(&[]);
@@ -196,24 +196,23 @@ pub(super) fn cff_table(charstrings: &[Vec<u8>], font_name: Vec<u8>) -> Vec<u8> 
     dict_int(&mut private, 0);
     private.push(21);
 
-    let top_start = 4 + name_idx.len();
-    // pass 1
-    let string_start = top_start + 100;
-    let cs_off = string_start + string_idx.len() + global_idx.len();
-    let top1 = index(&[top_dict(cs_off, None)]);
-    // pass 2
-    let cs_off = top_start + top1.len() + string_idx.len() + global_idx.len();
-    let priv_off = cs_off + cs_idx.len();
-    let top2 = index(&[top_dict(cs_off, Some((private.len(), priv_off)))]);
-    // pass 3 (offsets from pass 2's size, as Ruby does)
-    let cs_off = top_start + top2.len() + string_idx.len() + global_idx.len();
-    let priv_off = cs_off + cs_idx.len();
-    let top3 = index(&[top_dict(cs_off, Some((private.len(), priv_off)))]);
+    let base = 4 + name_idx.len() + string_idx.len() + global_idx.len();
+    let mut top_size = 0usize;
+    let mut top_idx = Vec::new();
+    for _ in 0..8 {
+        let cs_off = base + top_size;
+        let priv_off = cs_off + cs_idx.len();
+        top_idx = index(&[top_dict(cs_off, Some((private.len(), priv_off)))]);
+        if top_idx.len() == top_size {
+            break;
+        }
+        top_size = top_idx.len();
+    }
 
     let mut out = vec![1, 0, 4, 4];
     for part in [
         &name_idx,
-        &top3,
+        &top_idx,
         &string_idx,
         &global_idx,
         &cs_idx,

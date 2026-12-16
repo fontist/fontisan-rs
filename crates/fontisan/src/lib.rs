@@ -21,7 +21,9 @@ pub mod scan;
 pub mod sfnt;
 pub mod subset;
 mod t1;
+mod t1read;
 mod t2interp;
+mod type1_data;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

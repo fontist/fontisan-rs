@@ -6,7 +6,7 @@
 //! The output is byte-literal Ruby, including its defects (the Name INDEX
 //! that OTS rejects, the trailing empty local-subr INDEX).
 
-mod cff;
+pub(crate) mod cff;
 mod glyf;
 mod name;
 

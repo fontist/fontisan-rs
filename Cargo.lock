@@ -273,6 +273,7 @@ dependencies = [
  "flate2",
  "miniz_oxide",
  "read-fonts",
+ "regex",
  "serde_json",
  "sha2",
  "skrifa",

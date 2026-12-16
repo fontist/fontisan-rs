@@ -13,6 +13,7 @@ mod svg;
 mod t1_from_glyf;
 mod t1_from_sfnt;
 mod t1write;
+mod type1_to_sfnt;
 mod woff1;
 mod writer;
 
@@ -352,15 +353,27 @@ pub fn convert(
     // 1h-coll: collection sources (ttcf, or a WOFF2 with the ttcf flavor).
     let woff2_collection = input.starts_with(b"wOF2") && input.get(4..8) == Some(b"ttcf");
     if matches!(format, Some(Format::Pfa | Format::Pfb)) {
-        if format == Some(Format::Pfb) {
-            if let Err(e) = crate::t1::parse_pfb(input) {
-                return Err(ConvertError::new(e.class.ruby_name(), e.message));
-            }
-        }
-        // Ruby's FormatConverter hits `table_data` on the Type 1 object.
-        return Err(ConvertError::transform(
-            "undefined method 'table_data' for an instance of Fontisan::Type1Font",
-        ));
+        let target_name = match target {
+            Target::Ttf => "ttf",
+            Target::Otf => "otf",
+            Target::Woff => "woff",
+            Target::Woff2 => "woff2",
+            Target::Ttc => "ttc",
+            Target::Otc => "otc",
+            Target::Svg => "svg",
+            Target::Type1 => "type1",
+        };
+        return match target {
+            Target::Otf => type1_to_sfnt::convert_to_otf(input),
+            Target::Ttf => type1_to_sfnt::convert_to_ttf(input),
+            Target::Woff | Target::Woff2 | Target::Svg => Err(ConvertError::transform(format!(
+                "Transformation failed: No strategy available for type1 → {target_name}"
+            ))),
+            Target::Ttc | Target::Otc | Target::Type1 => Err(ConvertError::transform(format!(
+                "Transformation failed: Conversion from type1 to {target_name} is not supported. \
+                 Available targets for type1: otf, ttf, woff, woff2, svg"
+            ))),
+        };
     }
     if format == Some(Format::Dfont) {
         // Ruby routes a dfont source through CollectionConverter, which

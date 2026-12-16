@@ -38,7 +38,13 @@ fn payload(r: &FontisanResult) -> Vec<u8> {
 }
 
 fn corpus_font(name: &str) -> Option<Vec<u8>> {
-    std::fs::read(corpus()?.join("fonts").join(name)).ok()
+    let corpus = corpus()?;
+    let nested = corpus.join("fonts").join(name);
+    if let Ok(bytes) = std::fs::read(&nested) {
+        return Some(bytes);
+    }
+    let flat = name.rsplit('/').next().unwrap_or(name);
+    std::fs::read(corpus.join("fonts").join(flat)).ok()
 }
 
 const HAS_TABLE: &str = "Fontisan::InvalidFontError: Malformed font data (NoMethodError): undefined method \
@@ -75,8 +81,9 @@ fn read_audit_and_outline_surfaces_name_has_table() {
     assert!(text.contains("undefined method 'has_table?'"), "{text}");
 
     // OP_AUDIT: the same surface through the audit op.
-    let mut input = (3u32).to_be_bytes().to_vec();
-    input.extend_from_slice(b"t.ttf");
+    let name = b"t.ttf";
+    let mut input = (name.len() as u32).to_be_bytes().to_vec();
+    input.extend_from_slice(name);
     input.extend_from_slice(&font);
     let (status, out) = call(&request(OP_AUDIT, &input, 0));
     assert_eq!(status, FontisanStatus::ReadFailed as i32);
@@ -141,7 +148,7 @@ fn glyph_lookup_and_instance_surfaces() {
 }
 
 #[test]
-fn convert_wraps_table_data_in_the_transform_prefix() {
+fn convert_serves_type1_sources_through_the_engine() {
     let Some(font) = corpus_font("fonttools-test-t1-pfb/TestT1-Regular.pfb") else {
         return;
     };
@@ -150,14 +157,26 @@ fn convert_wraps_table_data_in_the_transform_prefix() {
     input.extend_from_slice(&0i64.to_be_bytes());
     input.extend_from_slice(&font);
     let (status, out) = call(&request(OP_CONVERT, &input, 0));
+    assert_eq!(status, FontisanStatus::Ok as i32);
+    let r = unsafe { out.as_ref().unwrap() };
+    let bytes = payload(r);
+    unsafe { fontisan_result_free(out) };
+    assert_eq!(bytes.len(), 1084);
+    assert_eq!(&bytes[..4], &[0, 1, 0, 0]);
+
+    // A target FormatConverter has no strategy for reports Ruby's message.
+    let mut input = 2u32.to_be_bytes().to_vec(); // woff
+    input.extend_from_slice(&0u32.to_be_bytes());
+    input.extend_from_slice(&0i64.to_be_bytes());
+    input.extend_from_slice(&font);
+    let (status, out) = call(&request(OP_CONVERT, &input, 0));
     assert_eq!(status, FontisanStatus::ConvertFailed as i32);
     let r = unsafe { out.as_ref().unwrap() };
     let text = message(r);
     unsafe { fontisan_result_free(out) };
-    assert_eq!(
-        text,
-        "Fontisan::Error: Conversion failed: Transformation failed: \
-         undefined method 'table_data' for an instance of Fontisan::Type1Font"
+    assert!(
+        text.contains("No strategy available for type1 → woff"),
+        "{text}"
     );
 }
 

@@ -2,12 +2,11 @@
 //! `Fontisan::Scan` / `Reference.scan` (docs/reference-facade.md, "Scan row"),
 //! built from the sfnt model and the `indexability` profile.
 //!
-//! dfont and Type 1 (PFA/PFB) are not read natively: such a file yields ONE row
-//! with [`RowStatus::Unsupported`] and no other fields, for the caller to route
-//! to Ruby. Everything else, including WOFF/WOFF2, collections and malformed
-//! input, is reproduced, failures included: what fontist would raise is recorded
-//! in the row's [`RowErrors`], never raised.
-use crate::indexability::{self, IndexabilityReport};
+//! Every format, including WOFF/WOFF2, Type 1 (PFB/PFA), collections and
+//! malformed input, is reproduced, failures included: what fontist would raise
+//! is recorded in the row's [`RowErrors`], never raised. [`RowStatus::Unsupported`]
+//! remains for callers that still route an unreadable format to Ruby.
+use crate::indexability::{self, IndexIssue, IndexabilityReport};
 pub use crate::json::Json;
 use crate::sfnt::{Error, Font, Format, LoadingMode, Name, Options, detect_format, face_count};
 use sha2::{Digest, Sha256};
@@ -103,9 +102,7 @@ pub fn scan_bytes(bytes: &[u8], path: &str) -> Vec<Row> {
         is_collection: format.is_some_and(Format::is_collection),
     };
     if matches!(format, Some(Format::Pfa | Format::Pfb)) {
-        let mut row = facts.base(None, 0);
-        row.status = RowStatus::Unsupported;
-        return vec![row];
+        return vec![type1_row(bytes, &facts, format.unwrap())];
     }
     if !facts.is_collection {
         return vec![face_row(bytes, &facts, None, 1)];
@@ -179,6 +176,52 @@ fn unreadable_row(path: &str, e: &std::io::Error) -> Row {
     let mut row = facts.base(None, 0);
     row.errors.font_file = Some(font_file_error(&info));
     row.errors.collection_file = Some(load_error(&info));
+    row
+}
+
+fn type1_validation() -> IndexabilityReport {
+    let message = "Exception during check execution: NoMethodError - undefined method \
+                   'table' for an instance of Fontisan::Type1Font";
+    let issues: Vec<IndexIssue> = (0..8)
+        .map(|_| IndexIssue {
+            severity: "error",
+            category: "check_execution",
+            message: message.to_string(),
+            location: None,
+        })
+        .collect();
+    let error_summary = issues
+        .iter()
+        .map(|i| format!("{}: {}", i.category, i.message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    IndexabilityReport {
+        valid: false,
+        status: "invalid",
+        issues,
+        error_summary,
+    }
+}
+
+/// The scan row of a Type 1 file: the container parse decides whether the
+/// file loads; a loaded Type1Font then fails every check on `table`.
+fn type1_row(bytes: &[u8], facts: &Facts, format: Format) -> Row {
+    let mut row = facts.base(None, 1);
+    row.errors.collection_file = Some(not_a_collection());
+    let parsed = match format {
+        Format::Pfb => crate::t1read::parse_pfb_parts(bytes).map(|_| ()),
+        _ => crate::t1read::parse_pfa_parts(bytes).map(|_| ()),
+    };
+    if let Err(e) = parsed {
+        row.errors.font_file = Some(font_file_error(&info(&e)));
+        return row;
+    }
+    row.validation = Some(type1_validation());
+    let missing_table = ErrInfo {
+        class: "NoMethodError".into(),
+        message: "undefined method 'table' for an instance of Fontisan::Type1Font".into(),
+    };
+    row.errors.font_file = Some(font_file_error(&missing_table));
     row
 }
 

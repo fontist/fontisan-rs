@@ -143,6 +143,15 @@ fn decode(input: &[u8]) -> Result<Vec<u8>, SubsetError> {
         Some(Format::Woff2Collection) => crate::sfnt::woff2_view::collection(input, 0)
             .map_err(|e| wrap(format!("{e:?}")))?
             .map_err(|_| wrap("collection index out of range".to_string())),
+        Some(Format::Pfb | Format::Pfa) => {
+            let parsed = match sfnt::detect_format(input) {
+                Some(Format::Pfb) => crate::t1read::parse_pfb_parts(input).map(|_| ()),
+                _ => crate::t1read::parse_pfa_parts(input).map(|_| ()),
+            };
+            parsed.map_err(|e| SubsetError::new(e.class.ruby_name(), e.message))?;
+            let e = crate::t1::op_error("table");
+            Err(SubsetError::new(e.class.ruby_name(), e.message))
+        }
         _ => Err(SubsetError::new(
             "Fontisan::InvalidFontError",
             "unrecognised font format",
