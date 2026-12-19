@@ -1,0 +1,1515 @@
+//! Fontspector universal-profile checks: the Ruby `:fontspector` audit
+//! profile (`CheckRegistry::PROFILES[:fontspector]`) ported to Rust, with the
+//! same check ids, severities, messages and locations.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::audit::ruby::{check_error, float_to_s, need};
+use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
+use crate::sfnt::{Cmap, Font, Format, Name, OutlineKind};
+
+pub const REGISTRY: &[(&str, CheckFn)] = &[
+    ("sfnt_version", sfnt_version),
+    ("unwanted_tables", unwanted_tables),
+    ("unwanted_aat_tables", unwanted_aat_tables),
+    ("linegaps", linegaps),
+    ("os2_metrics_match_hhea", os2_metrics_match_hhea),
+    ("integer_ppem_if_hinted", integer_ppem_if_hinted),
+    ("whitespace_glyphs", whitespace_glyphs),
+    ("whitespace_widths", whitespace_widths),
+    ("dsig", dsig),
+    ("no_mac_entries", no_mac_entries),
+    ("control_chars", control_chars),
+    ("name/trailing_spaces", name_trailing_spaces),
+    (
+        "name/no_copyright_on_description",
+        name_no_copyright_on_description,
+    ),
+    ("smart_dropout", smart_dropout),
+    ("name/char_restrictions", name_char_restrictions),
+    (
+        "name/family_and_style_max_length",
+        name_family_and_style_max_length,
+    ),
+    ("mandatory_avar_table", mandatory_avar_table),
+    ("varfont/unsupported_axes", varfont_unsupported_axes),
+    ("fvar_instance_ps_names", fvar_instance_ps_names),
+    ("fvar_name_entries", fvar_name_entries),
+    ("soft_hyphen", soft_hyphen),
+    ("rupee", rupee),
+    ("math_signs_width", math_signs_width),
+    ("cmap/format_12", cmap_format_12),
+    ("no_vert_and_vrt2", no_vert_and_vrt2),
+    (
+        "colr_glyph_entry_with_no_layers",
+        colr_glyph_entry_with_no_layers,
+    ),
+    ("varfont/instances_in_order", varfont_instances_in_order),
+    ("required_tables", required_tables),
+    ("name/italic_names", name_italic_names),
+    ("mandatory_glyphs", mandatory_glyphs),
+    (
+        "empty_glyph_on_gid1_for_colrv0",
+        empty_glyph_on_gid1_for_colrv0,
+    ),
+    ("typoascender_exceeds_Agrave", typoascender_exceeds_agrave),
+];
+
+/// Run every fontspector check; a check that errs becomes a fatal
+/// `"Check <code> failed to execute: <Class>: <message>"` issue.
+pub fn run_checks(font: &Font<'_>) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for (code, check) in REGISTRY {
+        match check(font) {
+            Ok(v) => issues.extend(v),
+            Err(e) => issues.push(e.into_issue(code)),
+        }
+    }
+    issues
+}
+
+fn err(code: &'static str, message: impl Into<String>, loc: &str) -> Issue {
+    Issue::new(code, Severity::Error, message).at(loc)
+}
+
+fn warn(code: &'static str, message: impl Into<String>, loc: &str) -> Issue {
+    Issue::new(code, Severity::Warning, message).at(loc)
+}
+
+fn info(code: &'static str, message: impl Into<String>, loc: &str) -> Issue {
+    Issue::new(code, Severity::Info, message).at(loc)
+}
+
+fn cmap_map(cmap: &Cmap) -> HashMap<u32, u32> {
+    cmap.mappings().into_iter().collect()
+}
+
+/// The parsed `hmtx` context (`Hmtx#parse_with_context`): the `hMetrics`
+/// advance widths, read with the hhea/maxp context the Ruby checks pass.
+struct HmtxMetrics {
+    advances: Vec<u32>,
+    num_glyphs: u32,
+}
+
+/// Ruby's `hmtx.parse_with_context(hhea.number_of_h_metrics, maxp.num_glyphs)`:
+/// the argument checks and hmtx reads with the exception classes/messages the
+/// Ruby method raises (`ArgumentError`, `Fontisan::CorruptedTableError`).
+fn hmtx_parse(
+    font: &Font<'_>,
+    number_of_h_metrics: u16,
+    num_glyphs: u16,
+) -> Result<HmtxMetrics, CheckError> {
+    let n = usize::from(number_of_h_metrics);
+    let num_glyphs = usize::from(num_glyphs);
+    let arg_error = |message: String| CheckError::new("ArgumentError", message);
+    if n < 1 {
+        return Err(arg_error(format!(
+            "numberOfHMetrics must be >= 1, got: {n}"
+        )));
+    }
+    if num_glyphs < 1 {
+        return Err(arg_error(format!(
+            "numGlyphs must be >= 1, got: {num_glyphs}"
+        )));
+    }
+    if n > num_glyphs {
+        return Err(arg_error(format!(
+            "numberOfHMetrics ({n}) cannot exceed numGlyphs ({num_glyphs})"
+        )));
+    }
+    let data = font.table_data("hmtx").unwrap_or(&[]);
+    let corrupted = |message: String| CheckError::new("Fontisan::CorruptedTableError", message);
+    let mut advances = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = i * 4;
+        let Some(metric) = data.get(off..off + 4) else {
+            return Err(corrupted(format!(
+                "Insufficient data for hMetric at index {i}"
+            )));
+        };
+        advances.push(u32::from(u16::from_be_bytes([metric[0], metric[1]])));
+    }
+    for j in 0..(num_glyphs - n) {
+        let off = n * 4 + j * 2;
+        if data.get(off..off + 2).is_none() {
+            return Err(corrupted(format!("Insufficient data for LSB at index {j}")));
+        }
+    }
+    Ok(HmtxMetrics {
+        advances,
+        num_glyphs: num_glyphs as u32,
+    })
+}
+
+/// `hmtx.metric_for(gid)[:advance_width]`, after [`hmtx_parse`]: `None` when
+/// the glyph is out of range.
+fn hmtx_advance(metrics: &HmtxMetrics, gid: u32) -> Option<u32> {
+    if gid >= metrics.num_glyphs {
+        return None;
+    }
+    let i = gid as usize;
+    metrics.advances.get(i).or(metrics.advances.last()).copied()
+}
+
+/// Ruby `format_number`: integral floats print as integers.
+fn format_number(v: f64) -> String {
+    if v == (v as i64) as f64 {
+        (v as i64).to_string()
+    } else {
+        float_to_s(v)
+    }
+}
+
+/// Ruby `String#strip` whitespace set.
+fn rb_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\0')
+}
+
+fn rb_rstrip(s: &str) -> &str {
+    s.trim_end_matches(rb_space)
+}
+
+fn rb_lstrip(s: &str) -> &str {
+    s.trim_start_matches(rb_space)
+}
+
+// ── sfnt_version ────────────────────────────────────────────────────────────
+
+/// Ruby's `font.header.sfnt_version`: the WOFF/WOFF2 header objects have no
+/// such method, so the check raises `NoMethodError` (a fatal issue).
+fn sfnt_version_value(font: &Font<'_>) -> Result<u32, CheckError> {
+    match font.format() {
+        Format::Woff => Err(CheckError::new(
+            "NoMethodError",
+            "undefined method 'sfnt_version' for #<Fontisan::WoffHeader>",
+        )),
+        Format::Woff2 => Err(CheckError::new(
+            "NoMethodError",
+            "undefined method 'sfnt_version' for #<Fontisan::Woff2::Woff2Header>",
+        )),
+        _ => Ok(font.sfnt_version),
+    }
+}
+
+fn sfnt_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let v = sfnt_version_value(font)?;
+    if font.has_table("glyf") && v != 0x0001_0000 {
+        return Ok(vec![err(
+            "sfnt_version",
+            format!(
+                "Font with TrueType outlines has incorrect sfntVersion value 0x{v:08X} (expected 0x00010000)"
+            ),
+            "header.sfntVersion",
+        )]);
+    }
+    if (font.has_table("CFF ") || font.has_table("CFF2")) && v != 0x4F54_544F {
+        return Ok(vec![err(
+            "sfnt_version",
+            format!(
+                "Font with CFF data has incorrect sfntVersion value 0x{v:08X} (expected 'OTTO' 0x4F54544F)"
+            ),
+            "header.sfntVersion",
+        )]);
+    }
+    Ok(vec![])
+}
+
+// ── unwanted_tables / unwanted_aat_tables ──────────────────────────────────
+
+const UNWANTED_TABLES: &[(&str, &str)] = &[
+    ("FFTM", "redundant FontForge timestamp info"),
+    ("TTFA", "redundant TTFAutohint table"),
+    ("TSI0", "data only used in VTT"),
+    ("TSI1", "data only used in VTT"),
+    ("TSI2", "data only used in VTT"),
+    ("TSI3", "data only used in VTT"),
+    ("TSI5", "data only used in VTT"),
+    ("TSIC", "data only used in VTT"),
+    ("TSIV", "data only used in VOLT"),
+    ("TSIP", "data only used in VOLT"),
+    ("TSIS", "data only used in VOLT"),
+    ("TSID", "data only used in VOLT"),
+    ("TSIJ", "data only used in VOLT"),
+    ("TSIB", "data only used in VOLT"),
+    ("prop", "AAT table; new fonts should not use it"),
+    ("Debg", "FontTools debugging table"),
+];
+
+fn unwanted_tables(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut v = Vec::new();
+    for (tag, reason) in UNWANTED_TABLES {
+        if font.has_table(tag) {
+            v.push(err(
+                "unwanted_tables",
+                format!("Unwanted table '{tag}': {reason}"),
+                &format!("tables.{tag}"),
+            ));
+        }
+    }
+    Ok(v)
+}
+
+const UNWANTED_AAT_TABLES: &[&str] = &[
+    "acnt", "ankr", "bdat", "bhed", "bloc", "bmap", "bsln", "EBSC", "fdsc", "feat", "fond", "gcid",
+    "just", "kerx", "lcar", "ltag", "mort", "morx", "opbd", "prop", "trak", "xref", "Zaph",
+];
+
+fn unwanted_aat_tables(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut v = Vec::new();
+    for tag in UNWANTED_AAT_TABLES {
+        if font.has_table(tag) {
+            v.push(err(
+                "unwanted_aat_tables",
+                format!("Unwanted AAT table '{tag}' was found in the font and should be removed"),
+                &format!("tables.{tag}"),
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── linegaps ────────────────────────────────────────────────────────────────
+
+fn linegaps(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !(font.has_table("OS/2") && font.has_table("hhea")) {
+        return Ok(vec![]);
+    }
+    let os2 = need(font.os2(), "s_typo_line_gap")?;
+    let hhea = need(font.hhea(), "line_gap")?;
+    let mut v = Vec::new();
+    if hhea.line_gap != 0 {
+        v.push(warn(
+            "linegaps",
+            format!("hhea lineGap is not equal to 0 (is {})", hhea.line_gap),
+            "hhea.lineGap",
+        ));
+    }
+    if os2.s_typo_line_gap != 0 {
+        v.push(warn(
+            "linegaps",
+            format!(
+                "OS/2 sTypoLineGap is not equal to 0 (is {})",
+                os2.s_typo_line_gap
+            ),
+            "OS/2.sTypoLineGap",
+        ));
+    }
+    Ok(v)
+}
+
+// ── os2_metrics_match_hhea ─────────────────────────────────────────────────
+
+const CJK_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x11FF),
+    (0x3040, 0x309F),
+    (0x30A0, 0x30FF),
+    (0x31F0, 0x31FF),
+    (0x3100, 0x312F),
+    (0x31A0, 0x31BF),
+    (0x3130, 0x318F),
+    (0x3200, 0x32FF),
+    (0x3300, 0x33FF),
+    (0xAC00, 0xD7AF),
+    (0x4E00, 0x9FFF),
+    (0x2E80, 0x2EFF),
+    (0x2F00, 0x2FDF),
+    (0x2FF0, 0x2FFF),
+    (0x3400, 0x4DBF),
+    (0x20000, 0x2A6DF),
+    (0x3190, 0x319F),
+    (0x31C0, 0x31EF),
+    (0xF900, 0xFAFF),
+    (0x2F800, 0x2FA1F),
+];
+
+fn is_cjk(cp: u32) -> bool {
+    CJK_RANGES.iter().any(|(lo, hi)| (*lo..=*hi).contains(&cp))
+}
+
+fn cjk_font(font: &Font<'_>) -> bool {
+    let Ok(Some(cmap)) = font.cmap() else {
+        return false;
+    };
+    cmap.codepoints()
+        .into_iter()
+        .filter(|cp| is_cjk(*cp))
+        .count()
+        > 150
+}
+
+fn os2_metrics_match_hhea(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !(font.has_table("OS/2") && font.has_table("hhea")) || cjk_font(font) {
+        return Ok(vec![]);
+    }
+    let os2 = need(font.os2(), "s_typo_ascender")?;
+    let hhea = need(font.hhea(), "ascent")?;
+    let mut v = Vec::new();
+    if os2.s_typo_ascender != hhea.ascent {
+        v.push(err(
+            "os2_metrics_match_hhea",
+            format!(
+                "OS/2 sTypoAscender ({}) and hhea ascent ({}) must be equal.",
+                os2.s_typo_ascender, hhea.ascent
+            ),
+            "OS/2.sTypoAscender",
+        ));
+    }
+    if os2.s_typo_descender != hhea.descent {
+        v.push(err(
+            "os2_metrics_match_hhea",
+            format!(
+                "OS/2 sTypoDescender ({}) and hhea descent ({}) must be equal.",
+                os2.s_typo_descender, hhea.descent
+            ),
+            "OS/2.sTypoDescender",
+        ));
+    }
+    if os2.s_typo_line_gap != hhea.line_gap {
+        v.push(err(
+            "os2_metrics_match_hhea",
+            format!(
+                "OS/2 sTypoLineGap ({}) and hhea lineGap ({}) must be equal.",
+                os2.s_typo_line_gap, hhea.line_gap
+            ),
+            "OS/2.sTypoLineGap",
+        ));
+    }
+    Ok(v)
+}
+
+// ── integer_ppem_if_hinted ─────────────────────────────────────────────────
+
+fn integer_ppem_if_hinted(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fpgm") {
+        return Ok(vec![]);
+    }
+    let head = need(font.head(), "flags")?;
+    if head.flags & 0x0008 != 0 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "integer_ppem_if_hinted",
+        "This is a hinted font, so it must have bit 3 set on the flags of the head table, so that PPEM values will be rounded into an integer value.",
+        "head.flags",
+    )])
+}
+
+// ── whitespace_glyphs / whitespace_widths ──────────────────────────────────
+
+fn whitespace_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let set: HashSet<u32> = cmap.codepoints().into_iter().collect();
+    let mut v = Vec::new();
+    for cp in [0x0020u32, 0x00A0] {
+        if !set.contains(&cp) {
+            v.push(err(
+                "whitespace_glyphs",
+                format!("Whitespace glyph missing for codepoint 0x{cp:04X}"),
+                "cmap",
+            ));
+        }
+    }
+    Ok(v)
+}
+
+fn whitespace_widths(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    // Ruby: cmap = font.table("cmap"); hmtx = font.table("hmtx");
+    //       hhea = font.table("hhea"); maxp = font.table("maxp")
+    //       return [] unless cmap && hmtx && hhea && maxp
+    let cmap = font.cmap().map_err(check_error)?;
+    let has_hmtx = font.has_table("hmtx");
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let (Some(cmap), true, Some(hhea), Some(maxp)) = (cmap, has_hmtx, hhea, maxp) else {
+        return Ok(vec![]);
+    };
+    let map = cmap_map(&cmap);
+    let (Some(&space), Some(&nbsp)) = (map.get(&0x0020), map.get(&0x00A0)) else {
+        return Ok(vec![]);
+    };
+    let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
+    let space_width = hmtx_advance(&metrics, space).unwrap_or(0);
+    let nbsp_width = hmtx_advance(&metrics, nbsp).unwrap_or(0);
+    if space_width == nbsp_width {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "whitespace_widths",
+        format!(
+            "The space glyph is {space_width} font units wide, non-breaking space is {nbsp_width} font units wide; both should be positive and the same."
+        ),
+        "hmtx.advanceWidth",
+    )])
+}
+
+// ── dsig ───────────────────────────────────────────────────────────────────
+
+fn dsig(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("DSIG") {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "dsig",
+        "This font has a digital signature (DSIG table) which is only required on old programs like MS Office 2013 in order to work properly. The current recommendation is to completely remove the DSIG table.",
+        "tables.DSIG",
+    )])
+}
+
+// ── no_mac_entries ─────────────────────────────────────────────────────────
+
+fn no_mac_entries(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for r in &name.records {
+        if r.platform_id == 1 {
+            v.push(err(
+                "no_mac_entries",
+                format!(
+                    "Please remove name ID {} (Macintosh platform=1 name record)",
+                    r.name_id
+                ),
+                &format!("name.nameID.{}.platform", r.name_id),
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── control_chars ──────────────────────────────────────────────────────────
+
+fn control_chars(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let set: HashSet<u32> = cmap.codepoints().into_iter().collect();
+    let mut v = Vec::new();
+    for cp in 0x01u32..=0x1F {
+        if cp == 0x0D || !set.contains(&cp) {
+            continue;
+        }
+        v.push(err(
+            "control_chars",
+            format!("Unacceptable control character U+{cp:04X} found in font"),
+            &format!("cmap.U+{cp:04X}"),
+        ));
+    }
+    Ok(v)
+}
+
+// ── name/trailing_spaces ───────────────────────────────────────────────────
+
+fn name_trailing_spaces(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for rec in &name.records {
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let info = format!(
+            "{}/{}/{}/{}",
+            rec.platform_id, rec.encoding_id, rec.language_id, rec.name_id
+        );
+        let loc = format!("name.{info}");
+        if value != rb_rstrip(&value) {
+            v.push(err(
+                "name/trailing_spaces",
+                format!(
+                    "Name table record {info} has trailing spaces that must be removed: `{value}`"
+                ),
+                &loc,
+            ));
+        }
+        if value != rb_lstrip(&value) {
+            v.push(err(
+                "name/trailing_spaces",
+                format!(
+                    "Name table record {info} has leading spaces that must be removed: `{value}`"
+                ),
+                &loc,
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── name/no_copyright_on_description ───────────────────────────────────────
+
+fn name_no_copyright_on_description(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let offending = name
+        .records
+        .iter()
+        .any(|r| r.name_id == 10 && name.decode(r).is_some_and(|s| s.contains("opyright")));
+    if !offending {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "name/no_copyright_on_description",
+        "Some name records with ID=10 (NameID.DESCRIPTION) containing copyright info should be removed (perhaps these were added by a longstanding FontLab Studio 5.x bug that copied copyright notices to them.)",
+        "name.nameID.10",
+    )])
+}
+
+// ── smart_dropout ──────────────────────────────────────────────────────────
+
+const SMART_DROPOUT_SEQ: &[u8] = &[0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x04, 0x8D];
+
+fn smart_dropout(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") || !font.has_table("prep") || font.has_table("TSI5") {
+        return Ok(vec![]);
+    }
+    let prep = font.table_data("prep").unwrap_or(&[]);
+    let found = prep
+        .windows(SMART_DROPOUT_SEQ.len())
+        .any(|w| w == SMART_DROPOUT_SEQ);
+    if found {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "smart_dropout",
+        "The 'prep' table does not contain TrueType instructions enabling smart dropout control. To fix, export the font with autohinting enabled, or run ttfautohint on the font, or run the `gftools fix-nonhinting` script.",
+        "prep",
+    )])
+}
+
+// ── name/char_restrictions ─────────────────────────────────────────────────
+
+fn bad_postscript_char(c: char) -> bool {
+    !c.is_ascii() || (c as u32) < 0x20 || c as u32 == 0x7F || "[]{}()<>/%".contains(c)
+}
+
+fn name_char_restrictions(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for id in [6u16, 20] {
+        for rec in &name.records {
+            if rec.name_id != id {
+                continue;
+            }
+            let Some(value) = name.decode(rec) else {
+                continue;
+            };
+            if value.chars().any(bad_postscript_char) {
+                v.push(err(
+                    "name/char_restrictions",
+                    format!(
+                        "Some namerecords with ID={id} (PostScript name) '{value}' contain disallowed characters."
+                    ),
+                    &format!("name.nameID.{id}"),
+                ));
+            }
+        }
+    }
+    for rec in &name.records {
+        if rec.name_id != 25 {
+            continue;
+        }
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if !value.chars().all(|c| c.is_ascii_alphanumeric()) {
+            v.push(err(
+                "name/char_restrictions",
+                format!(
+                    "Some namerecords with ID=25 (Variations PostScript Name Prefix) '{value}' contain disallowed characters."
+                ),
+                "name.nameID.25",
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── name/family_and_style_max_length ──────────────────────────────────────
+
+const RIBBI_SUFFIXES: &[&str] = &[" Regular", " Bold Italic", " Bold", " Italic"];
+
+fn strip_ribbi(text: &str) -> String {
+    RIBBI_SUFFIXES
+        .iter()
+        .fold(text.to_string(), |acc, s| acc.replacen(s, "", 1))
+}
+
+fn by_platform(name: &Name, name_id: u16) -> HashMap<(u16, u16, u16), String> {
+    let mut map = HashMap::new();
+    for rec in &name.records {
+        if rec.name_id == name_id {
+            map.insert(
+                (rec.platform_id, rec.encoding_id, rec.language_id),
+                name.decode(rec).unwrap_or_default(),
+            );
+        }
+    }
+    map
+}
+
+fn name_family_and_style_max_length(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for rec in &name.records {
+        if rec.name_id != 4 {
+            continue;
+        }
+        let text = strip_ribbi(&name.decode(rec).unwrap_or_default());
+        let len = text.chars().count();
+        if len > 32 {
+            let too_long = len - 32;
+            v.push(err(
+                "name/family_and_style_max_length",
+                format!(
+                    "Name ID 4 'Full Font Name' exceeds 32 characters ({too_long} characters too long). This has been found to cause problems with the dropdown menu in old versions of Microsoft Word as well as shaping issues for some accented letters in Microsoft Word on Windows 10 and 11."
+                ),
+                "name.nameID.4",
+            ));
+        }
+    }
+    for rec in &name.records {
+        if rec.name_id != 6 {
+            continue;
+        }
+        let text = name.decode(rec).unwrap_or_default();
+        let len = text.chars().count();
+        if len > 27 {
+            let too_long = len - 27;
+            v.push(warn(
+                "name/family_and_style_max_length",
+                format!(
+                    "Name ID 6 'PostScript Name' exceeds 27 characters ({too_long} characters too long). This has been found to cause problems with PostScript printers, especially on Mac platforms."
+                ),
+                "name.nameID.6",
+            ));
+        }
+    }
+    if font.has_table("fvar") {
+        if let Some(fvar) = font.fvar().map_err(check_error)? {
+            let families = by_platform(&name, 1);
+            let typo_families = by_platform(&name, 16);
+            for instance in &fvar.instances {
+                let subfamily_id = instance.name_id;
+                for rec in &name.records {
+                    if rec.name_id != subfamily_id {
+                        continue;
+                    }
+                    let key = (rec.platform_id, rec.encoding_id, rec.language_id);
+                    let family = typo_families.get(&key).or_else(|| families.get(&key));
+                    let Some(family) = family else {
+                        continue;
+                    };
+                    let full = format!("{family} {}", name.decode(rec).unwrap_or_default());
+                    let len = full.chars().count();
+                    if len > 32 {
+                        let too_long = len - 32;
+                        v.push(err(
+                            "name/family_and_style_max_length",
+                            format!(
+                                "Variable font instance name '{full}' formed by space-separated concatenation of font family name (nameID 1) and instance subfamily nameID {subfamily_id} exceeds 32 characters ({too_long} characters too long). This has been found to cause shaping issues for some accented letters in Microsoft Word on Windows 10 and 11."
+                            ),
+                            "fvar.instance",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
+// ── mandatory_avar_table ───────────────────────────────────────────────────
+
+fn mandatory_avar_table(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") || font.has_table("avar") {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "mandatory_avar_table",
+        "The font does not include an avar table. If the progression rates of axes is linear and no user-mapping is expected, this is fine, and this check can be ignored or excluded.",
+        "avar",
+    )])
+}
+
+// ── varfont/unsupported_axes ───────────────────────────────────────────────
+
+fn varfont_unsupported_axes(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let fvar = need(font.fvar(), "axes")?;
+    if !fvar.axes.iter().any(|a| a.tag == "ital") {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "varfont/unsupported_axes",
+        "The 'ital' axis is not supported yet in Google Chrome.",
+        "fvar.axes.ital",
+    )])
+}
+
+// ── fvar_instance_ps_names ─────────────────────────────────────────────────
+
+fn fvar_instance_ps_names(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let fvar = need(font.fvar(), "instances")?;
+    if fvar.instances.is_empty() {
+        return Ok(vec![]);
+    }
+    let name = font.name().map_err(check_error)?;
+    let mut v = Vec::new();
+    for (index, instance) in fvar.instances.iter().enumerate() {
+        let missing = match instance.postscript_name_id {
+            None => true,
+            Some(n) => n == 0xFFFF,
+        };
+        if !missing {
+            continue;
+        }
+        let subfamily = name
+            .as_ref()
+            .and_then(|n| {
+                n.records
+                    .iter()
+                    .filter(|r| r.name_id == instance.name_id)
+                    .find_map(|r| n.decode(r))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("instance {index}"));
+        v.push(err(
+            "fvar_instance_ps_names",
+            format!("Named instance '{subfamily}' (index {index}) lacks a PostScript name entry."),
+            &format!("fvar.instances.{index}.postScriptNameID"),
+        ));
+    }
+    Ok(v)
+}
+
+// ── fvar_name_entries ──────────────────────────────────────────────────────
+
+fn fvar_name_entries(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let (Some(fvar), Some(name)) = (
+        font.fvar().map_err(check_error)?,
+        font.name().map_err(check_error)?,
+    ) else {
+        return Ok(vec![]);
+    };
+    let ids: HashSet<u16> = name.records.iter().map(|r| r.name_id).collect();
+    let mut v = Vec::new();
+    for instance in &fvar.instances {
+        let name_id = instance.name_id;
+        if ids.contains(&name_id) {
+            continue;
+        }
+        let loc = fvar
+            .axes
+            .iter()
+            .enumerate()
+            .map(|(i, axis)| {
+                let axis_name = name
+                    .english_name(axis.name_id)
+                    .unwrap_or_else(|| "????".to_string());
+                let coord = instance
+                    .coordinates_raw
+                    .get(i)
+                    .map(|raw| float_to_s(*raw as f64 / 65536.0))
+                    .unwrap_or_default();
+                format!("{axis_name}={coord}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        v.push(err(
+            "fvar_name_entries",
+            format!(
+                "Named instance with coordinates '{loc}' lacks an entry on the name table (nameID={name_id})."
+            ),
+            &format!("fvar.instances.nameID.{name_id}"),
+        ));
+    }
+    Ok(v)
+}
+
+// ── soft_hyphen ────────────────────────────────────────────────────────────
+
+fn soft_hyphen(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    if !cmap_map(&cmap).contains_key(&0x00AD) {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "soft_hyphen",
+        "This font has a 'Soft Hyphen' character. The 'Soft Hyphen' character is used to mark a hyphenation possibility within a word, but it is recommended to not include it in the font at all, because discretionary hyphenation should be handled at the level of the shaping engine, not the font.",
+        "cmap.U+00AD",
+    )])
+}
+
+// ── rupee ──────────────────────────────────────────────────────────────────
+
+const INDIC_DETECTION: &[u32] = &[
+    0x0988, 0x0908, 0x0A88, 0x0A08, 0x0D08, 0x0B08, 0xABC8, 0x1C58, 0x0B88, 0x0C08,
+];
+
+fn rupee(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let map = match font.cmap().map_err(check_error)? {
+        Some(cmap) => cmap_map(&cmap),
+        None => HashMap::new(),
+    };
+    if map.contains_key(&0x20B9) {
+        return Ok(vec![]);
+    }
+    let indic = INDIC_DETECTION.iter().any(|cp| map.contains_key(cp));
+    if indic {
+        Ok(vec![err(
+            "rupee",
+            "Font appears to be an Indic font but is missing the Indian Rupee Sign glyph. Please add a glyph for Indian Rupee Sign (₹) at codepoint U+20B9.",
+            "cmap.U+20B9",
+        )])
+    } else {
+        Ok(vec![warn(
+            "rupee",
+            "Font is missing the Indian Rupee Sign glyph. Please add a glyph for Indian Rupee Sign (₹) at codepoint U+20B9.",
+            "cmap.U+20B9",
+        )])
+    }
+}
+
+// ── math_signs_width ───────────────────────────────────────────────────────
+
+/// Fontspector's COMMON_WIDTH_MATH_CHARS (same 314 codepoints as
+/// `fontisan/config/math_signs_width.yml`).
+const MATH_SIGNS: &[u32] = &[
+    43, 60, 61, 62, 172, 177, 215, 247, 8712, 8713, 8715, 8716, 8722, 8723, 8724, 8733, 8735, 8736,
+    8737, 8738, 8759, 8760, 8761, 8762, 8763, 8764, 8765, 8766, 8767, 8769, 8770, 8771, 8772, 8773,
+    8774, 8775, 8776, 8777, 8778, 8779, 8780, 8781, 8782, 8783, 8784, 8785, 8786, 8787, 8790, 8791,
+    8792, 8793, 8794, 8795, 8796, 8797, 8798, 8799, 8800, 8801, 8802, 8803, 8804, 8805, 8806, 8807,
+    8808, 8809, 8813, 8814, 8815, 8816, 8817, 8818, 8819, 8820, 8821, 8822, 8823, 8824, 8825, 8826,
+    8827, 8828, 8829, 8830, 8831, 8832, 8833, 8834, 8835, 8836, 8837, 8838, 8839, 8840, 8841, 8842,
+    8843, 8847, 8848, 8849, 8850, 8866, 8867, 8868, 8869, 8872, 8880, 8881, 8882, 8883, 8884, 8885,
+    8889, 8894, 8903, 8909, 8912, 8913, 8917, 8918, 8919, 8922, 8923, 8924, 8925, 8926, 8927, 8928,
+    8929, 8930, 8931, 8932, 8933, 8934, 8935, 8936, 8937, 8947, 8949, 8950, 8952, 8953, 8955, 8957,
+    10176, 10179, 10180, 10195, 10196, 10614, 10616, 10617, 10619, 10622, 10623, 10643, 10644,
+    10645, 10646, 10651, 10652, 10653, 10654, 10655, 10656, 10657, 10658, 10659, 10660, 10661,
+    10664, 10665, 10666, 10667, 10723, 10724, 10725, 10746, 10747, 10786, 10787, 10788, 10789,
+    10790, 10791, 10792, 10793, 10794, 10795, 10796, 10803, 10854, 10855, 10856, 10857, 10858,
+    10859, 10860, 10861, 10862, 10863, 10864, 10865, 10866, 10867, 10871, 10872, 10873, 10874,
+    10875, 10876, 10877, 10878, 10879, 10880, 10881, 10882, 10883, 10884, 10885, 10886, 10887,
+    10888, 10889, 10890, 10891, 10892, 10893, 10894, 10895, 10896, 10897, 10898, 10899, 10900,
+    10901, 10902, 10903, 10904, 10905, 10906, 10907, 10908, 10909, 10910, 10911, 10912, 10913,
+    10914, 10918, 10919, 10920, 10921, 10922, 10923, 10924, 10925, 10926, 10927, 10928, 10929,
+    10930, 10931, 10932, 10933, 10934, 10935, 10936, 10937, 10938, 10941, 10942, 10943, 10944,
+    10945, 10946, 10947, 10948, 10949, 10950, 10951, 10952, 10953, 10954, 10955, 10956, 10959,
+    10960, 10961, 10962, 10963, 10964, 10965, 10966, 10975, 10976, 10977, 10978, 10980, 10982,
+    10983, 10984, 10985, 10986, 10987, 10995, 10996, 10997, 10998, 11001, 11002, 12306,
+];
+
+fn glyph_name(font: &Font<'_>, gid: u32) -> String {
+    let Ok(Some(post)) = font.post() else {
+        return format!("glyph{gid}");
+    };
+    let names = post.glyph_names();
+    match names.get(gid as usize) {
+        Some(n) if !n.is_empty() => n.clone(),
+        _ => format!("glyph{gid}"),
+    }
+}
+
+fn math_signs_width(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    // Ruby: cmap = font.table("cmap"); hmtx = font.table("hmtx");
+    //       hhea = font.table("hhea"); maxp = font.table("maxp")
+    //       return [] unless cmap && hmtx && hhea && maxp
+    let cmap = font.cmap().map_err(check_error)?;
+    let has_hmtx = font.has_table("hmtx");
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let (Some(cmap), true, Some(hhea), Some(maxp)) = (cmap, has_hmtx, hhea, maxp) else {
+        return Ok(vec![]);
+    };
+    let map = cmap_map(&cmap);
+    let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
+    let mut widths: Vec<(u32, Vec<u32>)> = Vec::new();
+    for cp in MATH_SIGNS {
+        let Some(&gid) = map.get(cp) else {
+            continue;
+        };
+        let width = hmtx_advance(&metrics, gid).unwrap_or(0);
+        match widths.iter_mut().find(|(w, _)| *w == width) {
+            Some((_, gids)) => gids.push(gid),
+            None => widths.push((width, vec![gid])),
+        }
+    }
+    for (_, gids) in widths.iter_mut() {
+        let mut seen = HashSet::new();
+        gids.retain(|g| seen.insert(*g));
+    }
+    if widths.len() <= 1 {
+        return Ok(vec![]);
+    }
+    let mut best = 0usize;
+    for (i, (_, g)) in widths.iter().enumerate() {
+        if g.len() > widths[best].1.len() {
+            best = i;
+        }
+    }
+    let most_common = widths[best].0;
+    let num_glyphs: usize = widths.iter().map(|(_, g)| g.len()).sum();
+    let summary = widths
+        .iter()
+        .filter(|(w, _)| *w != most_common)
+        .map(|(w, gids)| {
+            let names = gids
+                .iter()
+                .map(|g| glyph_name(font, *g))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("width={w}: {names}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![warn(
+        "math_signs_width",
+        format!(
+            "The most common width is {most_common} among a set of {num_glyphs} math glyphs. The following math glyphs have a different width, though:\n{summary}"
+        ),
+        "hmtx.advanceWidth",
+    )])
+}
+
+// ── cmap/format_12 ─────────────────────────────────────────────────────────
+
+fn cmap_format_12(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut fmt4: Vec<(u32, u32)> = Vec::new();
+    let mut fmt12s: Vec<Vec<(u32, u32)>> = Vec::new();
+    for (format, m) in cmap.subtable_maps() {
+        match format {
+            4 => {
+                if fmt4.is_empty() {
+                    fmt4 = m;
+                }
+            }
+            12 => fmt12s.push(m),
+            _ => {}
+        }
+    }
+    if fmt12s.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut v = Vec::new();
+    for map in &fmt12s {
+        let set: HashSet<u32> = map.iter().map(|(cp, _)| *cp).collect();
+        if !set.iter().any(|cp| *cp > 0x0FFF) {
+            v.push(err(
+                "cmap/format_12",
+                "A format 12 subtable did not contain any codepoints beyond the Basic Multilingual Plane (BMP)",
+                "cmap.format12",
+            ));
+        }
+        if !fmt4.is_empty() {
+            let mut unmapped: Vec<u32> = fmt4
+                .iter()
+                .map(|(cp, _)| *cp)
+                .filter(|cp| !set.contains(cp))
+                .collect();
+            unmapped.sort_unstable();
+            if !unmapped.is_empty() {
+                let mut listed = unmapped
+                    .iter()
+                    .take(20)
+                    .map(|cp| format!("U+{cp:04X}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if unmapped.len() > 20 {
+                    listed.push_str(&format!(", … (+{} more)", unmapped.len() - 20));
+                }
+                v.push(warn(
+                    "cmap/format_12",
+                    format!(
+                        "The format 12 subtable did not contain all codepoints from the format 4 subtable: {listed}"
+                    ),
+                    "cmap.format12",
+                ));
+            }
+        }
+    }
+    Ok(v)
+}
+
+// ── no_vert_and_vrt2 ───────────────────────────────────────────────────────
+
+fn no_vert_and_vrt2(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GSUB") {
+        return Ok(vec![]);
+    }
+    let gsub = need(font.gsub(), "script_features")?;
+    let mut has_vert = false;
+    let mut has_vrt2 = false;
+    for (_, features) in gsub.script_features() {
+        for tag in features {
+            if tag == *b"vert" {
+                has_vert = true;
+            }
+            if tag == *b"vrt2" {
+                has_vrt2 = true;
+            }
+        }
+    }
+    if !(has_vert && has_vrt2) {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "no_vert_and_vrt2",
+        "This font has both 'vert' and 'vrt2' GSUB features. The OpenType spec says 'vert' should never be used with 'vrt2', as 'vrt2' is a superset of 'vert'. Please remove the 'vert' feature.",
+        "GSUB.features.vert",
+    )])
+}
+
+// ── colr_glyph_entry_with_no_layers ────────────────────────────────────────
+
+fn colr_glyph_entry_with_no_layers(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("COLR") {
+        return Ok(vec![]);
+    }
+    let Some(colr) = font.table_data("COLR") else {
+        return Ok(vec![]);
+    };
+    if colr.len() < 14 {
+        return Ok(vec![]);
+    }
+    let num = u16::from_be_bytes([colr[2], colr[3]]) as usize;
+    let off = u32::from_be_bytes([colr[4], colr[5], colr[6], colr[7]]) as usize;
+    let mut bad = Vec::new();
+    for i in 0..num {
+        let at = off + i * 6;
+        let Some(rec) = colr.get(at..at + 6) else {
+            break;
+        };
+        let glyph_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let num_layers = u16::from_be_bytes([rec[4], rec[5]]);
+        if num_layers == 0 {
+            bad.push(glyph_id.to_string());
+        }
+    }
+    if bad.is_empty() {
+        return Ok(vec![]);
+    }
+    let names = bad
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(vec![err(
+        "colr_glyph_entry_with_no_layers",
+        format!("This font has colr glyphs with no layers: [{names}]"),
+        "COLR.baseGlyphRecords",
+    )])
+}
+
+// ── varfont/instances_in_order ─────────────────────────────────────────────
+
+fn varfont_instances_in_order(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let fvar = need(font.fvar(), "axes")?;
+    let tags: Vec<String> = fvar.axes.iter().map(|a| a.tag.clone()).collect();
+    if !tags.iter().any(|t| t == "wght") {
+        return Ok(vec![]);
+    }
+    let coords: Vec<Vec<(String, f64)>> = fvar
+        .instances
+        .iter()
+        .map(|instance| {
+            tags.iter()
+                .enumerate()
+                .filter_map(|(i, tag)| {
+                    instance
+                        .coordinates_raw
+                        .get(i)
+                        .map(|raw| (tag.clone(), *raw as f64 / 65536.0))
+                })
+                .collect()
+        })
+        .collect();
+    let mut sublists: Vec<Vec<&Vec<(String, f64)>>> = Vec::new();
+    let mut last: Option<Vec<(String, f64)>> = None;
+    for c in &coords {
+        let nw: Vec<(String, f64)> = c.iter().filter(|(k, _)| k != "wght").cloned().collect();
+        if sublists.is_empty() || last.as_ref() != Some(&nw) {
+            sublists.push(Vec::new());
+            last = Some(nw);
+        }
+        sublists.last_mut().unwrap().push(c);
+    }
+    let mut v = Vec::new();
+    for sublist in sublists {
+        let wghts: Vec<f64> = sublist
+            .iter()
+            .filter_map(|c| c.iter().find(|(k, _)| k == "wght").map(|(_, v)| *v))
+            .collect();
+        let sorted = wghts.windows(2).all(|w| w[0] <= w[1]);
+        if sorted {
+            continue;
+        }
+        let list = sublist
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|(k, v)| format!("{k}={}", format_number(*v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n- ");
+        v.push(err(
+            "varfont/instances_in_order",
+            format!("The fvar table instances are not in ascending order of weight:\n- {list}"),
+            "fvar.instances",
+        ));
+    }
+    Ok(v)
+}
+
+// ── required_tables ────────────────────────────────────────────────────────
+
+const OPTIONAL_TABLE_TAGS: &[&str] = &[
+    "cvt ", "fpgm", "prep", "VORG", "EBDT", "EBLC", "EBSC", "BASE", "GPOS", "GSUB", "JSTF", "gasp",
+    "hdmx", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "kern",
+];
+const REQUIRED_TABLES: &[&str] = &[
+    "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
+];
+
+fn required_tables(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut v = Vec::new();
+    let optional: Vec<&str> = OPTIONAL_TABLE_TAGS
+        .iter()
+        .copied()
+        .filter(|t| font.has_table(t))
+        .collect();
+    if !optional.is_empty() {
+        v.push(info(
+            "required_tables",
+            format!(
+                "This font contains the following optional tables:\n\n    {}",
+                optional.join("\n    ")
+            ),
+            "tables",
+        ));
+    }
+    let mut required: Vec<&str> = REQUIRED_TABLES.to_vec();
+    if font.has_table("fvar") {
+        required.push("STAT");
+    }
+    let mut missing: Vec<String> = required
+        .iter()
+        .filter(|t| !font.has_table(t))
+        .map(|t| (*t).to_string())
+        .collect();
+    let version = sfnt_version_value(font)?;
+    if version == 0x4F54_544F && !font.has_table("CFF ") && !font.has_table("CFF2") {
+        missing.push(
+            (if font.has_table("fvar") {
+                "CFF2"
+            } else {
+                "CFF "
+            })
+            .to_string(),
+        );
+    } else if version == 0x0001_0000 {
+        if !font.has_table("glyf") {
+            missing.push("glyf".to_string());
+        }
+        if !font.has_table("loca") {
+            missing.push("loca".to_string());
+        }
+    }
+    if !missing.is_empty() {
+        v.push(err(
+            "required_tables",
+            format!(
+                "This font is missing the following required tables:\n\n    {}",
+                missing.join("\n    ")
+            ),
+            "tables",
+        ));
+    }
+    if font.has_table("fvar") && font.has_table("vmtx") && !font.has_table("VVAR") {
+        v.push(warn(
+            "required_tables",
+            "Font has a vmtx table but no VVAR table. Adding a VVAR table speeds up processing of vertical typesetting significantly with only a minor file size increase.",
+            "tables.VVAR",
+        ));
+    }
+    Ok(v)
+}
+
+// ── name/italic_names ──────────────────────────────────────────────────────
+
+fn italic_font(font: &Font<'_>) -> Result<bool, CheckError> {
+    if let Some(os2) = font.os2().map_err(check_error)? {
+        if os2.fs_selection & 0x0001 != 0 {
+            return Ok(true);
+        }
+    }
+    if let Some(head) = font.head().map_err(check_error)? {
+        if head.mac_style & 0x0002 != 0 {
+            return Ok(true);
+        }
+    }
+    let sub = font
+        .name()
+        .map_err(check_error)?
+        .and_then(|n| n.english_name(2))
+        .unwrap_or_default();
+    Ok(sub.contains("Italic") || sub.contains("Oblique"))
+}
+
+fn best_name(name: &Name, name_id: u16) -> Option<String> {
+    if let Some(v) = name.english_name(name_id) {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    name.records
+        .iter()
+        .filter(|r| r.name_id == name_id)
+        .find_map(|r| name.decode(r))
+}
+
+fn name_italic_names(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !italic_font(font).unwrap_or(false) {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    if best_name(&name, 1).is_some_and(|s| s.contains("Italic")) {
+        v.push(err(
+            "name/italic_names",
+            "Name ID 1 (Family Name) must not contain 'Italic'.",
+            "name.nameID.1",
+        ));
+    }
+    if let Some(subfamily) = best_name(&name, 2) {
+        if subfamily != "Italic" && subfamily != "Bold Italic" {
+            v.push(err(
+                "name/italic_names",
+                format!(
+                    "Name ID 2 (Subfamily Name) does not conform to specs. Only R/I/B/BI are allowed, found {subfamily}"
+                ),
+                "name.nameID.2",
+            ));
+        }
+    }
+    if best_name(&name, 16).is_some_and(|s| s.contains("Italic")) {
+        v.push(err(
+            "name/italic_names",
+            "Name ID 16 (Typographic Family Name) must not contain 'Italic'.",
+            "name.nameID.16",
+        ));
+    }
+    if let Some(typo_subfamily) = best_name(&name, 17) {
+        if !typo_subfamily.ends_with("Italic") {
+            v.push(err(
+                "name/italic_names",
+                "Name ID 17 (Typographic Subfamily Name) must contain 'Italic'.",
+                "name.nameID.17",
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── mandatory_glyphs ───────────────────────────────────────────────────────
+
+fn contour_count(font: &Font<'_>) -> usize {
+    let Ok(Some(outlines)) = font.outlines() else {
+        return 0;
+    };
+    // Ruby's OutlineExtractor: CFF without a Top DICT Private (CID-keyed) has
+    // no CharString (`charstring_for_glyph` nil) -> no outline -> 0 contours.
+    if outlines.kind == OutlineKind::Cff
+        && outlines
+            .cff
+            .as_ref()
+            .is_some_and(|state| state.private.is_none())
+    {
+        return 0;
+    }
+    match outlines.decode_points(0) {
+        Ok(Some(o)) => o.contours.len(),
+        _ => 0,
+    }
+}
+
+fn mandatory_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut v = Vec::new();
+    let names: Vec<String> = if font.has_table("post") {
+        font.post()
+            .map_err(check_error)?
+            .map(|p| p.glyph_names())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !names.is_empty() && names[0] != ".notdef" {
+        if names.iter().any(|n| n == ".notdef") {
+            v.push(warn(
+                "mandatory_glyphs",
+                "The '.notdef' glyph should be the font's first glyph.",
+                "glyph.0.name",
+            ));
+        } else {
+            v.push(warn(
+                "mandatory_glyphs",
+                "Font should contain the '.notdef' glyph.",
+                "glyph.0.name",
+            ));
+        }
+    }
+    let count = contour_count(font);
+    match count {
+        0 => v.push(err(
+            "mandatory_glyphs",
+            "The '.notdef' glyph should contain a drawing, but it is blank.",
+            "glyph.0.outline",
+        )),
+        1 | 2 => {}
+        3 => v.push(info(
+            "mandatory_glyphs",
+            ".notdef has 3 contours. It might be a black box with a white question mark.",
+            "glyph.0.outline",
+        )),
+        4 => v.push(info(
+            "mandatory_glyphs",
+            ".notdef has 4 contours. It might be a TOFU with a question mark.",
+            "glyph.0.outline",
+        )),
+        5 => v.push(info(
+            "mandatory_glyphs",
+            ".notdef has 5 contours. It looks like it is a TOFU with a cross.",
+            "glyph.0.outline",
+        )),
+        _ => v.push(warn(
+            "mandatory_glyphs",
+            format!(
+                ".notdef is expected to have a few contours only, but this has {count}. Best practice is a simple TOFU or question mark in a box."
+            ),
+            "glyph.0.outline",
+        )),
+    }
+    // check_advance_width: hmtx = font.table("hmtx"); hhea = font.table("hhea");
+    // maxp = font.table("maxp"); return [] unless hmtx && hhea && maxp
+    let has_hmtx = font.has_table("hmtx");
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    if let (true, Some(hhea), Some(maxp)) = (has_hmtx, hhea, maxp) {
+        let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
+        if let Some(width) = hmtx_advance(&metrics, 0) {
+            if width == 0 {
+                v.push(err(
+                    "mandatory_glyphs",
+                    ".notdef is expected to have a width.",
+                    "hmtx.advanceWidth.0",
+                ));
+            }
+        }
+    }
+    Ok(v)
+}
+
+// ── empty_glyph_on_gid1_for_colrv0 ─────────────────────────────────────────
+
+fn empty_glyph_on_gid1_for_colrv0(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("COLR") {
+        return Ok(vec![]);
+    }
+    let Some(colr) = font.table_data("COLR") else {
+        return Ok(vec![]);
+    };
+    if colr.len() < 2 {
+        return Ok(vec![]);
+    }
+    let version = u16::from_be_bytes([colr[0], colr[1]]);
+    if version != 0 {
+        return Ok(vec![]);
+    }
+    let has_contours = match font.outlines() {
+        Ok(Some(outlines)) => match outlines.decode_points(1) {
+            Ok(Some(o)) => !o.contours.is_empty(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !has_contours {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "empty_glyph_on_gid1_for_colrv0",
+        "This is a COLR font. As a workaround for a rendering bug in Windows 10, it needs an empty glyph to be in GID 1. To fix this, please reorder the glyphs so that a glyph with no contours is on GID 1 right after the `.notdef` glyph. This could be the space glyph.",
+        "glyph.1",
+    )])
+}
+
+// ── typoascender_exceeds_Agrave ────────────────────────────────────────────
+
+fn typoascender_exceeds_agrave(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !(font.has_table("OS/2") && font.has_table("cmap")) {
+        return Ok(vec![]);
+    }
+    let os2 = need(font.os2(), "s_typo_ascender")?;
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let Some(gid) = cmap_map(&cmap).get(&0x00C0).copied() else {
+        return Ok(vec![]);
+    };
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    let Ok(Some(outline)) = outlines.decode_points(gid as usize) else {
+        return Ok(vec![]);
+    };
+    let Some(y_max) = outline
+        .contours
+        .iter()
+        .flat_map(|c| c.points.iter())
+        .map(|p| p.y)
+        .max()
+    else {
+        return Ok(vec![]);
+    };
+    if (os2.s_typo_ascender as f64) >= (y_max as f64) {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "typoascender_exceeds_Agrave",
+        format!(
+            "OS/2.sTypoAscender value should be greater than {}, but got {} instead",
+            format_number(y_max as f64),
+            os2.s_typo_ascender
+        ),
+        "OS/2.sTypoAscender",
+    )])
+}

@@ -286,6 +286,30 @@ impl Cmap {
         (off < self.data.len()).then(|| &self.data[off..])
     }
 
+    /// Every encoding record's decoded mapping, in record order, for the
+    /// records that hold a format 4 or 12 subtable: `(format, mappings)`.
+    /// Records with another format or an offset past the table are skipped.
+    pub fn subtable_maps(&self) -> Vec<(u16, Vec<(u32, u32)>)> {
+        let mut out = Vec::new();
+        for r in self.records() {
+            let Some(sub) = self.subtable(&r) else {
+                continue;
+            };
+            if sub.len() < 2 {
+                continue;
+            }
+            let format = u16::from_be_bytes([sub[0], sub[1]]);
+            let mut m: Vec<(u32, u32)> = Vec::new();
+            match format {
+                4 => format4(sub, &mut m),
+                12 => format12(sub, &mut m),
+                _ => continue,
+            }
+            out.push((format, m));
+        }
+        out
+    }
+
     /// Distinct subtable formats over all records, ascending.
     pub fn subtable_formats(&self) -> Vec<u16> {
         let mut f: Vec<u16> = self

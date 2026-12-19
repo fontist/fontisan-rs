@@ -14,7 +14,9 @@ mod result;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub use read_ops::{AUDIT_FLAG_VALIDATE, READ_FLAG_LAZY, READ_FLAG_METADATA};
+pub use read_ops::{
+    AUDIT_FLAG_FONTSPECTOR, AUDIT_FLAG_VALIDATE, READ_FLAG_LAZY, READ_FLAG_METADATA,
+};
 pub use result::{FontisanErrorRow, FontisanResult};
 
 /// "FSAN" as little-endian bytes.
@@ -140,11 +142,13 @@ pub const OP_OUTLINE_HASHES: u32 = 4;
 /// Read ops (card 1g-abi); payloads are packed JSON rows, see `read_ops`.
 /// Read: `input` = font bytes; `flags` = [`READ_FLAG_METADATA`] | [`READ_FLAG_LAZY`].
 pub const OP_READ: u32 = 8;
-/// Audit: `input` = u32 BE name length, source file name, font bytes; `flags` = [`AUDIT_FLAG_VALIDATE`].
+/// Audit: `input` = u32 BE name length, source file name, font bytes; `flags` =
+/// [`AUDIT_FLAG_VALIDATE`] | [`AUDIT_FLAG_FONTSPECTOR`].
 pub const OP_AUDIT: u32 = 9;
 /// Scan a file or whole directory (recursive, sorted): `input` = UTF-8 path.
 pub const OP_SCAN: u32 = 10;
-/// Audit every font file under a directory: `input` = UTF-8 path; `flags` = [`AUDIT_FLAG_VALIDATE`].
+/// Audit every font file under a directory: `input` = UTF-8 path; `flags` =
+/// [`AUDIT_FLAG_VALIDATE`] | [`AUDIT_FLAG_FONTSPECTOR`].
 pub const OP_AUDIT_DIR: u32 = 11;
 
 #[repr(C)]
