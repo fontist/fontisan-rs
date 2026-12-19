@@ -2,7 +2,7 @@
 //! fields that are always present (`axes`, `font_revision_raw`,
 //! `total_glyphs`, ...; `total_codepoints` only when the font has a `cmap`). Parity-tested against the audit
 //! goldens through the C ABI (`tests/ffi_read_ops.rs`).
-use super::report::{Report, Summary};
+use super::report::{Report, Summary, ValidateProfile};
 use super::types::Issue;
 use crate::json::{Json, obj};
 
@@ -116,6 +116,11 @@ pub fn command_error_json(e: &crate::sfnt::Error, stage: super::Stage) -> Json {
 /// `unsupported` (dfont, Type 1 pfb) is for the caller to serve elsewhere; any
 /// other failure is a row, never an abort of the directory.
 pub fn dir_row(path: &std::path::Path, validate: bool) -> Json {
+    dir_row_profile(path, validate.then_some(ValidateProfile::Default))
+}
+
+/// [`dir_row`] with an explicit validation profile (`None` = no checks).
+pub fn dir_row_profile(path: &std::path::Path, profile: Option<ValidateProfile>) -> Json {
     use crate::sfnt::ErrorClass;
     let name = path.to_string_lossy().into_owned();
     let source = path
@@ -139,7 +144,7 @@ pub fn dir_row(path: &std::path::Path, validate: bool) -> Json {
             ]);
         }
     };
-    match super::audit_staged_for(&bytes, &source, validate, true) {
+    match super::audit_staged_profile_for(&bytes, &source, profile, true) {
         Ok(reports) => obj! {
             "path" => name,
             "status" => "ok",

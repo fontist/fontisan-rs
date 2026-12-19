@@ -17,6 +17,21 @@ pub const READ_FLAG_METADATA: u32 = 1;
 pub const READ_FLAG_LAZY: u32 = 2;
 /// `flags` bit of [`super::OP_AUDIT`] and [`super::OP_AUDIT_DIR`]: run the validation checks.
 pub const AUDIT_FLAG_VALIDATE: u32 = 1;
+/// `flags` bit of [`super::OP_AUDIT`] and [`super::OP_AUDIT_DIR`]: run the
+/// Fontspector universal checks instead of the default ones (implies
+/// [`AUDIT_FLAG_VALIDATE`]).
+pub const AUDIT_FLAG_FONTSPECTOR: u32 = 2;
+
+/// The validation profile the audit flags select; `None` = no checks.
+fn audit_profile(flags: u32) -> Option<crate::audit::ValidateProfile> {
+    if flags & AUDIT_FLAG_FONTSPECTOR != 0 {
+        Some(crate::audit::ValidateProfile::Fontspector)
+    } else if flags & AUDIT_FLAG_VALIDATE != 0 {
+        Some(crate::audit::ValidateProfile::Default)
+    } else {
+        None
+    }
+}
 
 pub fn pack(rows: &[Json]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -65,18 +80,17 @@ pub fn audit(input: &[u8], flags: u32) -> Result<Vec<u8>, FfiError> {
         .get(4..4 + len)
         .and_then(|b| std::str::from_utf8(b).ok())
         .ok_or_else(|| bad("audit source name is truncated or not UTF-8"))?;
-    let reports =
-        crate::audit::audit_staged(&input[4 + len..], name, flags & AUDIT_FLAG_VALIDATE != 0)
-            .map_err(|(e, stage)| {
-                if e.class == ErrorClass::Unsupported {
-                    return failed(&e);
-                }
-                FfiError::new(
-                    FontisanStatus::ReadFailed,
-                    crate::audit::command_error_json(&e, stage).render(),
-                )
-                .with_kind(e.kind())
-            })?;
+    let reports = crate::audit::audit_staged_profile(&input[4 + len..], name, audit_profile(flags))
+        .map_err(|(e, stage)| {
+            if e.class == ErrorClass::Unsupported {
+                return failed(&e);
+            }
+            FfiError::new(
+                FontisanStatus::ReadFailed,
+                crate::audit::command_error_json(&e, stage).render(),
+            )
+            .with_kind(e.kind())
+        })?;
     Ok(pack(
         &reports.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
     ))
@@ -107,11 +121,11 @@ pub fn scan(input: &[u8]) -> Result<Vec<u8>, FfiError> {
 pub fn audit_dir(input: &[u8], flags: u32) -> Result<Vec<u8>, FfiError> {
     let path = path_arg(input)?;
     let files = crate::scan::font_files(path).map_err(|e| walk_failed(path, &e))?;
-    let validate = flags & AUDIT_FLAG_VALIDATE != 0;
+    let profile = audit_profile(flags);
     Ok(pack(
         &files
             .iter()
-            .map(|f| crate::audit::dir_row(f, validate))
+            .map(|f| crate::audit::dir_row_profile(f, profile))
             .collect::<Vec<_>>(),
     ))
 }

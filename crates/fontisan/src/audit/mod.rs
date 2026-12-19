@@ -2,14 +2,16 @@
 //! lives in `checks/<name>.rs` as `pub fn run(font) -> Result<Vec<Issue>, CheckError>`.
 
 pub mod checks;
+pub mod fontspector;
 mod json;
 pub mod report;
 pub(crate) mod ruby;
 pub mod types;
 
-pub use json::{command_error_json, dir_row};
+pub use json::{command_error_json, dir_row, dir_row_profile};
 pub use report::{
-    Axis, Report, Stage, Summary, audit, audit_staged, audit_staged_for, build_report,
+    Axis, Report, Stage, Summary, ValidateProfile, audit, audit_staged, audit_staged_for,
+    audit_staged_profile, audit_staged_profile_for, build_report,
 };
 pub use types::{CheckError, CheckFn, Issue, Severity};
 
@@ -51,6 +53,19 @@ pub fn registered_codes() -> Vec<&'static str> {
 pub fn run_checks(font: &Font<'_>) -> Vec<Issue> {
     let mut issues = Vec::new();
     for (code, check) in REGISTRY {
+        match check(font) {
+            Ok(v) => issues.extend(v),
+            Err(e) => issues.push(e.into_issue(code)),
+        }
+    }
+    issues
+}
+
+/// Run the `:fontspector` profile checks (the Fontspector universal checks
+/// ported from Ruby's `CheckRegistry::PROFILES[:fontspector]`).
+pub fn run_fontspector_checks(font: &Font<'_>) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for (code, check) in fontspector::REGISTRY {
         match check(font) {
             Ok(v) => issues.extend(v),
             Err(e) => issues.push(e.into_issue(code)),

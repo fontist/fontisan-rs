@@ -41,6 +41,14 @@ impl Summary {
     }
 }
 
+/// Which checks a validating audit runs: the engine's 21 default checks, or
+/// the Fontspector universal profile (`CheckRegistry::PROFILES[:fontspector]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidateProfile {
+    Default,
+    Fontspector,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub source_file: String,
@@ -105,7 +113,7 @@ pub fn build_report(
     source_file: &str,
     font_index: Option<usize>,
     num_fonts: usize,
-    validate: bool,
+    validate: Option<ValidateProfile>,
 ) -> Result<Report, Error> {
     let mut r = Report {
         source_file: source_file.to_string(),
@@ -217,8 +225,11 @@ pub fn build_report(
     }
     r.opentype_scripts = scripts.iter().map(tag_str).collect();
     r.features = features.iter().map(tag_str).collect();
-    if validate {
-        let issues = super::run_checks(face);
+    if let Some(profile) = validate {
+        let issues = match profile {
+            ValidateProfile::Default => super::run_checks(face),
+            ValidateProfile::Fontspector => super::run_fontspector_checks(face),
+        };
         r.validation_summary = Some(Summary::from_issues(&issues));
         r.validation_issues = Some(issues);
     }
@@ -248,6 +259,15 @@ pub fn audit_staged(
     audit_staged_for(bytes, source_file, validate, false)
 }
 
+/// [`audit_staged`] with an explicit validation profile (`None` = no checks).
+pub fn audit_staged_profile(
+    bytes: &[u8],
+    source_file: &str,
+    profile: Option<ValidateProfile>,
+) -> Result<Vec<Report>, (Error, Stage)> {
+    audit_staged_profile_for(bytes, source_file, profile, false)
+}
+
 /// `dir` marks the audit_dir path: Ruby's directory walk rescues the Type 1
 /// per-check exceptions into issue rows, which the engine cannot port yet —
 /// its tolerated row there is "unsupported", driven by mapping the Type 1
@@ -257,6 +277,17 @@ pub fn audit_staged_for(
     bytes: &[u8],
     source_file: &str,
     validate: bool,
+    dir: bool,
+) -> Result<Vec<Report>, (Error, Stage)> {
+    let profile = validate.then_some(ValidateProfile::Default);
+    audit_staged_profile_for(bytes, source_file, profile, dir)
+}
+
+/// [`audit_staged_for`] with an explicit validation profile (`None` = no checks).
+pub fn audit_staged_profile_for(
+    bytes: &[u8],
+    source_file: &str,
+    validate: Option<ValidateProfile>,
     dir: bool,
 ) -> Result<Vec<Report>, (Error, Stage)> {
     let opts = Options {
