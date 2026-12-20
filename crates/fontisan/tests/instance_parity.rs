@@ -70,13 +70,22 @@ fn instance_direct(input: &[u8], c: &[([u8; 4], i32)]) -> Got {
     }
 }
 
-fn convert_direct(input: &[u8], to: &str) -> Got {
-    let t = match to {
+fn target_of(to: &str) -> Target {
+    match to {
         "ttf" => Target::Ttf,
         "otf" => Target::Otf,
         "woff" => Target::Woff,
-        _ => Target::Woff2,
-    };
+        "woff2" => Target::Woff2,
+        "ttc" => Target::Ttc,
+        "otc" => Target::Otc,
+        "svg" => Target::Svg,
+        "type1" => Target::Type1,
+        other => panic!("unknown convert target {other}"),
+    }
+}
+
+fn convert_direct(input: &[u8], to: &str) -> Got {
+    let t = target_of(to);
     match convert::convert(input, t, fontisan::convert::SourceType::Ttc, 1_735_689_600) {
         Ok(b) => Got::Ok(b),
         Err(e) => Got::Err(e.class.into(), e.message),
@@ -121,12 +130,7 @@ fn instance_abi(input: &[u8], c: &[([u8; 4], i32)]) -> Got {
 
 #[cfg(feature = "ffi")]
 fn convert_abi(input: &[u8], to: &str) -> Got {
-    let code: u32 = match to {
-        "ttf" => 0,
-        "otf" => 1,
-        "woff" => 2,
-        _ => 3,
-    };
+    let code = target_of(to) as u32;
     let mut buf = vec![0u8; 16];
     buf[0..4].copy_from_slice(&code.to_be_bytes());
     buf[8..16].copy_from_slice(&1_735_689_600i64.to_be_bytes());
