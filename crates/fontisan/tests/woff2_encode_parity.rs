@@ -1,9 +1,10 @@
-//! WOFF2 encode parity (card 1h-woff2enc): every single-font `format:woff2` convert golden in
-//! the `decoded-exact` class must decode to the same table set with byte-equal tables.
-//!
-//! Goldens: `FONTISAN_CONVERT_GOLDENS`, default `<corpus>/goldens/convert`. Sources are found
-//! by the golden's `source_sha256` in `corpus/fonts` and `corpus/derived`. Pinned decoder
-//! check: `FONTISAN_WOFF2_DECOMPRESS` (a `woff2_decompress` binary); skipped when unset/absent.
+//! WOFF2 encode parity (card 1h-woff2enc): the tables each single-font WOFF2
+//! encode decodes back to. The Ruby convert goldens dropped their
+//! `format:woff2` cases (fontist/fontisan f427705 — the encoders' bytes are
+//! implementation-specific), so the expectations are pinned here from the
+//! last Ruby-derived woff2 goldens (`woff2encode/expected.json`); the pinned
+//! decoder check still takes `FONTISAN_WOFF2_DECOMPRESS` (skipped when
+//! unset/absent).
 mod common;
 
 use fontisan::convert::woff2::{encode_woff2, encode_woff2_with_quality};
@@ -14,13 +15,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const TIMESTAMP: i64 = 1_735_689_600;
-
-fn goldens_dir() -> PathBuf {
-    match std::env::var_os("FONTISAN_CONVERT_GOLDENS") {
-        Some(d) => PathBuf::from(d),
-        None => common::corpus_dir().join("corpus/goldens/convert"),
-    }
-}
 
 fn sha(b: &[u8]) -> String {
     common::hex(&Sha256::digest(b))
@@ -53,15 +47,7 @@ struct Case {
 }
 
 fn cases() -> Option<Vec<Case>> {
-    let dir = goldens_dir();
     let corpus = common::corpus()?;
-    if !dir.is_dir() {
-        if std::env::var_os("FONTISAN_SPIKE_REQUIRE_CORPUS").is_some() {
-            panic!("convert goldens missing at {}", dir.display());
-        }
-        eprintln!("SKIPPED: convert goldens not found at {}", dir.display());
-        return None;
-    }
     let mut by_sha: BTreeMap<String, PathBuf> = BTreeMap::new();
     for d in ["fonts", "derived"] {
         if let Ok(rd) = std::fs::read_dir(corpus.join(d)) {
@@ -72,30 +58,14 @@ fn cases() -> Option<Vec<Case>> {
             }
         }
     }
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    files.sort();
+    let pinned: Value = serde_json::from_str(include_str!("woff2encode/expected.json")).unwrap();
     let mut out = Vec::new();
-    for f in files {
-        let g: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
-        let Some(c) = g["cases"].get("format:woff2") else {
-            continue;
-        };
-        if c["outcome"] != "ok" || c["class"] != "decoded-exact" {
-            continue;
-        }
+    for g in pinned["cases"].as_array().unwrap() {
         let fmt = g["source_format"].as_str().unwrap().to_string();
-        if !["ttf", "otf", "woff"].contains(&fmt.as_str()) {
-            continue; // collections are the collection encoder's cards
-        }
         let src = by_sha
             .get(g["source_sha256"].as_str().unwrap())
-            .unwrap_or_else(|| panic!("source for {} not in corpus", f.display()));
-        let expected = c["decoded_tables"][0]
+            .unwrap_or_else(|| panic!("source for {} not in corpus", g["font"]));
+        let expected = g["decoded_tables"]
             .as_object()
             .unwrap()
             .iter()
