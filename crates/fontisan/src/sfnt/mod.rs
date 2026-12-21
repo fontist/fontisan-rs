@@ -20,7 +20,7 @@ pub use font::{
     Font, Format, LoadingMode, METADATA_TABLES, Options, TableEntry, TableSummary, detect_format,
     face_count,
 };
-pub use layout::{LayoutTable, Tag};
+pub use layout::{FeatureTable, LayoutTable, Tag};
 pub use outlines::{
     CffState, Contour, GlyphDigests, GlyphOutline, OutlineKind, OutlineSummary, Outlines, Point,
     outline_hashes,
