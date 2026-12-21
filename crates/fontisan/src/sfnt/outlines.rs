@@ -119,6 +119,45 @@ impl Outlines<'_> {
         }
     }
 
+    /// The 10-byte `glyf` glyph header: contour count and bounding box.
+    /// `Ok(None)` for an empty glyph (a loca range of zero bytes); `Err` for a
+    /// glyph shorter than the header — Ruby's `Glyf#glyph_for` raises
+    /// `CorruptedTableError` there. Non-glyf outlines refuse typed.
+    pub fn glyf_header(&self, glyph_id: usize) -> Result<Option<GlyfHeader>, Error> {
+        if self.kind != OutlineKind::Glyf {
+            return Err(Error::new(
+                ErrorClass::Unsupported,
+                "glyf headers exist only for glyf outlines",
+            ));
+        }
+        let glyph = self.glyphs.get(glyph_id).ok_or_else(|| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                format!("glyph id {glyph_id} is out of range"),
+            )
+        })?;
+        if glyph.is_empty() {
+            return Ok(None);
+        }
+        if glyph.len() < 10 {
+            return Err(Error::new(
+                ErrorClass::CorruptedTable,
+                format!(
+                    "Insufficient glyph data for glyph {glyph_id}: need at least 10 bytes, got {}",
+                    glyph.len()
+                ),
+            ));
+        }
+        let at = |o: usize| i16::from_be_bytes([glyph[o], glyph[o + 1]]);
+        Ok(Some(GlyfHeader {
+            num_contours: at(0),
+            x_min: at(2),
+            y_min: at(4),
+            x_max: at(6),
+            y_max: at(8),
+        }))
+    }
+
     /// SHA-256 of each glyph's bytes (the empty glyph hashes the empty string).
     pub fn hashes(&self) -> Vec<[u8; 32]> {
         self.glyphs
@@ -141,6 +180,16 @@ impl Outlines<'_> {
         }
         h.finalize().into()
     }
+}
+
+/// The 10-byte `glyf` glyph header (`numberOfContours`, bounding box).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyfHeader {
+    pub num_contours: i16,
+    pub x_min: i16,
+    pub y_min: i16,
+    pub x_max: i16,
+    pub y_max: i16,
 }
 
 /// Per-glyph SHA-256 memoised by the glyph's location in the input buffer.

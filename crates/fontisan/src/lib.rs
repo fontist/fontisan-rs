@@ -24,6 +24,7 @@ mod t1;
 mod t1read;
 mod t2interp;
 mod type1_data;
+pub mod validation;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

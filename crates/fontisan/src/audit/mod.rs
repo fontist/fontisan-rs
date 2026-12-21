@@ -10,8 +10,8 @@ pub mod types;
 
 pub use json::{command_error_json, dir_row, dir_row_profile};
 pub use report::{
-    Axis, Report, Stage, Summary, ValidateProfile, audit, audit_staged, audit_staged_for,
-    audit_staged_profile, audit_staged_profile_for, build_report,
+    Axis, Report, Stage, Summary, audit, audit_staged, audit_staged_for, audit_staged_profile,
+    audit_staged_profile_for, build_report,
 };
 pub use types::{CheckError, CheckFn, Issue, Severity};
 
@@ -46,6 +46,17 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
 /// Codes owned by this card's registered checks (parity compares only these).
 pub fn registered_codes() -> Vec<&'static str> {
     REGISTRY.iter().map(|(c, _)| *c).collect()
+}
+
+/// A check by its registered code: the default audit checks and the
+/// Fontspector checks share one namespace (`validation`'s `check`
+/// requirements resolve through here).
+pub fn check_by_code(code: &str) -> Option<CheckFn> {
+    REGISTRY
+        .iter()
+        .chain(fontspector::REGISTRY.iter())
+        .find(|(c, _)| *c == code)
+        .map(|(_, f)| *f)
 }
 
 /// Run every registered check; a check that errs becomes a fatal

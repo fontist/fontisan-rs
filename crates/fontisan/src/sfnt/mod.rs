@@ -22,8 +22,8 @@ pub use font::{
 };
 pub use layout::{FeatureTable, LayoutTable, Tag};
 pub use outlines::{
-    CffState, Contour, GlyphDigests, GlyphOutline, OutlineKind, OutlineSummary, Outlines, Point,
-    outline_hashes,
+    CffState, Contour, GlyfHeader, GlyphDigests, GlyphOutline, OutlineKind, OutlineSummary,
+    Outlines, Point, outline_hashes,
 };
 pub use tables::{Head, Hhea, Maxp, Name, NameRecord, Os2, Post, Snapshot, Value};
 pub use variations::{

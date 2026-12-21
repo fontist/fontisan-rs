@@ -35,6 +35,8 @@ brotli = { version = "=8.0.4", default-features = false, features = ["std"] }
 sha2 = "0.10"
 # Type 1 dictionary regexes (the Ruby reader is regex-based); already in the graph.
 regex = "1"
+# Validation profile YAML (docs/validation.md): pure Rust, safe, MSRV 1.85.
+yaml-rust2 = "0.13"
 
 [dev-dependencies]
 criterion = { version = "=0.5.1", default-features = false }

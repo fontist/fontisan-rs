@@ -2,7 +2,7 @@
 //! Field semantics follow the canonical JSON: absent facts are `None`, and empty
 //! lists are omitted when the report is rendered (`axes` is always present).
 use super::types::Issue;
-use crate::sfnt::{Error, Font, LoadingMode, Options, Tag, detect_format, face_count};
+use crate::sfnt::{Error, ErrorClass, Font, LoadingMode, Options, Tag, detect_format, face_count};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -41,13 +41,9 @@ impl Summary {
     }
 }
 
-/// Which checks a validating audit runs: the engine's 21 default checks, or
-/// the Fontspector universal profile (`CheckRegistry::PROFILES[:fontspector]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValidateProfile {
-    Default,
-    Fontspector,
-}
+/// Which validation profile a validating audit runs: the name of a profile in
+/// [`crate::validation`] (`None` = no checks). `"default"` is the default
+/// profile; `"fontspector"` the Fontspector universal checks.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -113,7 +109,7 @@ pub fn build_report(
     source_file: &str,
     font_index: Option<usize>,
     num_fonts: usize,
-    validate: Option<ValidateProfile>,
+    validate: Option<&str>,
 ) -> Result<Report, Error> {
     let mut r = Report {
         source_file: source_file.to_string(),
@@ -226,10 +222,15 @@ pub fn build_report(
     r.opentype_scripts = scripts.iter().map(tag_str).collect();
     r.features = features.iter().map(tag_str).collect();
     if let Some(profile) = validate {
-        let issues = match profile {
-            ValidateProfile::Default => super::run_checks(face),
-            ValidateProfile::Fontspector => super::run_fontspector_checks(face),
-        };
+        let issues = crate::validation::validate(face, profile).map_err(|e| match e {
+            crate::validation::ValidationError::UnknownProfile(name) => {
+                Error::new(ErrorClass::Argument, format!("Unknown profile: {name}"))
+            }
+            crate::validation::ValidationError::Profile(msg) => Error::new(
+                ErrorClass::Runtime,
+                format!("invalid validation profile: {msg}"),
+            ),
+        })?;
         r.validation_summary = Some(Summary::from_issues(&issues));
         r.validation_issues = Some(issues);
     }
@@ -260,10 +261,12 @@ pub fn audit_staged(
 }
 
 /// [`audit_staged`] with an explicit validation profile (`None` = no checks).
+/// `profile` is a profile name in [`crate::validation`]; an unknown name is an
+/// `ArgumentError` at the report stage.
 pub fn audit_staged_profile(
     bytes: &[u8],
     source_file: &str,
-    profile: Option<ValidateProfile>,
+    profile: Option<&str>,
 ) -> Result<Vec<Report>, (Error, Stage)> {
     audit_staged_profile_for(bytes, source_file, profile, false)
 }
@@ -279,7 +282,7 @@ pub fn audit_staged_for(
     validate: bool,
     dir: bool,
 ) -> Result<Vec<Report>, (Error, Stage)> {
-    let profile = validate.then_some(ValidateProfile::Default);
+    let profile = validate.then_some("default");
     audit_staged_profile_for(bytes, source_file, profile, dir)
 }
 
@@ -287,7 +290,7 @@ pub fn audit_staged_for(
 pub fn audit_staged_profile_for(
     bytes: &[u8],
     source_file: &str,
-    validate: Option<ValidateProfile>,
+    validate: Option<&str>,
     dir: bool,
 ) -> Result<Vec<Report>, (Error, Stage)> {
     let opts = Options {

@@ -554,3 +554,82 @@ fn bad_arguments_are_errors_not_panics() {
     };
     assert_eq!(s, FontisanStatus::ReadFailed as i32);
 }
+
+/// A one-table sfnt with a `head` whose magic is `magic`: enough for the
+/// `basic` profile to raise required-tables and head-magic issues.
+fn head_only_sfnt(magic: u32) -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend(0x0001_0000i32.to_be_bytes());
+    head.extend(0i32.to_be_bytes());
+    head.extend(0u32.to_be_bytes());
+    head.extend(magic.to_be_bytes());
+    head.extend(0u16.to_be_bytes());
+    head.extend(1000u16.to_be_bytes());
+    head.extend(0i64.to_be_bytes());
+    head.extend(0i64.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend(500i16.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend(0u16.to_be_bytes());
+    head.extend(0u16.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend(0i16.to_be_bytes());
+    head.extend([0u8; 6]);
+    let mut out = vec![0, 1, 0, 0];
+    out.extend(1u16.to_be_bytes());
+    out.extend([0u8; 6]);
+    out.extend(*b"head");
+    out.extend(0u32.to_be_bytes());
+    out.extend((28u32).to_be_bytes());
+    out.extend((head.len() as u32).to_be_bytes());
+    out.extend(head);
+    out
+}
+
+#[test]
+fn audit_profiles_dispatch_by_name() {
+    let bytes = head_only_sfnt(0xDEAD_BEEF);
+    let via_flag = rows(
+        call(OP_AUDIT, AUDIT_FLAG_VALIDATE, &audit_input("x.ttf", &bytes)),
+        "flag",
+    );
+    let with_prefix = |name: &str| {
+        let mut v = (name.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(name.as_bytes());
+        v.extend(audit_input("x.ttf", &bytes));
+        v
+    };
+    let via_name = rows(
+        call(OP_AUDIT, AUDIT_FLAG_PROFILE, &with_prefix("default")),
+        "default profile",
+    );
+    assert_eq!(via_flag, via_name, "flag and profile name must agree");
+
+    let basic = rows(
+        call(OP_AUDIT, AUDIT_FLAG_PROFILE, &with_prefix("basic")),
+        "basic profile",
+    );
+    let issues = basic[0]["validation_issues"].as_array().unwrap();
+    let cats: Vec<&str> = issues
+        .iter()
+        .map(|i| i["category"].as_str().unwrap())
+        .collect();
+    assert!(cats.contains(&"head_magic"), "{cats:?}");
+    assert!(cats.contains(&"required_tables"), "{cats:?}");
+    assert!(
+        !cats.contains(&"table_directory"),
+        "audit checks are not in basic: {cats:?}"
+    );
+
+    match call(OP_AUDIT, AUDIT_FLAG_PROFILE, &with_prefix("nope")) {
+        Outcome::Err(status, msg) => {
+            assert_eq!(status, FontisanStatus::ReadFailed as i32);
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(v["class"], "ArgumentError");
+            assert_eq!(v["message"], "Unknown profile: nope");
+        }
+        Outcome::Rows(_) => panic!("unknown profile must fail"),
+    }
+}
