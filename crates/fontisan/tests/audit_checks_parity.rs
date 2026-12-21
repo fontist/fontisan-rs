@@ -1,6 +1,9 @@
-//! Registry parity: every registered check against the Ruby `audit.validate`
-//! goldens (`validation_issues`), every sfnt, WOFF, WOFF2 and WOFF2-collection
-//! face of every golden plus the `_swallow` hand-built cases. Only
+//! Registry parity: the `audit_default` validation profile (the 21 default
+//! audit checks) against the Ruby `audit.validate` goldens
+//! (`validation_issues`), every sfnt, WOFF, WOFF2 and WOFF2-collection face of
+//! every golden plus the `_swallow` hand-built cases. The golden's `validate`
+//! audit now runs the unified `default` profile (the basic model requirements
+//! plus these 21 checks), so only the check categories are compared here. Only
 //! `format_round_trip` (card 1f-b) is dropped from the golden; dfont and Type 1
 //! are routed to Ruby and skipped (and counted). Goldens: `FONTISAN_GOLDENS_DIR/read`,
 //! else `<corpus>/corpus/goldens/read`; absent goldens skip with a message and
@@ -41,14 +44,11 @@ fn issue_json(i: &Issue) -> Value {
 }
 
 fn run_checks(font: &Font<'_>) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (code, run) in REGISTRY {
-        match run(font) {
-            Ok(issues) => out.extend(issues.iter().map(issue_json)),
-            Err(e) => out.push(issue_json(&e.into_issue(code))),
-        }
-    }
-    out
+    fontisan::validation::validate(font, "audit_default")
+        .unwrap()
+        .iter()
+        .map(issue_json)
+        .collect()
 }
 
 fn golden_font(
@@ -112,12 +112,16 @@ fn checks_match_ruby_validation_issues() {
                     continue;
                 }
             };
+            let codes: Vec<&str> = REGISTRY.iter().map(|(c, _)| *c).collect();
             let want: Vec<Value> = face["validation_issues"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|i| i["category"] != "format_round_trip")
+                .filter(|i| {
+                    i["category"] != "format_round_trip"
+                        && codes.contains(&i["category"].as_str().unwrap_or(""))
+                })
                 .collect();
             let got = run_checks(&font);
             assert_eq!(got, want, "{name} face {idx}");

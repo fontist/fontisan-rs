@@ -90,14 +90,20 @@ enum {
  *
  * READ   input = font bytes; flags: FONTISAN_READ_METADATA (else full), FONTISAN_READ_LAZY.
  *        One row per face (Reference.read). Fails whole on the first error.
- * AUDIT  input = u32 BE name length, source file name, font bytes; flags: FONTISAN_AUDIT_VALIDATE,
- *        FONTISAN_AUDIT_FONTSPECTOR (the Fontspector universal checks; implies VALIDATE).
+ * AUDIT  input = [profile-name prefix when FONTISAN_AUDIT_PROFILE] u32 BE name length, source file
+ *        name, font bytes; flags: FONTISAN_AUDIT_VALIDATE (the "default" profile),
+ *        FONTISAN_AUDIT_FONTSPECTOR (the Fontspector universal checks), FONTISAN_AUDIT_PROFILE
+ *        (input starts with u32 BE profile-name length, profile name; any validation profile;
+ *        an unknown name fails as FONTISAN_E_READ_FAILED with the ArgumentError JSON, like
+ *        the other audit failures).
  *        One row per face (audit report; nil and empty lists omitted).
  * SCAN   input = UTF-8 file or directory path (directory: recursive, sorted by path, extensions
  *        ttf otf ttc otc woff woff2 dfont pfb pfa). One row per scan row; status "unsupported"
  *        rows (dfont, Type 1) are for the caller to serve.
- * AUDIT_DIR  same input; flags: FONTISAN_AUDIT_VALIDATE, FONTISAN_AUDIT_FONTSPECTOR. One row per
- *        file: {path, status ok|unsupported|error, reports | error:{class,message,causes}}. */
+ * AUDIT_DIR  input = UTF-8 path (preceded by the profile-name prefix when FONTISAN_AUDIT_PROFILE
+ *        is set); flags: FONTISAN_AUDIT_VALIDATE, FONTISAN_AUDIT_FONTSPECTOR,
+ *        FONTISAN_AUDIT_PROFILE. One row per file:
+ *        {path, status ok|unsupported|error, reports | error:{class,message,causes}}. */
 #define FONTISAN_OP_READ 8u
 #define FONTISAN_OP_AUDIT 9u
 #define FONTISAN_OP_SCAN 10u
@@ -106,6 +112,7 @@ enum {
 #define FONTISAN_READ_LAZY 2u
 #define FONTISAN_AUDIT_VALIDATE 1u
 #define FONTISAN_AUDIT_FONTSPECTOR 2u
+#define FONTISAN_AUDIT_PROFILE 4u
 
 typedef struct {
   uint32_t magic;

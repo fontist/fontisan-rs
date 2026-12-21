@@ -79,8 +79,14 @@ pub(super) fn decode_glyph(
     let contours_count = cursor
         .i16()
         .map_err(|e| read_failed("numberOfContours", e))?;
-    if contours_count < 0 {
+    if contours_count == -1 {
         return Ok(Some(decode_composite(glyphs, glyph_id, glyph, depth)?));
+    }
+    if contours_count < -1 {
+        return Err(corrupted(format!(
+            "Invalid numberOfContours for glyph {glyph_id}: {contours_count}. \
+             Must be >= 0 for simple glyphs or -1 for compound glyphs."
+        )));
     }
     cursor.skip(8).map_err(|e| read_failed("bounding box", e))?;
     let contours_count = usize::try_from(contours_count)

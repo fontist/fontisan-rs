@@ -190,6 +190,12 @@
   "total_glyphs": 6,
   "validation_issues": [
    {
+    "category": "required_tables",
+    "location": "name",
+    "message": "Required table 'name' is missing",
+    "severity": "error"
+   },
+   {
     "category": "ots_compatibility",
     "location": "tables.name",
     "message": "OTS: required table 'name' is missing",
@@ -209,11 +215,11 @@
    }
   ],
   "validation_summary": {
-   "error_count": 2,
+   "error_count": 3,
    "fatal_count": 0,
    "info_count": 1,
    "passed": false,
-   "total": 3,
+   "total": 4,
    "warning_count": 0
   },
   "weight_class": 400,
@@ -581,6 +587,12 @@
   "total_glyphs": 0,
   "validation_issues": [
    {
+    "category": "required_tables",
+    "location": "maxp",
+    "message": "Required table 'maxp' is missing",
+    "severity": "error"
+   },
+   {
     "category": "ots_compatibility",
     "location": "tables.maxp",
     "message": "OTS: required table 'maxp' is missing",
@@ -605,11 +617,11 @@
    }
   ],
   "validation_summary": {
-   "error_count": 2,
+   "error_count": 3,
    "fatal_count": 1,
    "info_count": 1,
    "passed": false,
-   "total": 4,
+   "total": 5,
    "warning_count": 0
   },
   "version": "Version 1.000",
@@ -655,6 +667,12 @@
   "total_glyphs": 6,
   "validation_issues": [
    {
+    "category": "required_tables",
+    "location": "name",
+    "message": "Required table 'name' is missing",
+    "severity": "error"
+   },
+   {
     "category": "ots_compatibility",
     "location": "tables.name",
     "message": "OTS: required table 'name' is missing",
@@ -674,11 +692,11 @@
    }
   ],
   "validation_summary": {
-   "error_count": 2,
+   "error_count": 3,
    "fatal_count": 0,
    "info_count": 0,
    "passed": false,
-   "total": 3,
+   "total": 4,
    "warning_count": 1
   },
   "weight_class": 400,
