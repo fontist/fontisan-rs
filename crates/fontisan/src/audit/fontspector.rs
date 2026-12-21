@@ -58,6 +58,10 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("smallcaps_before_ligatures", smallcaps_before_ligatures),
     ("cjk_chws_feature", cjk_chws_feature),
     ("vtt_volt_data", vtt_volt_data),
+    ("gpos_kerning_info", gpos_kerning_info),
+    ("cjk_not_enough_glyphs", cjk_not_enough_glyphs),
+    ("unique_glyphnames", unique_glyphnames),
+    ("name/repeating_characters", name_repeating_characters),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -1694,4 +1698,177 @@ fn vtt_volt_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         ));
     }
     Ok(issues)
+}
+
+// ── gpos_kerning_info ──────────────────────────────────────────────────────
+
+fn gpos_kerning_info(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if font.has_table("post") {
+        if let Some(post) = font.post().map_err(check_error)? {
+            if post.is_fixed_pitch != 0 {
+                return Ok(vec![]);
+            }
+        }
+    }
+    if font.has_table("GPOS") {
+        if let Some(gpos) = font.gpos().map_err(check_error)? {
+            if gpos.lookup_types().contains(&2) {
+                return Ok(vec![]);
+            }
+        }
+    }
+    Ok(vec![warn(
+        "gpos_kerning_info",
+        "GPOS table lacks kerning information.",
+        "GPOS.lookups",
+    )])
+}
+
+// ── cjk_not_enough_glyphs ──────────────────────────────────────────────────
+
+const CJK_CODEPAGE_BITS: [u32; 5] = [17, 18, 19, 20, 21];
+const CJK_UNICODE_RANGE1_BITS: [u32; 1] = [28];
+const CJK_UNICODE_RANGE2_BITS: [u32; 9] = [17, 18, 19, 20, 22, 23, 24, 27, 29];
+
+fn claiming_cjk(font: &Font<'_>) -> bool {
+    let Ok(Some(os2)) = font.os2() else {
+        return false;
+    };
+    let codepages = os2.code_page_range.map(|r| r[0]).unwrap_or(0);
+    if CJK_CODEPAGE_BITS
+        .iter()
+        .any(|bit| (codepages & (1 << bit)) != 0)
+    {
+        return true;
+    }
+    let range1 = os2.ul_unicode_range[0];
+    if CJK_UNICODE_RANGE1_BITS
+        .iter()
+        .any(|bit| (range1 & (1 << bit)) != 0)
+    {
+        return true;
+    }
+    let range2 = os2.ul_unicode_range[1];
+    CJK_UNICODE_RANGE2_BITS
+        .iter()
+        .any(|bit| (range2 & (1 << bit)) != 0)
+}
+
+fn cjk_not_enough_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !claiming_cjk(font) {
+        return Ok(vec![]);
+    }
+    let Ok(Some(cmap)) = font.cmap() else {
+        return Ok(vec![]);
+    };
+    let mut glyphs: Vec<u32> = cmap
+        .codepoints()
+        .into_iter()
+        .filter(|cp| is_cjk(*cp))
+        .collect();
+    glyphs.sort_unstable();
+    glyphs.dedup();
+    let count = glyphs.len();
+    if count == 0 || count >= 150 {
+        return Ok(vec![]);
+    }
+    let noun = if count == 1 {
+        "There is only one CJK glyph".to_string()
+    } else {
+        format!("There are only {count} CJK glyphs")
+    };
+    let list = glyphs
+        .iter()
+        .map(|cp| format!("U+{cp:04X}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![warn(
+        "cjk_not_enough_glyphs",
+        format!(
+            "{noun} when there needs to be at least 150 in order to support the smallest CJK writing system, Kana.\nThe following CJK glyphs were found:\n\n{list}\nPlease check that these glyphs have the correct unicodes."
+        ),
+        "cmap",
+    )])
+}
+
+// ── unique_glyphnames ──────────────────────────────────────────────────────
+
+fn unique_glyphnames(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("post") {
+        return Ok(vec![]);
+    }
+    let Some(post) = font.post().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let names = post.glyph_names();
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut duplicates: Vec<String> = Vec::new();
+    for name in names {
+        if !seen.insert(name.clone()) {
+            duplicates.push(name);
+        }
+    }
+    if duplicates.is_empty() {
+        return Ok(vec![]);
+    }
+    let list = duplicates
+        .iter()
+        .map(|n| format!("* {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![err(
+        "unique_glyphnames",
+        format!("These glyph names occur more than once:\n\n{list}"),
+        "post.glyphNames",
+    )])
+}
+
+// ── name/repeating_characters ──────────────────────────────────────────────
+
+fn repeated_chars_in_row(s: &str) -> Vec<char> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut repeated = Vec::new();
+    for pair in chars.windows(2) {
+        if pair[0] == pair[1] {
+            repeated.push(pair[1]);
+        }
+    }
+    repeated
+}
+
+fn name_repeating_characters(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for rec in &name.records {
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let rec_info = format!(
+            "{}/{}/{}/{}",
+            rec.platform_id, rec.encoding_id, rec.language_id, rec.name_id
+        );
+        let loc = format!("name.{rec_info}");
+        for ch in repeated_chars_in_row(&value) {
+            let message =
+                format!("Name table record {rec_info} has repeated characters `{ch}`:\n`{value}`");
+            if ch == ' ' {
+                v.push(err("name/repeating_characters", message, &loc));
+            } else if ch == '-' {
+                v.push(warn("name/repeating_characters", message, &loc));
+            } else if ch.is_ascii_alphanumeric() {
+                continue;
+            } else {
+                v.push(info("name/repeating_characters", message, &loc));
+            }
+        }
+    }
+    Ok(v)
 }
