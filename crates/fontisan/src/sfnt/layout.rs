@@ -297,6 +297,148 @@ impl LayoutTable {
             .collect();
         (out, (total - budget, total))
     }
+
+    /// The FeatureList records paired with their Feature table (`None` when
+    /// the record's Feature cannot be read); `[]` without a FeatureList or on
+    /// malformed data.
+    pub fn feature_entries(&self) -> Vec<(Tag, Option<FeatureTable>)> {
+        if self.feature_list_offset == 0 {
+            return vec![];
+        }
+        let Some(list) = non_empty(
+            &self.table_data,
+            i64::from(self.feature_list_offset) - HEADER as i64,
+        ) else {
+            return vec![];
+        };
+        let Ok(records) = tag_list(list) else {
+            return vec![];
+        };
+        records
+            .into_iter()
+            .map(|(tag, offset)| {
+                let feature =
+                    non_empty(list, i64::from(offset)).and_then(|d| FeatureTable::parse(d).ok());
+                (tag, feature)
+            })
+            .collect()
+    }
+
+    /// Every feature tag in the FeatureList, in record order; `[]` on failure.
+    pub fn feature_tags(&self) -> Vec<Tag> {
+        if self.feature_list_offset == 0 {
+            return vec![];
+        }
+        let Some(list) = non_empty(
+            &self.table_data,
+            i64::from(self.feature_list_offset) - HEADER as i64,
+        ) else {
+            return vec![];
+        };
+        tag_list(list)
+            .map(|r| r.into_iter().map(|(tag, _)| tag).collect())
+            .unwrap_or_default()
+    }
+
+    /// Every LangSysRecord tag in the ScriptList, in record order; `[]` on
+    /// any failure (all or nothing, like the Ruby helper).
+    pub fn lang_sys_tags(&self) -> Vec<Tag> {
+        self.try_lang_sys_tags().unwrap_or_default()
+    }
+
+    fn try_lang_sys_tags(&self) -> Result<Vec<Tag>, Error> {
+        if self.script_list_offset == 0 {
+            return Ok(vec![]);
+        }
+        let Some(list) = self.script_list() else {
+            return Ok(vec![]);
+        };
+        let mut out = Vec::new();
+        for (_, offset) in tag_list(list)? {
+            let Some(data) = non_empty(list, i64::from(offset)) else {
+                continue;
+            };
+            let mut c = Cursor::new(data, 0);
+            c.u16()?; // defaultLangSysOffset
+            let count = c.u16()?;
+            out.extend(read_records(&mut c, count)?.into_iter().map(|(t, _)| t));
+        }
+        Ok(out)
+    }
+
+    /// Lookup types in the LookupList; an Extension lookup (type 9)
+    /// contributes its subtables' extensionLookupType. `[]` on failure.
+    pub fn lookup_types(&self) -> Vec<u16> {
+        self.try_lookup_types().unwrap_or_default()
+    }
+
+    fn try_lookup_types(&self) -> Result<Vec<u16>, Error> {
+        if self.lookup_list_offset == 0 {
+            return Ok(vec![]);
+        }
+        let Some(data) = non_empty(
+            &self.table_data,
+            i64::from(self.lookup_list_offset) - HEADER as i64,
+        ) else {
+            return Ok(vec![]);
+        };
+        let mut c = Cursor::new(data, 0);
+        let count = usize::from(c.u16()?);
+        let records = c.bytes(count * 2)?;
+        let mut out = Vec::new();
+        for record in records.chunks_exact(2) {
+            let offset = u16::from_be_bytes([record[0], record[1]]);
+            let Some(lookup) = non_empty(data, i64::from(offset)) else {
+                continue;
+            };
+            let mut lc = Cursor::new(lookup, 0);
+            let lookup_type = lc.u16()?;
+            lc.u16()?; // lookupFlag
+            let subtables = usize::from(lc.u16()?);
+            let sub_offsets = lc.bytes(subtables * 2)?;
+            if lookup_type == EXTENSION_LOOKUP_TYPE {
+                for sub in sub_offsets.chunks_exact(2) {
+                    let so = u16::from_be_bytes([sub[0], sub[1]]);
+                    if let Some(table) = non_empty(lookup, i64::from(so)) {
+                        if let Some(t) = table.get(2..4) {
+                            out.push(u16::from_be_bytes([t[0], t[1]]));
+                        }
+                    }
+                }
+            } else {
+                out.push(lookup_type);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Lookup type of an Extension lookup (GSUB and GPOS share the number).
+pub const EXTENSION_LOOKUP_TYPE: u16 = 9;
+
+/// One Feature table: the feature parameters offset (0 = no parameters) and
+/// the lookup indices the feature enables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeatureTable {
+    pub feature_params_offset: u16,
+    pub lookup_indices: Vec<u16>,
+}
+
+impl FeatureTable {
+    fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let feature_params_offset = c.u16()?;
+        let count = usize::from(c.u16()?);
+        let run = c.bytes(count * 2)?;
+        let lookup_indices = run
+            .chunks_exact(2)
+            .map(|r| u16::from_be_bytes([r[0], r[1]]))
+            .collect();
+        Ok(Self {
+            feature_params_offset,
+            lookup_indices,
+        })
+    }
 }
 
 impl Font<'_> {

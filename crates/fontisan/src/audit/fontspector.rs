@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::audit::ruby::{check_error, float_to_s, need};
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
-use crate::sfnt::{Cmap, Font, Format, Name, OutlineKind};
+use crate::sfnt::{Cmap, FeatureTable, Font, Format, LayoutTable, Name, OutlineKind, Tag};
 
 pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("sfnt_version", sfnt_version),
@@ -53,6 +53,11 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
         empty_glyph_on_gid1_for_colrv0,
     ),
     ("typoascender_exceeds_Agrave", typoascender_exceeds_agrave),
+    ("gpos7", gpos7),
+    ("stylisticset_description", stylisticset_description),
+    ("smallcaps_before_ligatures", smallcaps_before_ligatures),
+    ("cjk_chws_feature", cjk_chws_feature),
+    ("vtt_volt_data", vtt_volt_data),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -1512,4 +1517,181 @@ fn typoascender_exceeds_agrave(font: &Font<'_>) -> Result<Vec<Issue>, CheckError
         ),
         "OS/2.sTypoAscender",
     )])
+}
+
+// ── gpos7 ──────────────────────────────────────────────────────────────────
+
+fn gpos7(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GPOS") {
+        return Ok(vec![]);
+    }
+    let gpos = need(font.gpos(), "lookup_types")?;
+    if !gpos.lookup_types().contains(&7) {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "gpos7",
+        "Font contains a GPOS7 lookup which is not processed by macOS",
+        "GPOS.lookups",
+    )])
+}
+
+// ── stylisticset_description ───────────────────────────────────────────────
+
+fn stylisticset_description(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GSUB") {
+        return Ok(vec![]);
+    }
+    let gsub = need(font.gsub(), "feature_table_entries")?;
+    let mut warned: HashSet<Tag> = HashSet::new();
+    let mut issues = Vec::new();
+    for (tag, feature) in gsub.feature_entries() {
+        if !tag.starts_with(b"ss") {
+            continue;
+        }
+        let Some(feature) = feature else {
+            continue;
+        };
+        if feature.feature_params_offset != 0 || !warned.insert(tag) {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&tag).into_owned();
+        issues.push(warn(
+            "stylisticset_description",
+            format!("The stylistic set {name} lacks a description string in the name table"),
+            &format!("GSUB.{name}"),
+        ));
+    }
+    Ok(issues)
+}
+
+// ── smallcaps_before_ligatures ─────────────────────────────────────────────
+
+fn feature_lookup_indices(entries: &[(Tag, Option<FeatureTable>)], tag: &[u8; 4]) -> Vec<u16> {
+    entries
+        .iter()
+        .filter(|(t, _)| t == tag)
+        .filter_map(|(_, f)| f.as_ref())
+        .flat_map(|f| f.lookup_indices.iter().copied())
+        .collect()
+}
+
+fn smallcaps_before_ligatures(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GSUB") {
+        return Ok(vec![]);
+    }
+    let gsub = need(font.gsub(), "feature_table_entries")?;
+    let entries = gsub.feature_entries();
+    let smcp = feature_lookup_indices(&entries, b"smcp");
+    let liga = feature_lookup_indices(&entries, b"liga");
+    if smcp.is_empty() || liga.is_empty() || smcp.iter().min() < liga.iter().min() {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "smallcaps_before_ligatures",
+        "'smcp' lookups are not defined before 'liga' lookups.",
+        "GSUB.features",
+    )])
+}
+
+// ── cjk_chws_feature ───────────────────────────────────────────────────────
+
+fn layout_feature_tags(font: &Font<'_>) -> Result<Vec<Tag>, CheckError> {
+    let mut tags = Vec::new();
+    if font.has_table("GSUB") {
+        if let Some(gsub) = font.gsub().map_err(check_error)? {
+            tags.extend(gsub.feature_tags());
+        }
+    }
+    if font.has_table("GPOS") {
+        if let Some(gpos) = font.gpos().map_err(check_error)? {
+            tags.extend(gpos.feature_tags());
+        }
+    }
+    Ok(tags)
+}
+
+fn cjk_chws_feature(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !cjk_font(font) {
+        return Ok(vec![]);
+    }
+    let tags = layout_feature_tags(font)?;
+    let mut issues = Vec::new();
+    for (feature, tag) in [("chws", b"chws"), ("vchw", b"vchw")] {
+        if tags.iter().any(|t| t == tag) {
+            continue;
+        }
+        issues.push(warn(
+            "cjk_chws_feature",
+            format!(
+                "{feature} feature not found in font. Use chws_tool (https://github.com/googlefonts/chws_tool) to add it."
+            ),
+            &format!("GSUB.features.{feature}"),
+        ));
+    }
+    Ok(issues)
+}
+
+// ── vtt_volt_data ──────────────────────────────────────────────────────────
+
+fn bullet_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|i| format!("* {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn vtt_volt_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut tables: Vec<LayoutTable> = Vec::new();
+    if font.has_table("GSUB") {
+        tables.extend(font.gsub().map_err(check_error)?);
+    }
+    if font.has_table("GPOS") {
+        tables.extend(font.gpos().map_err(check_error)?);
+    }
+    let mut bad_features: Vec<String> = Vec::new();
+    for table in &tables {
+        for tag in table.feature_tags() {
+            if tag.starts_with(b"zz") {
+                let text = String::from_utf8_lossy(&tag).into_owned();
+                if !bad_features.contains(&text) {
+                    bad_features.push(text);
+                }
+            }
+        }
+    }
+    let mut issues = Vec::new();
+    if !bad_features.is_empty() {
+        issues.push(err(
+            "vtt_volt_data",
+            format!(
+                "Found unwanted VOLT feature tags:\n\n{},",
+                bullet_list(&bad_features)
+            ),
+            "GSUB.features",
+        ));
+    }
+    let mut bad_langsys: Vec<String> = Vec::new();
+    for table in &tables {
+        for tag in table.lang_sys_tags() {
+            if tag.starts_with(b"zz") {
+                let text = String::from_utf8_lossy(&tag).into_owned();
+                if !bad_langsys.contains(&text) {
+                    bad_langsys.push(text);
+                }
+            }
+        }
+    }
+    if !bad_langsys.is_empty() {
+        issues.push(err(
+            "vtt_volt_data",
+            format!(
+                "Found unwanted VOLT language system tags:\n\n{}",
+                bullet_list(&bad_langsys)
+            ),
+            "GSUB.scripts",
+        ));
+    }
+    Ok(issues)
 }
