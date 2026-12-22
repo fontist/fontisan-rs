@@ -12,22 +12,22 @@
   "error": "Conversion failed: Cannot detect font format"
  },
  "otf|fonttools-test-woff|OS/2": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing"
  },
  "otf|fonttools-test-woff|cmap": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing"
  },
  "otf|fonttools-test-woff|head": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'head' is missing, Required table 'head' is missing, Required table 'head' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'head' is missing"
  },
  "otf|fonttools-test-woff|hhea": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'hhea' is missing, Required table 'hhea' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'hhea' is missing"
  },
  "otf|fonttools-test-woff|maxp": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'maxp' is missing, Required table 'maxp' is missing, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'maxp' is missing"
  },
  "otf|fonttools-test-woff|name": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'name' is missing"
  },
  "otf|fonttools-test-woff|post": {
   "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'post' is missing"
@@ -36,34 +36,34 @@
   "ok": true
  },
  "otf|names-mac-roman-only|glyf": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Table 'name' failed validation"
+  "error": "Conversion failed: Transformation failed: Output validation failed: name table has no record with platform 3, encoding 1, language 1033"
  },
  "otf|noto-sans-vf-wdth-wght|gvar": {
   "ok": true
  },
  "otf|quirk-empty-cmap-table|glyf": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Table 'cmap' failed validation, Table 'cmap' failed validation, Table 'cmap' failed validation"
+  "error": "Conversion failed: Transformation failed: Output validation failed: cmap.num_tables is 0 but must be >= 1, cmap table has no Unicode mapping, cmap table has no format 4 subtable"
  },
  "otf|quirk-empty-name-table|glyf": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Table 'name' failed validation, Table 'name' failed validation, Table 'name' failed validation"
+  "error": "Conversion failed: Transformation failed: Output validation failed: name record 1 is missing or empty, name record 6 is missing or empty, name table has no record with platform 3, encoding 1, language 1033"
  },
  "otf|source-sans-3-regular-otf-woff|OS/2": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|cmap": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|head": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'head' is missing, Required table 'head' is missing, Required table 'head' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'head' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|hhea": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'hhea' is missing, Required table 'hhea' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'hhea' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|maxp": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'maxp' is missing, Required table 'maxp' is missing, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'maxp' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|name": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'name' is missing"
  },
  "otf|source-sans-3-regular-otf-woff|post": {
   "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'post' is missing"
@@ -84,28 +84,28 @@
   "error": "Conversion failed: Transformation failed: Cannot detect font format: missing both CFF and glyf tables"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|OS/2": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|cmap": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|glyf": {
   "error": "Conversion failed: Transformation failed: Cannot detect font format: missing both CFF and glyf tables"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|head": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'head' is missing, Required table 'head' is missing, Required table 'head' is missing, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'head' is missing, glyf table cannot be read, glyf table cannot be read"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|hhea": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'hhea' is missing, Required table 'hhea' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'hhea' is missing"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|loca": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil"
+  "ok": true
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|maxp": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'maxp' is missing, Required table 'maxp' is missing, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'maxp' is missing, glyf table cannot be read, glyf table cannot be read"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|name": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'name' is missing"
  },
  "ttf|quirk-sfnt-version-otto-on-glyf|post": {
   "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'post' is missing"
@@ -117,28 +117,28 @@
   "error": "Conversion failed: Transformation failed: Cannot detect font format: missing both CFF and glyf tables"
  },
  "ttf|source-sans-3-regular-ttf-woff|OS/2": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing"
  },
  "ttf|source-sans-3-regular-ttf-woff|cmap": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'cmap' is missing"
  },
  "ttf|source-sans-3-regular-ttf-woff|glyf": {
   "error": "Conversion failed: Transformation failed: Cannot detect font format: missing both CFF and glyf tables"
  },
  "ttf|source-sans-3-regular-ttf-woff|head": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'head' is missing, Required table 'head' is missing, Required table 'head' is missing, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil, Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'head' is missing, glyf table cannot be read, glyf table cannot be read"
  },
  "ttf|source-sans-3-regular-ttf-woff|hhea": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'hhea' is missing, Required table 'hhea' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'hhea' is missing"
  },
  "ttf|source-sans-3-regular-ttf-woff|loca": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil"
+  "ok": true
  },
  "ttf|source-sans-3-regular-ttf-woff|maxp": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'maxp' is missing, Required table 'maxp' is missing, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil, Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'maxp' is missing, glyf table cannot be read, glyf table cannot be read"
  },
  "ttf|source-sans-3-regular-ttf-woff|name": {
-  "error": "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing"
+  "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'name' is missing"
  },
  "ttf|source-sans-3-regular-ttf-woff|post": {
   "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'post' is missing"

@@ -1,7 +1,5 @@
 //! TrueType (glyf) to OpenType (CFF) outline conversion: port of
-//! `Converters::OutlineConverter#convert_ttf_to_otf` and `CffTableBuilder`,
-//! plus the two post-write validator rule groups (name, cmap) that fire on
-//! the corpus (`Pipeline::TransformationPipeline#validate_output`).
+//! `Converters::OutlineConverter#convert_ttf_to_otf` and `CffTableBuilder`.
 //!
 //! The output is byte-literal Ruby, including its defects (the Name INDEX
 //! that OTS rejects, the trailing empty local-subr INDEX).
@@ -62,71 +60,4 @@ pub(crate) fn convert_ttf_to_otf(tables: &Tables) -> Result<Tables, ConvertError
     new_head[50..52].fill(0);
     set(&mut out, b"head", new_head);
     Ok(out)
-}
-
-/// The Ruby production validator rules that fire on converted output
-/// (`Output validation failed: ...`), in Ruby's check order.
-pub(crate) fn validate_output(tables: &Tables) -> Result<(), ConvertError> {
-    let mut errors: Vec<&str> = Vec::new();
-    const NAME: &str = "Table 'name' failed validation";
-    const CMAP: &str = "Table 'cmap' failed validation";
-    // Ruby's required_tables structure check, then the per-table rule groups:
-    // name, OS/2, post, cmap. A missing table repeats its message once per rule
-    // that needs it (name 4, OS/2 5, post 1, cmap 3), measured by the sweep.
-    let missing = |t: &[u8; 4]| table(tables, t).is_none();
-    if missing(b"name") {
-        errors.push("Font structure validation failed for check 'required_tables'");
-        errors.extend(["Required table 'name' is missing"; 4]);
-    }
-    if let Some(d) = table(tables, b"name") {
-        let n = name::Name::parse(d);
-        // basic: name_version, family_name, postscript_name
-        if n.format > 1 {
-            errors.push(NAME);
-        }
-        if n.english(1).is_none_or(|s| s.is_empty()) {
-            errors.push(NAME);
-        }
-        let ps_ok = n.english(6).is_some_and(|s| {
-            // Ruby /^[A-Za-z0-9-]+$/ matches any one line.
-            s.split(|&b| b == b'\n')
-                .any(|l| !l.is_empty() && l.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-'))
-        });
-        if !ps_ok {
-            errors.push(NAME);
-        }
-        // font_book: name_windows_encoding (error severity)
-        if !n.has_combo(3, 1, 0x0409) {
-            errors.push(NAME);
-        }
-    }
-    if missing(b"OS/2") {
-        errors.extend(["Required table 'OS/2' is missing"; 5]);
-    }
-    if missing(b"post") {
-        errors.push("Required table 'post' is missing");
-    }
-    if missing(b"cmap") {
-        errors.extend(["Required table 'cmap' is missing"; 3]);
-    }
-    if let Some(d) = table(tables, b"cmap") {
-        // cmap_subtables, cmap_unicode_mapping, cmap_format4: an empty or
-        // zero-subtable cmap fails all three.
-        let num = if d.len() >= 4 {
-            u16::from_be_bytes([d[2], d[3]])
-        } else {
-            0
-        };
-        if num == 0 {
-            errors.extend([CMAP, CMAP, CMAP]);
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ConvertError::transform(format!(
-            "Output validation failed: {}",
-            errors.join(", ")
-        )))
-    }
 }

@@ -1,15 +1,13 @@
 //! Port of `Tables::Name` as far as the TrueType to CFF conversion needs it:
-//! `english_name` and the post-write validator's name checks.
+//! `english_name`.
 
 pub(super) struct Name {
-    pub format: u16,
     recs: Vec<Rec>,
     storage: Vec<u8>,
 }
 
 struct Rec {
     platform: u16,
-    enc: u16,
     lang: u16,
     id: u16,
     len: usize,
@@ -25,7 +23,6 @@ impl Name {
     pub fn parse(d: &[u8]) -> Self {
         if d.len() < 6 {
             return Self {
-                format: 0,
                 recs: vec![],
                 storage: vec![],
             };
@@ -39,7 +36,6 @@ impl Name {
             }
             recs.push(Rec {
                 platform: u16_at(d, p),
-                enc: u16_at(d, p + 2),
                 lang: u16_at(d, p + 4),
                 id: u16_at(d, p + 6),
                 len: usize::from(u16_at(d, p + 8)),
@@ -49,7 +45,6 @@ impl Name {
         // Ruby: string_storage is the `rest` after the record array.
         let start = (6 + count * 12).min(d.len());
         Self {
-            format: u16_at(d, 0),
             recs,
             storage: d[start..].to_vec(),
         }
@@ -82,12 +77,6 @@ impl Name {
                 .collect::<String>()
                 .into_bytes()
         })
-    }
-
-    pub fn has_combo(&self, p: u16, e: u16, l: u16) -> bool {
-        self.recs
-            .iter()
-            .any(|r| r.platform == p && r.enc == e && r.lang == l)
     }
 }
 

@@ -689,46 +689,15 @@ pub(crate) fn to_otf_tables(font: &Type1Font) -> Result<Tables, ConvertError> {
     Ok(tables)
 }
 
-/// The production-profile checks that can fail on a Type 1 converter's
-/// output: the name/OS2/head/hhea rules depend on the source's parsed
-/// dictionary (bbox, blue values, font name); the rest of the generated
-/// tables are fixed values that pass.
-fn validate_output(font: &Type1Font) -> Result<(), ConvertError> {
-    let bbox = font.font.font_bbox;
-    let blue = &font.private.blue_values;
-    let name = font
-        .font
-        .font_name
-        .clone()
-        .unwrap_or_else(|| "Unnamed".to_string());
-    let mut errors = Vec::new();
-    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        errors.push("Table 'name' failed validation");
-    }
-    let typo_ascender = if blue.len() >= 4 { blue[3] } else { bbox[3] };
-    if typo_ascender <= 0 {
-        errors.push("Table 'OS/2' failed validation");
-    }
-    if !(bbox[0] < bbox[2] && bbox[1] < bbox[3]) {
-        errors.push("Table 'head' failed validation");
-    }
-    let hhea_ascent = if blue.len() >= 4 {
-        blue[3]
-    } else if blue.len() >= 3 {
-        blue[2]
-    } else {
-        bbox[3]
-    };
-    if hhea_ascent <= 0 {
-        errors.push("Table 'hhea' failed validation");
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ConvertError::transform(format!(
-            "Transformation failed: Output validation failed: {}",
-            errors.join(", ")
-        )))
+/// Type 1 conversion passes through `transform_type1_source`, whose rescue
+/// wraps the error, and then `transform`'s rescue wraps it again: Ruby's
+/// message carries two `Transformation failed:` prefixes.
+fn validate_output(tables: &Tables, version: u32) -> Result<(), ConvertError> {
+    match super::output_validation_failure(tables, version) {
+        Ok(None) => Ok(()),
+        Ok(Some(msg)) | Err(msg) => Err(ConvertError::transform(format!(
+            "Transformation failed: {msg}"
+        ))),
     }
 }
 
@@ -741,7 +710,7 @@ pub(crate) fn convert_to_otf(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
         )
     })?;
     let tables = to_otf_tables(&font)?;
-    validate_output(&font)?;
+    validate_output(&tables, 0x4F54_544F)?;
     Ok(super::write_font(&tables, 0x4F54_544F))
 }
 
@@ -755,6 +724,6 @@ pub(crate) fn convert_to_ttf(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
     })?;
     let otf_tables = to_otf_tables(&font)?;
     let ttf_tables = super::outline_o2t::convert(&otf_tables)?;
-    validate_output(&font)?;
+    validate_output(&ttf_tables, 0x0001_0000)?;
     Ok(super::write_font(&ttf_tables, 0x0001_0000))
 }

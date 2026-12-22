@@ -21,6 +21,7 @@ pub mod woff2;
 
 use std::fmt;
 
+use crate::audit::Severity;
 use crate::sfnt::{self, Format};
 
 pub(crate) use collection::first_face;
@@ -170,156 +171,31 @@ fn require_core_tables(tables: &Tables) -> Result<(), ConvertError> {
     Ok(())
 }
 
-const POST_MSG: &str = "Required table 'post' is missing";
-const NAME_MSG: &str = "Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing";
-const OS2_MSG: &str = "Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing";
-const CMAP_MSG: &str = "Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing";
-
-/// Ruby's output validation when a required table is absent from the source.
-/// Ruby repeats a clause once per failing check; the texts above are its
-/// measured output for a single missing table, so they are keyed per table.
-fn validate_output_tables(
-    tables: &Tables,
-    checks: &[(&[u8; 4], &str)],
-) -> Result<(), ConvertError> {
-    let owned = checks.iter().map(|(t, m)| (*t, m.to_string())).collect();
-    validate_checks(tables, owned)
-}
-
-fn validate_checks(tables: &Tables, checks: Vec<(&[u8; 4], String)>) -> Result<(), ConvertError> {
-    // Ruby reports every failing check, in profile order: name content, the
-    // missing tables, then cmap content.
-    let mut pieces: Vec<String> = name_content_failures(tables);
-    if let Some((_, msg)) = checks.into_iter().find(|(tag, _)| !has(tables, tag)) {
-        pieces.push(msg);
-    }
-    if cmap_is_empty(tables) {
-        pieces.extend(vec!["Table 'cmap' failed validation".to_string(); 3]);
-    }
-    if cmap_has_invalid_glyph(tables) {
-        // `cmap_glyph_indices` is the last cmap check in Ruby's profile (round 2, F10).
-        pieces.push("Font structure validation failed for check 'cmap_glyph_indices'".to_string());
-    }
-    if pieces.is_empty() {
-        return Ok(());
-    }
-    Err(ConvertError::transform(format!(
-        "Output validation failed: {}",
-        pieces.join(", ")
-    )))
-}
-
-fn table<'a>(tables: &'a Tables, tag: &[u8; 4]) -> Option<&'a [u8]> {
-    tables
-        .iter()
-        .find(|(t, _)| t == tag)
-        .map(|(_, d)| d.as_slice())
-}
-
-/// An existing `cmap` that is empty or has no subtables fails Ruby's three cmap checks.
-fn cmap_is_empty(tables: &Tables) -> bool {
-    table(tables, b"cmap").is_some_and(|c| c.get(2..4).is_none_or(|n| n == [0, 0]))
-}
-
-/// Ruby's `cmap.valid_glyph_indices?(maxp.num_glyphs)`: the chosen Unicode subtable maps no
-/// glyph id at or past `numGlyphs`. A missing cmap or maxp passes (`next true unless cmap`;
-/// a missing maxp is reported by its own check).
-fn cmap_has_invalid_glyph(tables: &Tables) -> bool {
-    let (Some(cmap), Some(maxp)) = (table(tables, b"cmap"), table(tables, b"maxp")) else {
-        return false;
-    };
-    let Some(num_glyphs) = maxp
-        .get(4..6)
-        .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])))
-    else {
-        return false;
-    };
-    crate::sfnt::Cmap::parse(cmap)
-        .map(|c| c.mappings().iter().any(|&(_, g)| g >= num_glyphs))
-        .unwrap_or(false)
-}
-
-/// Ruby's production-profile name checks on an existing `name` table: a
-/// Windows Unicode English record (3,1,0x409), a family name (ID 1) and a
-/// PostScript name (ID 6); one "failed validation" clause per failed check.
-fn name_content_failures(tables: &Tables) -> Vec<String> {
-    let Some(n) = table(tables, b"name") else {
-        return Vec::new();
-    };
-    let be = |o: usize| n.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    let count = be(2).unwrap_or(0) as usize;
-    let recs: Vec<[u16; 4]> = (0..count)
-        .filter_map(|i| {
-            let o = 6 + 12 * i;
-            Some([be(o)?, be(o + 2)?, be(o + 4)?, be(o + 6)?])
-        })
-        .collect();
-    let windows_english = recs.iter().any(|r| r[..3] == [3, 1, 0x409]);
-    let family = recs.iter().any(|r| r[3] == 1);
-    let ps = recs.iter().any(|r| r[3] == 6);
-    [windows_english, family, ps]
+/// Ruby's `Pipeline::TransformationPipeline#validate_output`: `Fontisan.validate`
+/// over the written output with the `production` profile. `Ok(Some(text))` is
+/// the `Output validation failed: <error messages joined by ", ">` error,
+/// `Ok(None)` a passing output, `Err(text)` a load/profile failure.
+fn output_validation_failure(tables: &Tables, version: u32) -> Result<Option<String>, String> {
+    let bytes = write_font(tables, version);
+    let font = crate::sfnt::Font::load(&bytes, 0, crate::sfnt::Options::default())
+        .map_err(|e| e.message)?;
+    let issues = crate::validation::validate(&font, "production").map_err(|e| e.to_string())?;
+    let messages: Vec<String> = issues
         .into_iter()
-        .filter(|ok| !ok)
-        .map(|_| "Table 'name' failed validation".to_string())
-        .collect()
-}
-
-const HEAD_MSG_PREFIX: &str = "Font structure validation failed for check 'required_tables'";
-const LOCA_MSG: &str = "Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil, Exception during check execution: NoMethodError - undefined method 'parsed?' for nil";
-
-/// Ruby's output validation for a source that is not transformed but still
-/// rebuilt (a WOFF source, an `OTTO` file holding `glyf`, an outline-less
-/// TrueType going to otf): the required-table checks with the clauses Ruby
-/// measured for the table that is missing. `glyf` selects the TrueType-only ones.
-fn validate_rebuilt_output(tables: &Tables, glyf: bool) -> Result<(), ConvertError> {
-    let num_glyphs =
-        "Exception during check execution: NoMethodError - undefined method 'num_glyphs' for nil";
-    let loc_fmt = "Exception during check execution: NoMethodError - undefined method 'index_to_loc_format' for nil";
-    let rep = |s: &str, n: usize| vec![s.to_string(); n].join(", ");
-    let req = |t: &str, n: usize| rep(&format!("Required table '{t}' is missing"), n);
-    let structure = |inner: String| format!("{HEAD_MSG_PREFIX}, {inner}");
-    let mut checks: Vec<(&[u8; 4], String)> = vec![
-        (
-            b"head",
-            if glyf {
-                structure(format!("{}, {}", req("head", 3), rep(loc_fmt, 3)))
-            } else {
-                structure(req("head", 3))
-            },
-        ),
-        (b"hhea", structure(req("hhea", 2))),
-        (
-            b"maxp",
-            structure(format!(
-                "{}, {}",
-                req("maxp", 2),
-                rep(num_glyphs, if glyf { 4 } else { 1 })
-            )),
-        ),
-    ];
-    if glyf {
-        checks.push((b"loca", LOCA_MSG.to_string()));
-    }
-    checks.extend([
-        (b"post", POST_MSG.to_string()),
-        (b"name", NAME_MSG.to_string()),
-        (b"OS/2", OS2_MSG.to_string()),
-        (b"cmap", CMAP_MSG.to_string()),
-    ]);
-    validate_checks(tables, checks)
-}
-
-/// A CFF -> TrueType result (Ruby's `Output validation failed`).
-fn validate_ttf_output(ttf: &Tables) -> Result<(), ConvertError> {
-    validate_output_tables(
-        ttf,
-        &[
-            (b"post", POST_MSG),
-            (b"name", NAME_MSG),
-            (b"OS/2", OS2_MSG),
-            (b"cmap", CMAP_MSG),
-        ],
+        .filter(|i| matches!(i.severity, Severity::Error | Severity::Fatal))
+        .map(|i| i.message)
+        .collect();
+    Ok(
+        (!messages.is_empty())
+            .then(|| format!("Output validation failed: {}", messages.join(", "))),
     )
+}
+
+fn validate_output_font(tables: &Tables, version: u32) -> Result<(), ConvertError> {
+    match output_validation_failure(tables, version) {
+        Ok(Some(msg)) | Err(msg) => Err(ConvertError::transform(msg)),
+        Ok(None) => Ok(()),
+    }
 }
 
 /// The `.ttc` vs `.otc` decision Ruby makes from the input path's extension
@@ -487,25 +363,15 @@ pub fn convert(
                     ));
                 }
                 require_core_tables(&tables)?;
-                validate_output_tables(
-                    &tables,
-                    &[
-                        (b"post", POST_MSG),
-                        (b"name", NAME_MSG),
-                        (b"OS/2", OS2_MSG),
-                        (b"cmap", CMAP_MSG),
-                    ],
-                )?;
                 let converted = outline_t2o::convert_ttf_to_otf(&tables)?;
-                let out = write_font(&converted, 0x4F54_544F);
-                outline_t2o::validate_output(&converted)?;
-                return Ok(out);
+                validate_output_font(&converted, 0x4F54_544F)?;
+                return Ok(write_font(&converted, 0x4F54_544F));
             }
             // 1h-o2t: CFF -> glyf conversion.
             if want_glyf && !has(&tables, b"glyf") && has(&tables, b"CFF ") {
                 require_core_tables(&tables)?;
                 let ttf = outline_o2t::convert(&tables)?;
-                validate_ttf_output(&ttf)?;
+                validate_output_font(&ttf, 0x0001_0000)?;
                 return Ok(write_font(&ttf, 0x0001_0000));
             }
             // end 1h-o2t
@@ -521,10 +387,10 @@ pub fn convert(
             // is already the target (a plain sfnt of the matching flavour).
             let plain = matches!(format, Some(Format::Ttf | Format::Otf))
                 && (sfnt_version == 0x4F54_544F) != want_glyf;
-            if !plain {
-                validate_rebuilt_output(&tables, want_glyf)?;
-            }
             let version = if want_glyf { 0x0001_0000 } else { 0x4F54_544F };
+            if !plain {
+                validate_output_font(&tables, version)?;
+            }
             Ok(write_font(&tables, version))
         }
         Target::Ttc | Target::Otc => unreachable!("handled above"),
@@ -591,13 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_cmap_in_a_cff_sourced_ttf_has_no_glyph_index_clause() {
+    fn missing_cmap_in_a_cff_sourced_ttf_reports_only_the_presence_requirement() {
         let mut t = core();
         for tag in [b"post", b"name", b"OS/2"] {
             t.push((*tag, vec![0; 8]));
         }
-        let e = validate_ttf_output(&t).expect_err("fails");
+        let e = validate_output_font(&t, 0x0001_0000).expect_err("fails");
         assert!(e.message.contains("Required table 'cmap' is missing"));
-        assert!(!e.message.contains("valid_glyph_indices?"), "{}", e.message);
+        assert!(!e.message.contains("cmap table has no"), "{}", e.message);
     }
 }

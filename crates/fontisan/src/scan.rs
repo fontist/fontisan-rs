@@ -9,6 +9,7 @@
 use crate::indexability::{self, IndexIssue, IndexabilityReport};
 pub use crate::json::Json;
 use crate::sfnt::{Error, Font, Format, LoadingMode, Name, Options, detect_format, face_count};
+use crate::validation;
 use sha2::{Digest, Sha256};
 
 const FONT_FILE_ERROR: &str = "Fontist::Errors::FontFileError";
@@ -180,13 +181,20 @@ fn unreadable_row(path: &str, e: &std::io::Error) -> Row {
 }
 
 fn type1_validation() -> IndexabilityReport {
-    let message = "Exception during check execution: NoMethodError - undefined method \
-                   'table' for an instance of Fontisan::Type1Font";
-    let issues: Vec<IndexIssue> = (0..8)
-        .map(|_| IndexIssue {
+    // Every indexability requirement calls `has_table?`, which Type1Font
+    // does not answer: each becomes a fatal-wrap issue in its own category.
+    let issues: Vec<IndexIssue> = validation::profile("indexability")
+        .expect("embedded indexability profile is valid")
+        .requirements
+        .iter()
+        .map(|req| IndexIssue {
             severity: "error",
-            category: "check_execution",
-            message: message.to_string(),
+            category: req.id.clone(),
+            message: format!(
+                "Check {} failed to execute: NoMethodError: undefined method \
+                 'has_table?' for an instance of Fontisan::Type1Font",
+                req.id
+            ),
             location: None,
         })
         .collect();
@@ -493,7 +501,7 @@ fn validation_json(r: &IndexabilityReport) -> Json {
                     .map(|i| {
                         Json::Obj(vec![
                             ("severity", Json::Str(i.severity.into())),
-                            ("category", Json::Str(i.category.into())),
+                            ("category", Json::Str(i.category.clone())),
                             ("message", Json::Str(i.message.clone())),
                             ("location", opt_str(&i.location)),
                         ])
