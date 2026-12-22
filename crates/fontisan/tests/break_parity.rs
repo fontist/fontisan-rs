@@ -51,6 +51,6 @@ fn convert_to_otf_rejects_a_cmap_with_glyph_ids_past_num_glyphs() {
         convert::convert(&font, Target::Otf, fontisan::convert::SourceType::Ttc, 0).unwrap_err();
     assert_eq!(
         e.message,
-        "Conversion failed: Transformation failed: Output validation failed: Font structure validation failed for check 'cmap_glyph_indices'"
+        "Conversion failed: Transformation failed: Output validation failed: cmap maps U+06F4 to glyph 3884 but maxp.num_glyphs is 3884"
     );
 }

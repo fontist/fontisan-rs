@@ -67,7 +67,7 @@ fn type1_scan_row_matches_the_facade_surface() {
     assert_eq!(r.num_faces, 1);
     assert!(r.names.is_none() && r.english_names.is_none());
     let v = r.validation.as_ref().expect("Type 1 validation report");
-    assert!(!v.valid && v.status == "invalid" && v.issues.len() == 8);
+    assert!(!v.valid && v.status == "invalid" && v.issues.len() == 10);
     let e = r.errors.font_file.as_ref().unwrap();
     assert_eq!(e.class, "Fontist::Errors::FontFileError");
     assert!(

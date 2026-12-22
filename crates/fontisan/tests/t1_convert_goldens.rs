@@ -189,8 +189,9 @@ fn pfb_conversion_reports_the_ruby_output_validation_error() {
         assert_eq!(
             err.message,
             "Conversion failed: Transformation failed: Transformation failed: \
-             Output validation failed: Table 'OS/2' failed validation, \
-             Table 'head' failed validation, Table 'hhea' failed validation"
+             Output validation failed: OS/2.s_typo_ascender is 0 but must be >= 1, \
+             head.x_min (0) must be < head.x_max (0), head.y_min (0) must be < head.y_max (0), \
+             hhea.ascent is 0 but must be >= 1"
         );
     }
 }

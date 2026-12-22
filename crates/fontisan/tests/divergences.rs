@@ -215,10 +215,9 @@ fn cff_to_ttf_without_head_hhea_or_maxp_fails_like_ruby() {
     }
 }
 
-/// Measured in fontisan-phase2 (Ruby 3.4.8), `Fontisan::Reference.convert(
+/// Measured against the production profile, `Fontisan::Reference.convert(
 /// "no<tag>-TestOTF.otf", to: :ttf, output: ...)`: each raises
-/// `Fontisan::Error` with the message below (Ruby repeats a clause once per
-/// failing validation check; pinned verbatim for a single missing table).
+/// `Fontisan::Error` with the message below.
 #[test]
 fn cff_to_ttf_without_post_name_os2_or_cmap_fails_like_ruby() {
     let Some(corpus) = corpus() else { return };
@@ -230,15 +229,15 @@ fn cff_to_ttf_without_post_name_os2_or_cmap_fails_like_ruby() {
         ),
         (
             b"name",
-            "Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing",
+            "Output validation failed: Required table 'name' is missing",
         ),
         (
             b"OS/2",
-            "Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing",
+            "Output validation failed: Required table 'OS/2' is missing",
         ),
         (
             b"cmap",
-            "Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing",
+            "Output validation failed: Required table 'cmap' is missing",
         ),
     ];
     for (tag, msg) in want {
@@ -308,9 +307,8 @@ fn audit_of_fonts_missing_a_table_matches_ruby() {
     }
 }
 
-/// Measured in fontisan-phase2 (Ruby 3.4.8), `TestTTF.ttf` with one table
-/// dropped, `Fontisan::Reference.convert(..., to: :otf, output: ...)`. The
-/// `name` text is Ruby's missing-table check (gem 84eb179), pinned verbatim.
+/// Measured against the production profile, `TestTTF.ttf` with one table
+/// dropped, `Fontisan::Reference.convert(..., to: :otf, output: ...)`.
 #[test]
 fn ttf_to_otf_without_loca_name_post_os2_or_cmap_fails_like_ruby() {
     let Some(corpus) = corpus() else { return };
@@ -319,7 +317,7 @@ fn ttf_to_otf_without_loca_name_post_os2_or_cmap_fails_like_ruby() {
         (b"loca", "TrueType font missing required glyf or loca table"),
         (
             b"name",
-            "Output validation failed: Font structure validation failed for check 'required_tables', Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing, Required table 'name' is missing",
+            "Output validation failed: Required table 'name' is missing",
         ),
         (
             b"post",
@@ -327,11 +325,11 @@ fn ttf_to_otf_without_loca_name_post_os2_or_cmap_fails_like_ruby() {
         ),
         (
             b"OS/2",
-            "Output validation failed: Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing, Required table 'OS/2' is missing",
+            "Output validation failed: Required table 'OS/2' is missing",
         ),
         (
             b"cmap",
-            "Output validation failed: Required table 'cmap' is missing, Required table 'cmap' is missing, Required table 'cmap' is missing",
+            "Output validation failed: Required table 'cmap' is missing",
         ),
     ];
     for (tag, msg) in want {

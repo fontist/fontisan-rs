@@ -8,7 +8,7 @@ use std::process::Command;
 
 /// fontist/fontisan PR #162 (issue-156/phase2-prep): Ruby-tier large goldens and the engine pin to this crate. Bumped when goldens land.
 const FONTISAN_REPO: &str = "https://github.com/fontist/fontisan.git";
-const FONTISAN_SHA: &str = "da6a7413bfa4c4a01527971f94c37fcc1a246fac";
+const FONTISAN_SHA: &str = "ff67e9877317fd9c797b710ce87d60db3c2c821f";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
