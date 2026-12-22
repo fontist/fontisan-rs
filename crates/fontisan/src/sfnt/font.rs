@@ -531,6 +531,66 @@ impl<'a> Font<'a> {
         range.map(|(o, l)| &self.bytes[o..o + l])
     }
 
+    /// Whether the table has readable bytes at all (`font.table_data[tag]`
+    /// is not nil).
+    pub fn table_readable(&self, tag: &str) -> bool {
+        self.table_data(tag).is_some()
+    }
+
+    /// Whether the table's readable bytes are non-empty
+    /// (`raw = font.table_data[tag]; raw && !raw.empty?`).
+    pub fn table_nonempty(&self, tag: &str) -> bool {
+        self.table_data(tag).is_some_and(|d| !d.is_empty())
+    }
+
+    /// Length of the bytes Ruby holds for `tag` (`font.table_data[tag]`);
+    /// `None` when the data is absent.
+    pub fn table_payload_len(&self, tag: &str) -> Option<usize> {
+        self.table_data(tag).map(<[u8]>::len)
+    }
+
+    /// The OpenType table checksum (sum of big-endian u32 words over the
+    /// zero-padded data, mod 2^32) of the bytes Ruby holds for `tag`;
+    /// `None` when the data is absent.
+    pub fn table_checksum(&self, tag: &str) -> Option<u32> {
+        self.table_data(tag).map(table_checksum)
+    }
+
+    /// The face's tables as a plain sfnt: directory order, a repeated tag's
+    /// last data wins (a Ruby hash), zero checksums and 4-byte-free offsets
+    /// like the reference round-trip check's `convert_to_temp` input.
+    pub fn to_sfnt_bytes(&self) -> Vec<u8> {
+        let mut tables: Vec<(String, &[u8])> = Vec::new();
+        for e in &self.entries {
+            let tag = e.tag_str();
+            let data = self.table_data(&tag).unwrap_or(&[]);
+            match tables.iter_mut().find(|(t, _)| *t == tag) {
+                Some(slot) => slot.1 = data,
+                None => tables.push((tag, data)),
+            }
+        }
+        let mut out = Vec::new();
+        out.extend(self.sfnt_version.to_be_bytes());
+        out.extend((tables.len() as u16).to_be_bytes());
+        out.extend([0u8; 6]);
+        let mut off = 12 + 16 * tables.len();
+        for (tag, d) in &tables {
+            let mut t = [b' '; 4];
+            for (i, b) in tag.bytes().take(4).enumerate() {
+                t[i] = b;
+            }
+            out.extend(t);
+            out.extend(0u32.to_be_bytes());
+            out.extend((off as u32).to_be_bytes());
+            out.extend((d.len() as u32).to_be_bytes());
+            off += d.len();
+        }
+        for (_, d) in &tables {
+            out.extend(*d);
+        }
+        out
+    }
+
     /// Ruby's mode check in `SfntFont#table`: `Err(ArgumentError)` for a
     /// present table the mode gates out, `Ok(None)` for an absent one.
     pub(crate) fn available(&self, tag: &str) -> Result<Option<Option<&[u8]>>, Error> {
@@ -637,6 +697,15 @@ impl<'a> Font<'a> {
             })
             .collect()
     }
+}
+
+/// Sum of big-endian u32 words over the zero-padded data, mod 2^32.
+fn table_checksum(data: &[u8]) -> u32 {
+    data.chunks(4).fold(0u32, |sum, c| {
+        let mut w = [0u8; 4];
+        w[..c.len()].copy_from_slice(c);
+        sum.wrapping_add(u32::from_be_bytes(w))
+    })
 }
 
 #[cfg(test)]

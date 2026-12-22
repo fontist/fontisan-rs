@@ -47,3 +47,9 @@ impl Font<'_> {
         self.table_data("STAT").map(digests::stat).transpose()
     }
 }
+
+/// The reference facade's `STAT` digest parse, shared with the typed
+/// [`super::Stat`] model.
+pub(crate) fn stat_digest(data: &[u8]) -> Result<StatDigest, DigestFailure> {
+    digests::stat(data)
+}

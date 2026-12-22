@@ -21,44 +21,10 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     } else {
         return Ok(vec![]);
     };
-    let Ok(converted) = convert::convert(&sfnt_bytes(font), target, SourceType::Ttc, 0) else {
+    let Ok(converted) = convert::convert(&font.to_sfnt_bytes(), target, SourceType::Ttc, 0) else {
         return Ok(vec![]);
     };
     Ok(compare(font, &converted, target))
-}
-
-/// The face's tables as a plain sfnt (what `convert` consumes), keeping the
-/// directory order and a repeated tag's last data like a Ruby hash.
-fn sfnt_bytes(font: &Font<'_>) -> Vec<u8> {
-    let mut tables: Vec<(String, &[u8])> = Vec::new();
-    for e in font.entries() {
-        let tag = e.tag_str();
-        let data = font.table_data(&tag).unwrap_or(&[]);
-        match tables.iter_mut().find(|(t, _)| *t == tag) {
-            Some(slot) => slot.1 = data,
-            None => tables.push((tag, data)),
-        }
-    }
-    let mut out = Vec::new();
-    out.extend(font.sfnt_version.to_be_bytes());
-    out.extend((tables.len() as u16).to_be_bytes());
-    out.extend([0u8; 6]);
-    let mut off = 12 + 16 * tables.len();
-    for (tag, d) in &tables {
-        let mut t = [b' '; 4];
-        for (i, b) in tag.bytes().take(4).enumerate() {
-            t[i] = b;
-        }
-        out.extend(t);
-        out.extend(0u32.to_be_bytes());
-        out.extend((off as u32).to_be_bytes());
-        out.extend((d.len() as u32).to_be_bytes());
-        off += d.len();
-    }
-    for (_, d) in &tables {
-        out.extend(*d);
-    }
-    out
 }
 
 fn label(target: Target) -> &'static str {

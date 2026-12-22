@@ -169,7 +169,7 @@ impl LayoutTable {
         })
     }
 
-    fn script_list(&self) -> Option<&[u8]> {
+    fn script_list_data(&self) -> Option<&[u8]> {
         non_empty(
             &self.table_data,
             i64::from(self.script_list_offset) - HEADER as i64,
@@ -181,7 +181,7 @@ impl LayoutTable {
         if self.script_list_offset == 0 {
             return vec![];
         }
-        self.script_list()
+        self.script_list_data()
             .and_then(|d| tag_list(d).ok())
             .map(|r| r.into_iter().map(|(t, _)| t).collect())
             .unwrap_or_default()
@@ -243,7 +243,7 @@ impl LayoutTable {
 
     /// Feature tags enabled for `script` (unique, in index order); `[]` on any failure.
     pub fn features(&self, script: &Tag) -> Vec<Tag> {
-        let (Some(features), Some(list)) = (self.feature_records(), self.script_list()) else {
+        let (Some(features), Some(list)) = (self.feature_records(), self.script_list_data()) else {
             return vec![];
         };
         let Ok(scripts) = tag_list(list) else {
@@ -276,7 +276,7 @@ impl LayoutTable {
         if self.script_list_offset == 0 {
             return (vec![], (0, total));
         }
-        let Some(list) = self.script_list() else {
+        let Some(list) = self.script_list_data() else {
             return (vec![], (0, total));
         };
         let Ok(scripts) = tag_list(list) else {
@@ -350,7 +350,7 @@ impl LayoutTable {
         if self.script_list_offset == 0 {
             return Ok(vec![]);
         }
-        let Some(list) = self.script_list() else {
+        let Some(list) = self.script_list_data() else {
             return Ok(vec![]);
         };
         let mut out = Vec::new();
@@ -425,7 +425,7 @@ pub struct FeatureTable {
 }
 
 impl FeatureTable {
-    fn parse(data: &[u8]) -> Result<Self, Error> {
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
         let mut c = Cursor::new(data, 0);
         let feature_params_offset = c.u16()?;
         let count = usize::from(c.u16()?);
@@ -441,6 +441,263 @@ impl FeatureTable {
     }
 }
 
+/// `LayoutCommon::ScriptRecord`: a 4-byte script tag and its offset within
+/// the ScriptList.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptRecord {
+    pub script_tag: Tag,
+    pub script_offset: u16,
+}
+
+/// `LayoutCommon::ScriptList`: the ScriptRecords in the ScriptList table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptList {
+    pub script_records: Vec<ScriptRecord>,
+}
+
+impl ScriptList {
+    /// `ScriptList.read(data)` (BinData failure rules through [`Cursor`]).
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let count = c.u16()?;
+        let records = read_records(&mut c, count)?;
+        Ok(Self {
+            script_records: records
+                .into_iter()
+                .map(|(script_tag, script_offset)| ScriptRecord {
+                    script_tag,
+                    script_offset,
+                })
+                .collect(),
+        })
+    }
+
+    /// `script_records.map(&:script_tag)`.
+    pub fn script_tags(&self) -> Vec<Tag> {
+        self.script_records.iter().map(|r| r.script_tag).collect()
+    }
+}
+
+/// `LayoutCommon::LangSysRecord`: a language-system tag and its offset within
+/// the Script table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LangSysRecord {
+    pub lang_sys_tag: Tag,
+    pub lang_sys_offset: u16,
+}
+
+/// `LayoutCommon::Script`: the default LangSys offset and the LangSysRecords.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Script {
+    pub default_lang_sys_offset: u16,
+    pub lang_sys_records: Vec<LangSysRecord>,
+}
+
+impl Script {
+    /// `Script.read(data)`.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let default_lang_sys_offset = c.u16()?;
+        let count = c.u16()?;
+        let records = read_records(&mut c, count)?;
+        Ok(Self {
+            default_lang_sys_offset,
+            lang_sys_records: records
+                .into_iter()
+                .map(|(lang_sys_tag, lang_sys_offset)| LangSysRecord {
+                    lang_sys_tag,
+                    lang_sys_offset,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// `LayoutCommon::LangSys`: the resolved feature indices of one language
+/// system (the reserved `lookupOrder` offset is kept as a typed field).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LangSys {
+    pub lookup_order_offset: u16,
+    pub required_feature_index: u16,
+    pub feature_indices: Vec<u16>,
+}
+
+impl LangSys {
+    /// `LangSys.read(data)`.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let lookup_order_offset = c.u16()?;
+        let required_feature_index = c.u16()?;
+        let count = usize::from(c.u16()?);
+        let run = c.bytes(count * 2)?;
+        Ok(Self {
+            lookup_order_offset,
+            required_feature_index,
+            feature_indices: run
+                .chunks_exact(2)
+                .map(|r| u16::from_be_bytes([r[0], r[1]]))
+                .collect(),
+        })
+    }
+}
+
+/// `LayoutCommon::FeatureRecord`: a feature tag and its offset within the
+/// FeatureList.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureRecord {
+    pub feature_tag: Tag,
+    pub feature_offset: u16,
+}
+
+/// `LayoutCommon::FeatureList`: the FeatureRecords in the FeatureList table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeatureList {
+    pub feature_records: Vec<FeatureRecord>,
+}
+
+impl FeatureList {
+    /// `FeatureList.read(data)`.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let count = c.u16()?;
+        let records = read_records(&mut c, count)?;
+        Ok(Self {
+            feature_records: records
+                .into_iter()
+                .map(|(feature_tag, feature_offset)| FeatureRecord {
+                    feature_tag,
+                    feature_offset,
+                })
+                .collect(),
+        })
+    }
+
+    /// `feature_records.map(&:feature_tag)`.
+    pub fn feature_tags(&self) -> Vec<Tag> {
+        self.feature_records.iter().map(|r| r.feature_tag).collect()
+    }
+}
+
+/// `LayoutCommon::LookupRecord`: a Lookup offset within the LookupList.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupRecord {
+    pub lookup_offset: u16,
+}
+
+/// `LayoutCommon::LookupList`: the LookupRecords of the LookupList table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookupList {
+    pub lookup_records: Vec<LookupRecord>,
+}
+
+impl LookupList {
+    /// `LookupList.read(data)`.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let count = usize::from(c.u16()?);
+        let run = c.bytes(count * 2)?;
+        Ok(Self {
+            lookup_records: run
+                .chunks_exact(2)
+                .map(|r| LookupRecord {
+                    lookup_offset: u16::from_be_bytes([r[0], r[1]]),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// `LayoutCommon::Lookup`: type, flag and the subtable offsets (the Ruby
+/// record stops here; `markFilteringSet` is not part of it).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lookup {
+    pub lookup_type: u16,
+    pub lookup_flag: u16,
+    pub subtable_offsets: Vec<u16>,
+}
+
+impl Lookup {
+    /// `Lookup.read(data)`.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        let mut c = Cursor::new(data, 0);
+        let lookup_type = c.u16()?;
+        let lookup_flag = c.u16()?;
+        let count = usize::from(c.u16()?);
+        let run = c.bytes(count * 2)?;
+        Ok(Self {
+            lookup_type,
+            lookup_flag,
+            subtable_offsets: run
+                .chunks_exact(2)
+                .map(|r| u16::from_be_bytes([r[0], r[1]]))
+                .collect(),
+        })
+    }
+}
+
+impl LayoutTable {
+    fn feature_list_bytes(&self) -> Option<&[u8]> {
+        if self.feature_list_offset == 0 {
+            return None;
+        }
+        non_empty(
+            &self.table_data,
+            i64::from(self.feature_list_offset) - HEADER as i64,
+        )
+    }
+
+    fn lookup_list_bytes(&self) -> Option<&[u8]> {
+        if self.lookup_list_offset == 0 {
+            return None;
+        }
+        non_empty(
+            &self.table_data,
+            i64::from(self.lookup_list_offset) - HEADER as i64,
+        )
+    }
+
+    /// The typed ScriptList (`None` without a readable ScriptList section).
+    pub fn script_list(&self) -> Option<ScriptList> {
+        ScriptList::parse(self.script_list_data()?).ok()
+    }
+
+    /// The Script table a ScriptRecord points at.
+    pub fn script(&self, record: &ScriptRecord) -> Option<Script> {
+        let list = self.script_list_data()?;
+        Script::parse(non_empty(list, i64::from(record.script_offset))?).ok()
+    }
+
+    /// The LangSys table at `lang_sys_offset` inside the Script table a
+    /// ScriptRecord points at.
+    pub fn lang_sys(&self, record: &ScriptRecord, lang_sys_offset: u16) -> Option<LangSys> {
+        let list = self.script_list_data()?;
+        let script = non_empty(list, i64::from(record.script_offset))?;
+        LangSys::parse(non_empty(script, i64::from(lang_sys_offset))?).ok()
+    }
+
+    /// The typed FeatureList (`None` without a readable FeatureList section).
+    pub fn feature_list(&self) -> Option<FeatureList> {
+        FeatureList::parse(self.feature_list_bytes()?).ok()
+    }
+
+    /// The Feature table a FeatureRecord points at.
+    pub fn feature(&self, record: &FeatureRecord) -> Option<FeatureTable> {
+        let list = self.feature_list_bytes()?;
+        FeatureTable::parse(non_empty(list, i64::from(record.feature_offset))?).ok()
+    }
+
+    /// The typed LookupList (`None` without a readable LookupList section).
+    pub fn lookup_list(&self) -> Option<LookupList> {
+        LookupList::parse(self.lookup_list_bytes()?).ok()
+    }
+
+    /// The Lookup table a LookupRecord points at.
+    pub fn lookup(&self, record: &LookupRecord) -> Option<Lookup> {
+        let list = self.lookup_list_bytes()?;
+        Lookup::parse(non_empty(list, i64::from(record.lookup_offset))?).ok()
+    }
+}
+
 impl Font<'_> {
     /// `font.table("GSUB")`: `Err` when the mode gates it out or it is too short.
     pub fn gsub(&self) -> Result<Option<LayoutTable>, Error> {
@@ -450,5 +707,73 @@ impl Font<'_> {
     /// `font.table("GPOS")`.
     pub fn gpos(&self) -> Result<Option<LayoutTable>, Error> {
         self.parsed("GPOS", LayoutTable::from_bytes)
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+
+    fn sample_table() -> Vec<u8> {
+        let mut d = vec![0u8; 10];
+        let script_list_off = d.len() as u16;
+        d.extend([0, 1]); // ScriptList: scriptCount 1
+        d.extend(*b"latn");
+        d.extend(8u16.to_be_bytes());
+        let script_at = d.len();
+        d.extend([0u8; 10]); // Script placeholder: default offset, count, record
+        let lang_sys_at = d.len();
+        d.extend([0, 0, 0xff, 0xff, 0, 2, 0, 0, 0, 1]); // LangSys: [0, 1]
+        let lang_sys_off = (lang_sys_at - script_at) as u16;
+        d[script_at..script_at + 2].copy_from_slice(&lang_sys_off.to_be_bytes());
+        d[script_at + 2..script_at + 4].copy_from_slice(&1u16.to_be_bytes());
+        d[script_at + 4..script_at + 8].copy_from_slice(b"dflt");
+        d[script_at + 8..script_at + 10].copy_from_slice(&lang_sys_off.to_be_bytes());
+        let feature_list_off = d.len() as u16;
+        d.extend([0, 1]);
+        d.extend(*b"kern");
+        d.extend(8u16.to_be_bytes());
+        d.extend([0, 0, 0, 1, 0, 0]); // Feature: params 0, one lookup index 0
+        let lookup_list_off = d.len() as u16;
+        d.extend([0, 1]);
+        d.extend(4u16.to_be_bytes());
+        d.extend([0, 2, 0, 0, 0, 1, 0, 8]); // Lookup: type 2, flag 0, one subtable at 8
+        d[4..6].copy_from_slice(&script_list_off.to_be_bytes());
+        d[6..8].copy_from_slice(&feature_list_off.to_be_bytes());
+        d[8..10].copy_from_slice(&lookup_list_off.to_be_bytes());
+        d
+    }
+
+    #[test]
+    fn resolves_typed_script_feature_and_lookup_tables() {
+        let t = LayoutTable::from_bytes(&sample_table()).unwrap();
+        let list = t.script_list().unwrap();
+        assert_eq!(list.script_tags(), vec![*b"latn"]);
+        let record = list.script_records[0];
+        let script = t.script(&record).unwrap();
+        assert_eq!(script.lang_sys_records[0].lang_sys_tag, *b"dflt");
+        let lang = t.lang_sys(&record, script.default_lang_sys_offset).unwrap();
+        assert_eq!(lang.required_feature_index, 0xFFFF);
+        assert_eq!(lang.feature_indices, vec![0, 1]);
+        let fl = t.feature_list().unwrap();
+        assert_eq!(fl.feature_tags(), vec![*b"kern"]);
+        let feature = t.feature(&fl.feature_records[0]).unwrap();
+        assert_eq!(feature.lookup_indices, vec![0]);
+        let ll = t.lookup_list().unwrap();
+        let lookup = t.lookup(&ll.lookup_records[0]).unwrap();
+        assert_eq!((lookup.lookup_type, lookup.lookup_flag), (2, 0));
+        assert_eq!(lookup.subtable_offsets, vec![8]);
+        // The older tag-level helpers agree.
+        assert_eq!(t.scripts(), vec![*b"latn"]);
+        assert_eq!(t.features(b"latn"), vec![*b"kern"]);
+        assert_eq!(t.lookup_types(), vec![2]);
+    }
+
+    #[test]
+    fn absent_sections_are_none() {
+        let t = LayoutTable::from_bytes(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert!(t.script_list().is_none());
+        assert!(t.feature_list().is_none());
+        assert!(t.lookup_list().is_none());
     }
 }

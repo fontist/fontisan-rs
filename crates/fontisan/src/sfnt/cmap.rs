@@ -4,6 +4,7 @@
 //! selection is Ruby's own, not skrifa's `Charmap` (docs/substrate.md, 1b).
 use super::cursor::Cursor;
 use super::error::Error;
+use super::font::Font;
 
 const MAX_CODEPOINT: u32 = 0x10_FFFF;
 
@@ -351,6 +352,211 @@ impl Cmap {
             _ => {}
         }
         m
+    }
+}
+
+// ---- structural audit view (`CmapCheck`) --------------------------------
+
+/// The `cmap` header as the structural `cmap` audit reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmapAuditHeader {
+    pub version: u16,
+    pub num_tables: u16,
+}
+
+/// One format 12 group (`startCharCode`, `endCharCode`; the glyph id is not
+/// part of the structural check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmapGroup {
+    pub start_char_code: u32,
+    pub end_char_code: u32,
+}
+
+/// A subtable header as the structural `cmap` audit sees it (including the
+/// reference's `numGroups`-at-bytes-10..14 quirk).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CmapSubtable {
+    /// The subtable offset is past the table end (fewer than 2 bytes there).
+    OffsetBeyondEnd,
+    /// The format word is readable but the fixed header for that format does
+    /// not fit in the table (the check stays silent).
+    HeaderTruncated,
+    Format0 {
+        truncated: bool,
+    },
+    Format4 {
+        seg_count_x2: u16,
+        seg_count: usize,
+        last_end: Option<u16>,
+        reserved_pad: Option<u16>,
+    },
+    Format6 {
+        first: u16,
+        count: u16,
+        truncated: bool,
+    },
+    Format12 {
+        num_groups: u32,
+        groups: Vec<CmapGroup>,
+    },
+    Format14,
+    Unknown(u16),
+}
+
+/// One encoding record and its subtable view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmapEncodingRecord {
+    pub platform_id: u16,
+    pub encoding_id: u16,
+    pub subtable_offset: u32,
+    pub subtable: CmapSubtable,
+}
+
+/// The `cmap` table parsed for the structural audit: header (when at least
+/// 4 bytes exist), encoding records (`None` when the record array does not
+/// fit — Ruby's `Array.new { break }` returning nil) and typed subtable
+/// headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmapAudit {
+    pub byte_len: usize,
+    pub header: Option<CmapAuditHeader>,
+    pub records: Option<Vec<CmapEncodingRecord>>,
+}
+
+fn audit_u16(raw: &[u8], at: usize) -> Option<u16> {
+    raw.get(at..at + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn audit_u32(raw: &[u8], at: usize) -> Option<u32> {
+    raw.get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn audit_subtable(raw: &[u8], off: usize) -> CmapSubtable {
+    let Some(format) = audit_u16(raw, off) else {
+        return CmapSubtable::OffsetBeyondEnd;
+    };
+    match format {
+        0 => CmapSubtable::Format0 {
+            truncated: off.saturating_add(262) > raw.len(),
+        },
+        4 => {
+            if off.saturating_add(14) > raw.len() {
+                return CmapSubtable::HeaderTruncated;
+            }
+            let seg_count_x2 = audit_u16(raw, off + 6).unwrap();
+            let seg_count = usize::from(seg_count_x2) / 2;
+            let end_codes_start = off + 14;
+            let last_end =
+                if seg_count > 0 && end_codes_start.saturating_add(seg_count * 2) <= raw.len() {
+                    audit_u16(raw, end_codes_start + (seg_count - 1) * 2)
+                } else {
+                    None
+                };
+            let pad_off = end_codes_start.saturating_add(seg_count * 2);
+            let reserved_pad = if pad_off.saturating_add(2) <= raw.len() {
+                audit_u16(raw, pad_off)
+            } else {
+                None
+            };
+            CmapSubtable::Format4 {
+                seg_count_x2,
+                seg_count,
+                last_end,
+                reserved_pad,
+            }
+        }
+        6 => {
+            if off.saturating_add(10) > raw.len() {
+                return CmapSubtable::HeaderTruncated;
+            }
+            let first = audit_u16(raw, off + 6).unwrap();
+            let count = audit_u16(raw, off + 8).unwrap();
+            let truncated = off.saturating_add(10) + usize::from(count) * 2 > raw.len();
+            CmapSubtable::Format6 {
+                first,
+                count,
+                truncated,
+            }
+        }
+        12 => {
+            if off.saturating_add(16) > raw.len() {
+                return CmapSubtable::HeaderTruncated;
+            }
+            // Ruby unpacks the format 12 header with "nnNnN": numGroups is
+            // the u32 at bytes 10..14 (a reference quirk).
+            let num_groups = audit_u32(raw, off + 10).unwrap();
+            let groups_start = off + 16;
+            let n = usize::try_from(num_groups).unwrap_or(usize::MAX);
+            let groups = match n
+                .checked_mul(12)
+                .and_then(|len| groups_start.checked_add(len))
+            {
+                Some(end) if n > 0 && end <= raw.len() => (0..n)
+                    .map(|g| {
+                        let at = groups_start + g * 12;
+                        CmapGroup {
+                            start_char_code: audit_u32(raw, at).unwrap(),
+                            end_char_code: audit_u32(raw, at + 4).unwrap(),
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            CmapSubtable::Format12 { num_groups, groups }
+        }
+        14 => CmapSubtable::Format14,
+        other => CmapSubtable::Unknown(other),
+    }
+}
+
+impl CmapAudit {
+    fn parse(data: &[u8]) -> Self {
+        if data.len() < 4 {
+            return Self {
+                byte_len: data.len(),
+                header: None,
+                records: None,
+            };
+        }
+        let version = audit_u16(data, 0).unwrap();
+        let num_tables = audit_u16(data, 2).unwrap();
+        let count = usize::from(num_tables);
+        let records = if 4 + 8 * count > data.len() {
+            None
+        } else {
+            Some(
+                (0..count)
+                    .map(|i| {
+                        let o = 4 + 8 * i;
+                        let subtable_offset = audit_u32(data, o + 4).unwrap();
+                        CmapEncodingRecord {
+                            platform_id: audit_u16(data, o).unwrap(),
+                            encoding_id: audit_u16(data, o + 2).unwrap(),
+                            subtable_offset,
+                            subtable: audit_subtable(data, subtable_offset as usize),
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        Self {
+            byte_len: data.len(),
+            header: Some(CmapAuditHeader {
+                version,
+                num_tables,
+            }),
+            records,
+        }
+    }
+}
+
+impl Font<'_> {
+    /// The `cmap` table as the structural audit reads it; `None` when the
+    /// table is absent or its data is unreadable.
+    pub fn cmap_audit(&self) -> Option<CmapAudit> {
+        self.table_data("cmap").map(CmapAudit::parse)
     }
 }
 
