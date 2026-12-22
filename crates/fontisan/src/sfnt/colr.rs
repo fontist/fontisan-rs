@@ -201,12 +201,10 @@ impl Colr {
         while left <= right {
             let mid = usize::try_from((left + right) / 2).ok()?;
             let record = &self.base_glyph_records[mid];
-            if record.glyph_id == glyph_id {
-                return Some(record);
-            } else if record.glyph_id < glyph_id {
-                left = mid as isize + 1;
-            } else {
-                right = mid as isize - 1;
+            match record.glyph_id.cmp(&glyph_id) {
+                std::cmp::Ordering::Equal => return Some(record),
+                std::cmp::Ordering::Less => left = mid as isize + 1,
+                std::cmp::Ordering::Greater => right = mid as isize - 1,
             }
         }
         None
