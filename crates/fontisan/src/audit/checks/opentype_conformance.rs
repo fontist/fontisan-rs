@@ -52,7 +52,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         let head = need(font.head(), "index_to_loc_format")?;
         let loca_entry = font.entries().iter().find(|e| &e.tag == b"loca");
         // `loca` is nil when its data starts past EOF
-        if let (Some(entry), Some(_)) = (loca_entry, font.table_data("loca")) {
+        if let (Some(entry), true) = (loca_entry, font.table_readable("loca")) {
             let format = head.index_to_loc_format;
             // `maxp&.num_glyphs.to_i`: a missing maxp counts as 0 glyphs
             let num_glyphs = match font.maxp().map_err(crate::audit::ruby::check_error)? {

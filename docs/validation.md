@@ -48,10 +48,15 @@ typed struct (or accessor) in `sfnt/`, with the same parse rules and quirks as
 the Ruby model — and have the requirement read it. A check never grows its own
 byte parser.
 
-Model gaps known today (work item 2): `Hmtx`, `Colr`, `Cpal`, `Gdef`, the full
-`Stat` table, glyf glyph headers/composites, layout lookup structures.
-The 14 existing raw `table_data` reads in the audit code are listed in
-"Model-driven refactor backlog" below.
+The typed models the validation rules and checks read are in `sfnt/`: `Hmtx`,
+`Colr`/`Cpal`, `Gdef`, `Stat`, glyf headers/composites
+(`Outlines::glyf_header`, `Outlines::glyf_composite`), the layout lookup
+structures (`ScriptList`, `Script`, `LangSys`, `FeatureList`, `FeatureRecord`,
+`LookupList`, `Lookup`), the CFF DICT model (`Cff`), the `prep` instruction
+program (`Prep`), the structural cmap audit view (`CmapAudit`), and the
+byte-level contract accessors (`Font::table_checksum`,
+`Font::table_payload_len`, `Font::to_sfnt_bytes`, `Font::table_readable`,
+`Font::table_nonempty`).
 
 A model requirement's table is addressed by the requirement data; the field
 resolver (`validation::model`) maps `table.field` onto the typed model's
@@ -178,11 +183,8 @@ profile:)`, `Reference.audit(path, validate:)`, `audit_dir`, CLI `validate`,
 
 ## Model-driven refactor backlog
 
-Raw `table_data` / `raw_table_data` reads in the audit code today (each gets
-a typed model accessor):
-
-* `audit/fontspector.rs` — `hmtx` (hmtx_parse), `prep` (smart_dropout),
-  `COLR` (colr_glyph_entry_with_no_layers, COLRv0 checks)
-* `audit/checks/cmap.rs:33`, `glyf.rs:25-26`, `format_round_trip.rs:36`,
-  `hinting.rs:33,106`, `opentype_conformance.rs:55`,
-  `table_directory.rs:98,101,138`
+No raw `table_data` / `raw_table_data` reads remain in
+`crates/fontisan/src/audit`: every former read is a typed model accessor
+(`Font::hmtx`/`Colr`/`Prep`/`Cff`, `Font::cmap_audit`, `Font::table_checksum`,
+`Font::table_payload_len`, `Font::to_sfnt_bytes`, `Font::table_readable`,
+`Font::table_nonempty`).

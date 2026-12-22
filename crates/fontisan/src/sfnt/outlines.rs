@@ -158,6 +158,186 @@ impl Outlines<'_> {
         }))
     }
 
+    /// The composite glyph at `glyph_id` (`Glyf#glyph_for` +
+    /// `CompoundGlyph.parse`): `Ok(None)` for an empty glyph or a simple glyph
+    /// (`numberOfContours >= 0`); the component list, transforms and optional
+    /// instructions for a compound glyph. Errors are Ruby's
+    /// `CorruptedTableError` messages.
+    pub fn glyf_composite(&self, glyph_id: usize) -> Result<Option<GlyfComposite>, Error> {
+        if self.kind != OutlineKind::Glyf {
+            return Err(Error::new(
+                ErrorClass::Unsupported,
+                "glyf composites exist only for glyf outlines",
+            ));
+        }
+        let glyph = self.glyphs.get(glyph_id).ok_or_else(|| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                format!("glyph id {glyph_id} is out of range"),
+            )
+        })?;
+        if glyph.is_empty() {
+            return Ok(None);
+        }
+        if glyph.len() < 10 {
+            return Err(Error::new(
+                ErrorClass::CorruptedTable,
+                format!(
+                    "Insufficient glyph data for glyph {glyph_id}: need at least 10 bytes, got {}",
+                    glyph.len()
+                ),
+            ));
+        }
+        let at = |o: usize| i16::from_be_bytes([glyph[o], glyph[o + 1]]);
+        let num_contours = at(0);
+        if num_contours >= 0 {
+            return Ok(None);
+        }
+        if num_contours != -1 {
+            return Err(Error::new(
+                ErrorClass::CorruptedTable,
+                format!(
+                    "Invalid numberOfContours for glyph {glyph_id}: {num_contours}. \
+                     Must be >= 0 for simple glyphs or -1 for compound glyphs."
+                ),
+            ));
+        }
+        let (x_min, y_min, x_max, y_max) = (at(2), at(4), at(6), at(8));
+        let corrupted = |message: String| Error::new(ErrorClass::CorruptedTable, message);
+        let mut pos = 10usize;
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            let s = glyph.get(*pos..end)?;
+            *pos = end;
+            Some(s)
+        };
+        let mut components = Vec::new();
+        loop {
+            let header = take(&mut pos, 4).ok_or_else(|| {
+                corrupted(format!(
+                    "Insufficient component header data for compound glyph {glyph_id}"
+                ))
+            })?;
+            let flags = u16::from_be_bytes([header[0], header[1]]);
+            let glyph_index = u16::from_be_bytes([header[2], header[3]]);
+            let (arg1, arg2) = if flags & COMPONENT_ARG_1_AND_2_ARE_WORDS == 0 {
+                let data = take(&mut pos, 2).ok_or_else(|| {
+                    corrupted(format!(
+                        "Insufficient argument data for compound glyph {glyph_id}"
+                    ))
+                })?;
+                (i16::from(data[0] as i8), i16::from(data[1] as i8))
+            } else {
+                let data = take(&mut pos, 4).ok_or_else(|| {
+                    corrupted(format!(
+                        "Insufficient argument data for compound glyph {glyph_id}"
+                    ))
+                })?;
+                (
+                    i16::from_be_bytes([data[0], data[1]]),
+                    i16::from_be_bytes([data[2], data[3]]),
+                )
+            };
+            let f2dot14 =
+                |b: &[u8]| -> f64 { f64::from(i16::from_be_bytes([b[0], b[1]])) / 16_384.0 };
+            let (scale_x, scale_y, scale_01, scale_10) =
+                if flags & COMPONENT_WE_HAVE_A_TWO_BY_TWO != 0 {
+                    let data = take(&mut pos, 8).ok_or_else(|| {
+                        corrupted(format!(
+                            "Insufficient 2x2 matrix data for compound glyph {glyph_id}"
+                        ))
+                    })?;
+                    let v = [
+                        f2dot14(&data[0..2]),
+                        f2dot14(&data[2..4]),
+                        f2dot14(&data[4..6]),
+                        f2dot14(&data[6..8]),
+                    ];
+                    (v[0], v[3], v[1], v[2])
+                } else if flags & COMPONENT_WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+                    let data = take(&mut pos, 4).ok_or_else(|| {
+                        corrupted(format!(
+                            "Insufficient x,y scale data for compound glyph {glyph_id}"
+                        ))
+                    })?;
+                    (f2dot14(&data[0..2]), f2dot14(&data[2..4]), 0.0, 0.0)
+                } else if flags & COMPONENT_WE_HAVE_A_SCALE != 0 {
+                    let data = take(&mut pos, 2).ok_or_else(|| {
+                        corrupted(format!(
+                            "Insufficient scale data for compound glyph {glyph_id}"
+                        ))
+                    })?;
+                    let s = f2dot14(data);
+                    (s, s, 0.0, 0.0)
+                } else {
+                    (1.0, 1.0, 0.0, 0.0)
+                };
+            components.push(GlyfComponent {
+                flags,
+                glyph_index,
+                arg1,
+                arg2,
+                scale_x,
+                scale_y,
+                scale_01,
+                scale_10,
+            });
+            if flags & COMPONENT_MORE_COMPONENTS == 0 {
+                break;
+            }
+        }
+        let has_instructions = components
+            .iter()
+            .any(|c| c.flags & COMPONENT_WE_HAVE_INSTRUCTIONS != 0);
+        let mut instruction_length = None;
+        let mut instructions = Vec::new();
+        if has_instructions {
+            let length_data = take(&mut pos, 2).ok_or_else(|| {
+                corrupted(format!(
+                    "Insufficient instruction length data for compound glyph {glyph_id}"
+                ))
+            })?;
+            let len = u16::from_be_bytes([length_data[0], length_data[1]]);
+            instruction_length = Some(len);
+            if len > 0 {
+                instructions = take(&mut pos, usize::from(len))
+                    .ok_or_else(|| {
+                        corrupted(format!(
+                            "Insufficient instruction data for compound glyph {glyph_id}"
+                        ))
+                    })?
+                    .to_vec();
+            }
+        }
+        if components.len() > 1
+            && components
+                .iter()
+                .filter(|c| c.flags & COMPONENT_USE_MY_METRICS != 0)
+                .count()
+                > 1
+        {
+            return Err(corrupted(format!(
+                "Compound glyph {glyph_id} has multiple components with USE_MY_METRICS flag"
+            )));
+        }
+        for component in &components {
+            if component.glyph_index as usize == glyph_id {
+                return Err(corrupted(format!(
+                    "Circular reference: compound glyph {glyph_id} references itself"
+                )));
+            }
+        }
+        Ok(Some(GlyfComposite {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+            components,
+            instruction_length,
+            instructions,
+        }))
+    }
+
     /// SHA-256 of each glyph's bytes (the empty glyph hashes the empty string).
     pub fn hashes(&self) -> Vec<[u8; 32]> {
         self.glyphs
@@ -190,6 +370,118 @@ pub struct GlyfHeader {
     pub y_min: i16,
     pub x_max: i16,
     pub y_max: i16,
+}
+
+/// Component flag: arguments are 16-bit (else 8-bit).
+pub const COMPONENT_ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+/// Component flag: arguments are x,y offsets (else point indices).
+pub const COMPONENT_ARGS_ARE_XY_VALUES: u16 = 0x0002;
+/// Component flag: uniform F2DOT14 scale follows.
+pub const COMPONENT_WE_HAVE_A_SCALE: u16 = 0x0008;
+/// Component flag: more components follow.
+pub const COMPONENT_MORE_COMPONENTS: u16 = 0x0020;
+/// Component flag: separate x and y F2DOT14 scales follow.
+pub const COMPONENT_WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+/// Component flag: a 2x2 F2DOT14 matrix follows.
+pub const COMPONENT_WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+/// Component flag: instructions follow the components.
+pub const COMPONENT_WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
+/// Component flag: use this component's metrics.
+pub const COMPONENT_USE_MY_METRICS: u16 = 0x0200;
+/// Component flag: outlines overlap.
+pub const COMPONENT_OVERLAP_COMPOUND: u16 = 0x0400;
+
+/// One component of a composite `glyf` glyph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyfComponent {
+    pub flags: u16,
+    pub glyph_index: u16,
+    pub arg1: i16,
+    pub arg2: i16,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub scale_01: f64,
+    pub scale_10: f64,
+}
+
+impl GlyfComponent {
+    pub fn args_are_xy(&self) -> bool {
+        self.flags & COMPONENT_ARGS_ARE_XY_VALUES != 0
+    }
+
+    pub fn use_my_metrics(&self) -> bool {
+        self.flags & COMPONENT_USE_MY_METRICS != 0
+    }
+
+    pub fn has_scale(&self) -> bool {
+        self.flags & COMPONENT_WE_HAVE_A_SCALE != 0
+    }
+
+    pub fn has_xy_scale(&self) -> bool {
+        self.flags & COMPONENT_WE_HAVE_AN_X_AND_Y_SCALE != 0
+    }
+
+    pub fn has_2x2(&self) -> bool {
+        self.flags & COMPONENT_WE_HAVE_A_TWO_BY_TWO != 0
+    }
+
+    pub fn overlap(&self) -> bool {
+        self.flags & COMPONENT_OVERLAP_COMPOUND != 0
+    }
+
+    /// `[a, b, c, d, e, f]` for `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
+    pub fn transformation_matrix(&self) -> [f64; 6] {
+        if self.has_2x2() {
+            [
+                self.scale_x,
+                self.scale_01,
+                self.scale_10,
+                self.scale_y,
+                f64::from(self.arg1),
+                f64::from(self.arg2),
+            ]
+        } else if self.has_xy_scale() {
+            [
+                self.scale_x,
+                0.0,
+                0.0,
+                self.scale_y,
+                f64::from(self.arg1),
+                f64::from(self.arg2),
+            ]
+        } else if self.has_scale() {
+            [
+                self.scale_x,
+                0.0,
+                0.0,
+                self.scale_x,
+                f64::from(self.arg1),
+                f64::from(self.arg2),
+            ]
+        } else {
+            [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                f64::from(self.arg1),
+                f64::from(self.arg2),
+            ]
+        }
+    }
+}
+
+/// A composite `glyf` glyph (`numberOfContours == -1`): bounding box,
+/// components and optional instructions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyfComposite {
+    pub x_min: i16,
+    pub y_min: i16,
+    pub x_max: i16,
+    pub y_max: i16,
+    pub components: Vec<GlyfComponent>,
+    pub instruction_length: Option<u16>,
+    pub instructions: Vec<u8>,
 }
 
 /// Per-glyph SHA-256 memoised by the glyph's location in the input buffer.
@@ -342,5 +634,95 @@ mod tests {
         assert_ne!(da, db);
         // 5 distinct non-empty locations; the empty glyph is never cached.
         assert_eq!(cache.0.len(), 4);
+    }
+
+    #[test]
+    fn parses_a_compound_glyph_with_scale_and_instructions() {
+        let mut g = Vec::new();
+        g.extend((-1i16).to_be_bytes());
+        for v in [10i16, 20, 30, 40] {
+            g.extend(v.to_be_bytes());
+        }
+        // component 1: words + xy + scale + more components + instructions
+        let f1 = 0x0001u16 | 0x0002 | 0x0008 | 0x0020 | 0x0100;
+        g.extend(f1.to_be_bytes());
+        g.extend(1u16.to_be_bytes());
+        g.extend(100i16.to_be_bytes());
+        g.extend((-50i16).to_be_bytes());
+        g.extend(8192i16.to_be_bytes()); // F2DOT14 0.5
+        // component 2: words + xy, no transform, last
+        g.extend(0x0003u16.to_be_bytes());
+        g.extend(2u16.to_be_bytes());
+        g.extend(10i16.to_be_bytes());
+        g.extend(20i16.to_be_bytes());
+        // instructions: length 2, bytes AA BB
+        g.extend(2u16.to_be_bytes());
+        g.extend([0xAA, 0xBB]);
+        let glyphs = vec![&g[..]];
+        let o = Outlines {
+            kind: OutlineKind::Glyf,
+            glyphs,
+            cff: None,
+        };
+        let c = o.glyf_composite(0).unwrap().unwrap();
+        assert_eq!((c.x_min, c.y_min, c.x_max, c.y_max), (10, 20, 30, 40));
+        assert_eq!(c.components.len(), 2);
+        let first = c.components[0];
+        assert_eq!((first.glyph_index, first.arg1, first.arg2), (1, 100, -50));
+        assert!(first.args_are_xy() && first.has_scale() && !first.has_2x2());
+        assert_eq!((first.scale_x, first.scale_y), (0.5, 0.5));
+        let second = c.components[1];
+        assert_eq!((second.glyph_index, second.arg1, second.arg2), (2, 10, 20));
+        assert_eq!((second.scale_x, second.scale_y), (1.0, 1.0));
+        assert_eq!(c.instruction_length, Some(2));
+        assert_eq!(c.instructions, vec![0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn compound_errors_mirror_ruby_messages() {
+        let mut g = Vec::new();
+        g.extend((-2i16).to_be_bytes());
+        g.extend([0u8; 8]);
+        let glyphs = vec![&g[..]];
+        let o = Outlines {
+            kind: OutlineKind::Glyf,
+            glyphs,
+            cff: None,
+        };
+        let e = o.glyf_composite(0).unwrap_err();
+        assert_eq!(
+            e.message,
+            "Invalid numberOfContours for glyph 0: -2. Must be >= 0 for simple glyphs or -1 for compound glyphs."
+        );
+
+        // A compound glyph whose only component points at itself.
+        let mut g = Vec::new();
+        g.extend((-1i16).to_be_bytes());
+        g.extend([0u8; 8]);
+        g.extend(0x0003u16.to_be_bytes());
+        g.extend(0u16.to_be_bytes());
+        g.extend([0, 1, 0, 2]);
+        let glyphs = vec![&g[..]];
+        let o = Outlines {
+            kind: OutlineKind::Glyf,
+            glyphs,
+            cff: None,
+        };
+        let e = o.glyf_composite(0).unwrap_err();
+        assert_eq!(
+            e.message,
+            "Circular reference: compound glyph 0 references itself"
+        );
+
+        // A simple glyph is not a composite.
+        let mut g = [0u8; 10];
+        g[0..2].copy_from_slice(&0i16.to_be_bytes());
+        let simple = vec![&g[..]];
+        let o = Outlines {
+            kind: OutlineKind::Glyf,
+            glyphs: simple,
+            cff: None,
+        };
+        assert!(o.glyf_composite(0).unwrap().is_none());
     }
 }

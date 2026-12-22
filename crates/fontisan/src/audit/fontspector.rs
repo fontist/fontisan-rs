@@ -93,73 +93,6 @@ fn cmap_map(cmap: &Cmap) -> HashMap<u32, u32> {
     cmap.mappings().into_iter().collect()
 }
 
-/// The parsed `hmtx` context (`Hmtx#parse_with_context`): the `hMetrics`
-/// advance widths, read with the hhea/maxp context the Ruby checks pass.
-struct HmtxMetrics {
-    advances: Vec<u32>,
-    num_glyphs: u32,
-}
-
-/// Ruby's `hmtx.parse_with_context(hhea.number_of_h_metrics, maxp.num_glyphs)`:
-/// the argument checks and hmtx reads with the exception classes/messages the
-/// Ruby method raises (`ArgumentError`, `Fontisan::CorruptedTableError`).
-fn hmtx_parse(
-    font: &Font<'_>,
-    number_of_h_metrics: u16,
-    num_glyphs: u16,
-) -> Result<HmtxMetrics, CheckError> {
-    let n = usize::from(number_of_h_metrics);
-    let num_glyphs = usize::from(num_glyphs);
-    let arg_error = |message: String| CheckError::new("ArgumentError", message);
-    if n < 1 {
-        return Err(arg_error(format!(
-            "numberOfHMetrics must be >= 1, got: {n}"
-        )));
-    }
-    if num_glyphs < 1 {
-        return Err(arg_error(format!(
-            "numGlyphs must be >= 1, got: {num_glyphs}"
-        )));
-    }
-    if n > num_glyphs {
-        return Err(arg_error(format!(
-            "numberOfHMetrics ({n}) cannot exceed numGlyphs ({num_glyphs})"
-        )));
-    }
-    let data = font.table_data("hmtx").unwrap_or(&[]);
-    let corrupted = |message: String| CheckError::new("Fontisan::CorruptedTableError", message);
-    let mut advances = Vec::with_capacity(n);
-    for i in 0..n {
-        let off = i * 4;
-        let Some(metric) = data.get(off..off + 4) else {
-            return Err(corrupted(format!(
-                "Insufficient data for hMetric at index {i}"
-            )));
-        };
-        advances.push(u32::from(u16::from_be_bytes([metric[0], metric[1]])));
-    }
-    for j in 0..(num_glyphs - n) {
-        let off = n * 4 + j * 2;
-        if data.get(off..off + 2).is_none() {
-            return Err(corrupted(format!("Insufficient data for LSB at index {j}")));
-        }
-    }
-    Ok(HmtxMetrics {
-        advances,
-        num_glyphs: num_glyphs as u32,
-    })
-}
-
-/// `hmtx.metric_for(gid)[:advance_width]`, after [`hmtx_parse`]: `None` when
-/// the glyph is out of range.
-fn hmtx_advance(metrics: &HmtxMetrics, gid: u32) -> Option<u32> {
-    if gid >= metrics.num_glyphs {
-        return None;
-    }
-    let i = gid as usize;
-    metrics.advances.get(i).or(metrics.advances.last()).copied()
-}
-
 /// Ruby `format_number`: integral floats print as integers.
 fn format_number(v: f64) -> String {
     if v == (v as i64) as f64 {
@@ -438,9 +371,11 @@ fn whitespace_widths(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let (Some(&space), Some(&nbsp)) = (map.get(&0x0020), map.get(&0x00A0)) else {
         return Ok(vec![]);
     };
-    let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
-    let space_width = hmtx_advance(&metrics, space).unwrap_or(0);
-    let nbsp_width = hmtx_advance(&metrics, nbsp).unwrap_or(0);
+    let metrics = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let space_width = metrics.advance_width(space).map(u32::from).unwrap_or(0);
+    let nbsp_width = metrics.advance_width(nbsp).map(u32::from).unwrap_or(0);
     if space_width == nbsp_width {
         return Ok(vec![]);
     }
@@ -578,10 +513,10 @@ fn smart_dropout(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("glyf") || !font.has_table("prep") || font.has_table("TSI5") {
         return Ok(vec![]);
     }
-    let prep = font.table_data("prep").unwrap_or(&[]);
-    let found = prep
-        .windows(SMART_DROPOUT_SEQ.len())
-        .any(|w| w == SMART_DROPOUT_SEQ);
+    let found = font
+        .prep()
+        .map_err(check_error)?
+        .is_some_and(|prep| prep.contains_sequence(SMART_DROPOUT_SEQ));
     if found {
         return Ok(vec![]);
     }
@@ -952,13 +887,15 @@ fn math_signs_width(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         return Ok(vec![]);
     };
     let map = cmap_map(&cmap);
-    let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
+    let metrics = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
     let mut widths: Vec<(u32, Vec<u32>)> = Vec::new();
     for cp in MATH_SIGNS {
         let Some(&gid) = map.get(cp) else {
             continue;
         };
-        let width = hmtx_advance(&metrics, gid).unwrap_or(0);
+        let width = metrics.advance_width(gid).map(u32::from).unwrap_or(0);
         match widths.iter_mut().find(|(w, _)| *w == width) {
             Some((_, gids)) => gids.push(gid),
             None => widths.push((width, vec![gid])),
@@ -1098,24 +1035,13 @@ fn colr_glyph_entry_with_no_layers(font: &Font<'_>) -> Result<Vec<Issue>, CheckE
     if !font.has_table("COLR") {
         return Ok(vec![]);
     }
-    let Some(colr) = font.table_data("COLR") else {
+    let Some(colr) = font.colr().map_err(check_error)? else {
         return Ok(vec![]);
     };
-    if colr.len() < 14 {
-        return Ok(vec![]);
-    }
-    let num = u16::from_be_bytes([colr[2], colr[3]]) as usize;
-    let off = u32::from_be_bytes([colr[4], colr[5], colr[6], colr[7]]) as usize;
     let mut bad = Vec::new();
-    for i in 0..num {
-        let at = off + i * 6;
-        let Some(rec) = colr.get(at..at + 6) else {
-            break;
-        };
-        let glyph_id = u16::from_be_bytes([rec[0], rec[1]]);
-        let num_layers = u16::from_be_bytes([rec[4], rec[5]]);
-        if num_layers == 0 {
-            bad.push(glyph_id.to_string());
+    for rec in &colr.base_glyph_records {
+        if rec.num_layers == 0 {
+            bad.push(rec.glyph_id.to_string());
         }
     }
     if bad.is_empty() {
@@ -1434,8 +1360,10 @@ fn mandatory_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let hhea = font.hhea().map_err(check_error)?;
     let maxp = font.maxp().map_err(check_error)?;
     if let (true, Some(hhea), Some(maxp)) = (has_hmtx, hhea, maxp) {
-        let metrics = hmtx_parse(font, hhea.number_of_h_metrics, maxp.num_glyphs)?;
-        if let Some(width) = hmtx_advance(&metrics, 0) {
+        let metrics = font
+            .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+            .map_err(check_error)?;
+        if let Some(width) = metrics.advance_width(0) {
             if width == 0 {
                 v.push(err(
                     "mandatory_glyphs",
@@ -1454,14 +1382,10 @@ fn empty_glyph_on_gid1_for_colrv0(font: &Font<'_>) -> Result<Vec<Issue>, CheckEr
     if !font.has_table("COLR") {
         return Ok(vec![]);
     }
-    let Some(colr) = font.table_data("COLR") else {
+    let Some(colr) = font.colr().map_err(check_error)? else {
         return Ok(vec![]);
     };
-    if colr.len() < 2 {
-        return Ok(vec![]);
-    }
-    let version = u16::from_be_bytes([colr[0], colr[1]]);
-    if version != 0 {
+    if colr.version != 0 {
         return Ok(vec![]);
     }
     let has_contours = match font.outlines() {

@@ -2,29 +2,49 @@
 //! head, hhea, maxp, OS/2, post, name and cmap, with the loading modes and the
 //! Ruby reference's lazy failure points. [`Font::from_bytes`] is the entry the
 //! WOFF/WOFF2 decoders (1e) feed with decoded sfnt bytes.
+mod cff;
 mod cmap;
+mod colr;
+mod cpal;
 mod cursor;
 mod error;
 mod font;
+mod gdef;
+mod hmtx;
 mod layout;
 mod outlines;
+mod prep;
 mod standard_names;
 pub(crate) mod standard_strings;
+mod stat;
 pub(crate) mod tables;
 mod variations;
 pub(crate) mod woff2_view;
 
-pub use cmap::Cmap;
+pub use cff::{Cff, CffDict, CffNumber, CffValue};
+pub use cmap::{Cmap, CmapAudit, CmapAuditHeader, CmapEncodingRecord, CmapGroup, CmapSubtable};
+pub use colr::{Colr, ColrBaseGlyphRecord, ColrLayerRecord, FOREGROUND_COLOR};
+pub use cpal::{Cpal, CpalColor};
 pub use error::{Error, ErrorClass};
 pub use font::{
     Font, Format, LoadingMode, METADATA_TABLES, Options, TableEntry, TableSummary, detect_format,
     face_count,
 };
-pub use layout::{FeatureTable, LayoutTable, Tag};
-pub use outlines::{
-    CffState, Contour, GlyfHeader, GlyphDigests, GlyphOutline, OutlineKind, OutlineSummary,
-    Outlines, Point, outline_hashes,
+pub use gdef::{
+    AttachList, AttachPoint, CaretValue, ClassDef, Coverage, Gdef, LigCaretList, LigGlyph,
+    MarkGlyphSets,
 };
+pub use hmtx::{Hmtx, LongHorMetric};
+pub use layout::{
+    FeatureList, FeatureRecord, FeatureTable, LangSys, LangSysRecord, LayoutTable, Lookup,
+    LookupList, LookupRecord, Script, ScriptList, ScriptRecord, Tag,
+};
+pub use outlines::{
+    CffState, Contour, GlyfComponent, GlyfComposite, GlyfHeader, GlyphDigests, GlyphOutline,
+    OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
+};
+pub use prep::Prep;
+pub use stat::Stat;
 pub use tables::{Head, Hhea, Maxp, Name, NameRecord, Os2, Post, Snapshot, Value};
 pub use variations::{
     Avar, AxisValue, DigestFailure, Fvar, FvarAxis, FvarInstance, GvarDigest, HvarDigest,

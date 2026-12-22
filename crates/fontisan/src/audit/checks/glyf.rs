@@ -22,8 +22,8 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !(font.has_table("glyf") && font.has_table("loca")) {
         return Ok(Vec::new());
     }
-    // `glyf = font.table("glyf")` / `font.table_data["glyf"]` are nil past EOF.
-    if font.table_data("glyf").is_none() {
+    // `glyf = font.table("glyf")` is nil past EOF.
+    if !font.table_readable("glyf") {
         return Ok(Vec::new());
     }
     let num_glyphs = match font.maxp().map_err(check_error)? {

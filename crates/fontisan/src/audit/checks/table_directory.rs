@@ -13,15 +13,6 @@ fn largest_power_of_two_le(n: u64) -> u64 {
     1 << (63 - n.leading_zeros())
 }
 
-/// Sum of big-endian u32 words over the zero-padded data, mod 2^32.
-fn checksum(data: &[u8]) -> u32 {
-    data.chunks(4).fold(0u32, |sum, c| {
-        let mut w = [0u8; 4];
-        w[..c.len()].copy_from_slice(c);
-        sum.wrapping_add(u32::from_be_bytes(w))
-    })
-}
-
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     // Ruby reads search_range off the WOFF/WOFF2 header, which has none.
     let header = match font.format() {
@@ -95,16 +86,15 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         }
     }
 
-    // validate_checksums (`font.table_data[tag]`; head is skipped)
+    // validate_checksums (head is skipped)
     for e in font.entries() {
         let tag = e.tag_str();
-        let Some(raw) = font.table_data(&tag) else {
+        let Some(actual) = font.table_checksum(&tag) else {
             continue;
         };
         if tag == "head" {
             continue;
         }
-        let actual = checksum(raw);
         if actual != e.checksum {
             // Ruby builds the message with `entry.checksum.to_s(16)`; a BinData
             // Uint32be#to_s takes no argument, so the whole check dies here
@@ -135,17 +125,16 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             );
         }
         let mismatched = font
-            .table_data(&tag)
-            .filter(|raw| raw.len() != e.length as usize);
-        if let Some(raw) = mismatched {
+            .table_payload_len(&tag)
+            .filter(|&len| len != e.length as usize);
+        if let Some(len) = mismatched {
             issues.push(
                 Issue::new(
                     CODE,
                     Severity::Error,
                     format!(
-                        "Table '{tag}' length mismatch: directory says {} but actual data is {} bytes",
-                        e.length,
-                        raw.len()
+                        "Table '{tag}' length mismatch: directory says {} but actual data is {len} bytes",
+                        e.length
                     ),
                 )
                 .at(format!("tables.{tag}.table_length")),
