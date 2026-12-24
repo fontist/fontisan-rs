@@ -361,10 +361,16 @@ pub fn ttf_to_type1(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, ConvertErr
             .and_then(|n| n.english_name(1))
             .unwrap_or_else(|| psname.clone())
     ));
-    // Ruby's weight guard checks respond_to?(:weight_class) on the raw
-    // BinData OS/2 record, which has only us_weight_class - the guard never
-    // passes, so the PFB always names Regular.
-    fontinfo.push("/Weight (Regular) def".to_string());
+    // Ruby's PFBGenerator#weight: OS/2 us_weight_class names the weight
+    // (fontisan#456); the old respond_to?(:weight_class) guard never passed
+    // on the BinData record and always named Regular.
+    let weight_class = os2.as_ref().map_or(0, |o| o.us_weight_class);
+    let weight = if weight_class == 0 {
+        "Regular".to_string()
+    } else {
+        WEIGHT_NAMES[((weight_class / 100).clamp(1, 9) - 1) as usize].to_string()
+    };
+    fontinfo.push(format!("/Weight ({weight}) def"));
     let italic_angle = post
         .as_ref()
         .map_or(0.0, |p| f64::from(p.italic_angle_raw) / 65536.0);
@@ -587,3 +593,16 @@ pub fn ttf_to_type1(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, ConvertErr
     };
     pfb.write()
 }
+
+/// Ruby's `PFBGenerator::WEIGHT_NAMES`.
+const WEIGHT_NAMES: [&str; 9] = [
+    "Thin",
+    "ExtraLight",
+    "Light",
+    "Regular",
+    "Medium",
+    "SemiBold",
+    "Bold",
+    "ExtraBold",
+    "Black",
+];
