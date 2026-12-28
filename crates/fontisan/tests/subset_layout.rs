@@ -119,7 +119,7 @@ fn ffi_layout_flag_matches_rust_api() {
     let mut out = std::ptr::null_mut();
     let status = unsafe { fontisan_call(&req, &mut out) };
     assert_eq!(status, 0);
-    let r = unsafe { &*out };
+    let r = unsafe { out.as_ref() }.expect("fontisan_call returned a null result");
     let got = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) }.to_vec();
     unsafe { fontisan_result_free(out) };
     assert_eq!(got, want);
