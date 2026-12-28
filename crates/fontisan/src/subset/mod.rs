@@ -13,6 +13,7 @@ mod cff;
 mod cmap;
 mod color_bitmap;
 mod glyf;
+mod layout;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -69,9 +70,16 @@ const WEB: [&str; 16] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
     "GSUB", "GPOS", "CBDT", "CBLC",
 ];
+const WEB_LAYOUT: [&str; 17] = [
+    "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
+    "GSUB", "GPOS", "GDEF", "CBDT", "CBLC",
+];
 
 /// `Options#validate!` then `Profile.for_name`.
-fn profile_tables(profile: &str) -> Result<&'static [&'static str], SubsetError> {
+fn profile_tables(
+    profile: &str,
+    layout_subset: bool,
+) -> Result<&'static [&'static str], SubsetError> {
     if !["pdf", "web", "minimal", "custom"].contains(&profile) {
         return Err(SubsetError::arg(format!(
             "Invalid profile '{profile}'. Must be one of: pdf, web, minimal, custom"
@@ -79,7 +87,7 @@ fn profile_tables(profile: &str) -> Result<&'static [&'static str], SubsetError>
     }
     match profile {
         "pdf" => Ok(&PDF),
-        "web" => Ok(&WEB),
+        "web" => Ok(if layout_subset { &WEB_LAYOUT } else { &WEB }),
         "minimal" => Ok(&MINIMAL),
         _ => Err(SubsetError::arg(format!(
             "Unknown profile '{profile}'. Valid profiles: full, minimal, pdf, web"
@@ -111,10 +119,22 @@ impl Mapping {
 /// `Subset::Builder.new(font, glyph_ids, Options.new(profile:)).build` over the
 /// font file bytes (face 0; woff and woff2 are decoded first).
 pub fn subset(input: &[u8], glyph_ids: &[u32], profile: &str) -> Result<Vec<u8>, SubsetError> {
+    subset_with_layout(input, glyph_ids, profile, false)
+}
+
+/// Subset with the opt-in layout-aware path: GSUB/GPOS/GDEF are rewritten for
+/// the retained glyphs (with GSUB glyph closure), and the web profile drops
+/// glyph names (`post` v3) and prunes `name` to IDs 0-6.
+pub fn subset_with_layout(
+    input: &[u8],
+    glyph_ids: &[u32],
+    profile: &str,
+    layout_subset: bool,
+) -> Result<Vec<u8>, SubsetError> {
     let raw = decode(input)?;
     let (_version, tables) =
         tables_of_lenient(&raw).map_err(|e| SubsetError::new(e.class, e.message))?;
-    build(&tables, glyph_ids, profile)
+    build(&tables, glyph_ids, profile, layout_subset)
 }
 
 fn decode(input: &[u8]) -> Result<Vec<u8>, SubsetError> {
@@ -163,8 +183,14 @@ fn be16(d: &[u8], at: usize) -> Option<u16> {
     d.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
-fn build(tables: &Tables, glyph_ids: &[u32], profile: &str) -> Result<Vec<u8>, SubsetError> {
-    let profile_tables = profile_tables(profile)?;
+fn build(
+    tables: &Tables,
+    glyph_ids: &[u32],
+    profile: &str,
+    layout_subset: bool,
+) -> Result<Vec<u8>, SubsetError> {
+    let layout = layout_subset && profile == "web";
+    let profile_tables = profile_tables(profile, layout)?;
     if glyph_ids.is_empty() {
         return Err(SubsetError::arg("At least one glyph ID must be provided"));
     }
@@ -194,8 +220,25 @@ fn build(tables: &Tables, glyph_ids: &[u32], profile: &str) -> Result<Vec<u8>, S
         }
     }
 
-    // calculate_closure (include_notdef, not retain_gids)
-    let closure = glyf::closure(tables, glyph_ids, num_glyphs)?;
+    // calculate_closure (include_notdef, not retain_gids). The layout path runs
+    // GSUB closure on the requested glyphs before glyf component expansion, so
+    // components that happen to be GSUB inputs (e.g. the dot of `i`) do not grow
+    // the glyph set.
+    let closure = if layout {
+        let mut seed: BTreeSet<u32> = glyph_ids
+            .iter()
+            .copied()
+            .filter(|g| *g < num_glyphs)
+            .collect();
+        seed.insert(0);
+        if let Some(gsub) = find(tables, "GSUB") {
+            layout::gsub_closure(gsub, &mut seed);
+        }
+        let seed: Vec<u32> = seed.into_iter().collect();
+        glyf::closure(tables, &seed, num_glyphs)?
+    } else {
+        glyf::closure(tables, glyph_ids, num_glyphs)?
+    };
     let mapping = Mapping {
         old_ids: closure.into_iter().collect(),
     };
@@ -209,16 +252,17 @@ fn build(tables: &Tables, glyph_ids: &[u32], profile: &str) -> Result<Vec<u8>, S
         // `font.table(tag)` parses the table before it is subset; a body too short for
         // its header leaks BinData's EOFError (not wrapped in SubsettingError).
         parse_like_ruby(tag, data).map_err(|e| SubsetError::new(e.class.ruby_name(), e.message))?;
-        let sub = strategy(tables, &mapping, &mut st, tag, data, num_glyphs).map_err(|e| {
-            if e.class == UNSUPPORTED_CLASS {
-                e
-            } else {
-                SubsetError::new(
-                    "Fontisan::SubsettingError",
-                    format!("Failed to subset table '{tag}': {}", e.message),
-                )
-            }
-        })?;
+        let sub =
+            strategy(tables, &mapping, &mut st, tag, data, num_glyphs, layout).map_err(|e| {
+                if e.class == UNSUPPORTED_CLASS {
+                    e
+                } else {
+                    SubsetError::new(
+                        "Fontisan::SubsettingError",
+                        format!("Failed to subset table '{tag}': {}", e.message),
+                    )
+                }
+            })?;
         out.push((tag_bytes(tag), sub));
     }
     let is_cff = out.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2");
@@ -245,6 +289,7 @@ fn tag_bytes(tag: &str) -> [u8; 4] {
     t
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strategy(
     tables: &Tables,
     mapping: &Mapping,
@@ -252,6 +297,7 @@ fn strategy(
     tag: &str,
     data: &[u8],
     num_glyphs: u32,
+    layout: bool,
 ) -> Result<Vec<u8>, SubsetError> {
     match tag {
         "maxp" => {
@@ -302,6 +348,11 @@ fn strategy(
             "subsetting the {} table is not supported",
             tag.trim_end()
         ))),
+        "GSUB" if layout => Ok(layout::subset_gsub(data, mapping).unwrap_or_else(|| data.to_vec())),
+        "GPOS" if layout => Ok(layout::subset_gpos(data, mapping).unwrap_or_else(|| data.to_vec())),
+        "GDEF" if layout => Ok(layout::subset_gdef(data, mapping).unwrap_or_else(|| data.to_vec())),
+        "post" if layout => Ok(layout::subset_post_v3(data)),
+        "name" if layout => Ok(layout::subset_name(data)),
         _ => Ok(data.to_vec()),
     }
 }
