@@ -2532,12 +2532,134 @@ fn subset_mark_lig(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn subset_attach_list(data: &[u8], off: usize, mapping: &Mapping) -> Option<Vec<u8>> {
+    let cov_off = usize::from(u16be(data, off)?);
+    let count = usize::from(u16be(data, off + 2)?);
+    let glyphs = read_coverage(data, off.checked_add(cov_off)?)?;
+    let mut kept_cov = Vec::new();
+    let mut points: Vec<Vec<u8>> = Vec::new();
+    for (i, g) in glyphs.into_iter().take(count).enumerate() {
+        let Some(ng) = mapping.new_id(u32::from(g)) else {
+            continue;
+        };
+        let pt_off = usize::from(u16be(data, off + 4 + i * 2)?);
+        let pt = off.checked_add(pt_off)?;
+        let pcount = usize::from(u16be(data, pt)?);
+        let mut pbytes = Vec::new();
+        p16(&mut pbytes, u16::try_from(pcount).ok()?);
+        for k in 0..pcount {
+            p16(&mut pbytes, u16be(data, pt + 2 + k * 2)?);
+        }
+        kept_cov.push(u16::try_from(ng).ok()?);
+        points.push(pbytes);
+    }
+    if kept_cov.is_empty() {
+        return None;
+    }
+    let cov_bytes = write_coverage(&kept_cov);
+    let cov_pos = 4 + kept_cov.len() * 2;
+    let mut pos = cov_pos + cov_bytes.len();
+    let mut offs = Vec::new();
+    for b in &points {
+        offs.push(u16::try_from(pos).ok()?);
+        pos += b.len();
+    }
+    let mut out = Vec::new();
+    p16(&mut out, u16::try_from(cov_pos).ok()?);
+    p16(&mut out, u16::try_from(kept_cov.len()).ok()?);
+    for o in offs {
+        p16(&mut out, o);
+    }
+    out.extend(cov_bytes);
+    for b in points {
+        out.extend(b);
+    }
+    Some(out)
+}
+
+fn subset_lig_caret_list(data: &[u8], off: usize, mapping: &Mapping) -> Option<Vec<u8>> {
+    let cov_off = usize::from(u16be(data, off)?);
+    let count = usize::from(u16be(data, off + 2)?);
+    let glyphs = read_coverage(data, off.checked_add(cov_off)?)?;
+    let mut kept_cov = Vec::new();
+    let mut ligs: Vec<Vec<u8>> = Vec::new();
+    for (i, g) in glyphs.into_iter().take(count).enumerate() {
+        let Some(ng) = mapping.new_id(u32::from(g)) else {
+            continue;
+        };
+        let lg_off = usize::from(u16be(data, off + 4 + i * 2)?);
+        let lg = off.checked_add(lg_off)?;
+        let caret_count = usize::from(u16be(data, lg)?);
+        let mut caret_blobs: Vec<Vec<u8>> = Vec::new();
+        for k in 0..caret_count {
+            let cv_off = usize::from(u16be(data, lg + 2 + k * 2)?);
+            let cv = lg.checked_add(cv_off)?;
+            let blob = match u16be(data, cv)? {
+                1 | 2 => data.get(cv..cv + 4)?.to_vec(),
+                3 => {
+                    let mut b = data.get(cv..cv + 6)?.to_vec();
+                    let dv_off = usize::from(u16be(data, cv + 4)?);
+                    if dv_off != 0 {
+                        let bytes = read_device(data, cv.checked_add(dv_off)?)?;
+                        let new_off = u16::try_from(b.len()).ok()?;
+                        b[4..6].copy_from_slice(&new_off.to_be_bytes());
+                        b.extend_from_slice(&bytes);
+                    }
+                    b
+                }
+                _ => return None,
+            };
+            caret_blobs.push(blob);
+        }
+        let mut lgb = Vec::new();
+        p16(&mut lgb, u16::try_from(caret_blobs.len()).ok()?);
+        let mut p = 2 + caret_blobs.len() * 2;
+        let mut coffs = Vec::new();
+        for cb in &caret_blobs {
+            coffs.push(u16::try_from(p).ok()?);
+            p += cb.len();
+        }
+        for o in coffs {
+            p16(&mut lgb, o);
+        }
+        for cb in caret_blobs {
+            lgb.extend_from_slice(&cb);
+        }
+        kept_cov.push(u16::try_from(ng).ok()?);
+        ligs.push(lgb);
+    }
+    if kept_cov.is_empty() {
+        return None;
+    }
+    let cov_bytes = write_coverage(&kept_cov);
+    let cov_pos = 4 + kept_cov.len() * 2;
+    let mut pos = cov_pos + cov_bytes.len();
+    let mut offs = Vec::new();
+    for lg in &ligs {
+        offs.push(u16::try_from(pos).ok()?);
+        pos += lg.len();
+    }
+    let mut out = Vec::new();
+    p16(&mut out, u16::try_from(cov_pos).ok()?);
+    p16(&mut out, u16::try_from(kept_cov.len()).ok()?);
+    for o in offs {
+        p16(&mut out, o);
+    }
+    out.extend(cov_bytes);
+    for lg in ligs {
+        out.extend(lg);
+    }
+    Some(out)
+}
+
 pub(crate) fn subset_gdef(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     if data.len() < 12 {
         return None;
     }
     let version = u32be(data, 0)?;
     let class_off = usize::from(u16be(data, 4)?);
+    let attach_list_off = usize::from(u16be(data, 6)?);
+    let lig_caret_off = usize::from(u16be(data, 8)?);
     let mark_attach_off = usize::from(u16be(data, 10)?);
     let mark_sets_off = if version >= 0x0001_0002 {
         usize::from(u16be(data, 12)?)
@@ -2605,11 +2727,23 @@ pub(crate) fn subset_gdef(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     } else {
         None
     };
+    let attach_list = if attach_list_off != 0 {
+        subset_attach_list(data, attach_list_off, mapping)
+    } else {
+        None
+    };
+    let lig_caret = if lig_caret_off != 0 {
+        subset_lig_caret_list(data, lig_caret_off, mapping)
+    } else {
+        None
+    };
     build_gdef(
         classes.as_ref(),
         mark_attach.as_ref(),
         mark_sets.as_ref(),
         item_store.as_deref(),
+        attach_list.as_deref(),
+        lig_caret.as_deref(),
     )
 }
 
@@ -2618,6 +2752,8 @@ fn build_gdef(
     mark_attach: Option<&BTreeMap<u16, u16>>,
     mark_sets: Option<&Vec<Vec<u8>>>,
     item_store: Option<&[u8]>,
+    attach_list: Option<&[u8]>,
+    lig_caret: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let class_bytes = classes.map(write_class_def);
     let attach_bytes = mark_attach.map(write_class_def);
@@ -2637,6 +2773,16 @@ fn build_gdef(
         at
     });
     let attach_pos = attach_bytes.as_ref().map(|b| {
+        let at = pos;
+        pos += b.len();
+        at
+    });
+    let attach_list_pos = attach_list.map(|b| {
+        let at = pos;
+        pos += b.len();
+        at
+    });
+    let lig_caret_pos = lig_caret.map(|b| {
         let at = pos;
         pos += b.len();
         at
@@ -2665,8 +2811,8 @@ fn build_gdef(
     let mut out = Vec::new();
     p32(&mut out, version);
     p16(&mut out, class_pos.map_or(0, |v| v as u16));
-    p16(&mut out, 0);
-    p16(&mut out, 0);
+    p16(&mut out, attach_list_pos.map_or(0, |v| v as u16));
+    p16(&mut out, lig_caret_pos.map_or(0, |v| v as u16));
     p16(&mut out, attach_pos.map_or(0, |v| v as u16));
     if use_v12 {
         p16(&mut out, mark_sets_pos.map_or(0, |v| v as u16));
@@ -2679,6 +2825,12 @@ fn build_gdef(
     }
     if let Some(b) = attach_bytes {
         out.extend(b);
+    }
+    if let Some(b) = attach_list {
+        out.extend_from_slice(b);
+    }
+    if let Some(b) = lig_caret {
+        out.extend_from_slice(b);
     }
     if let Some(sets) = mark_sets {
         let mut body = Vec::new();
@@ -3956,6 +4108,44 @@ mod tests {
         assert_eq!(&out[item_out..], &item);
     }
 
+    #[test]
+    fn gdef_preserves_attach_list_and_lig_caret_list() {
+        let mut attach = Vec::new();
+        p16(&mut attach, 6);
+        p16(&mut attach, 1);
+        p16(&mut attach, 12);
+        attach.extend(coverage1(&[1]));
+        p16(&mut attach, 2);
+        p16(&mut attach, 3);
+        p16(&mut attach, 7);
+
+        let mut lig = Vec::new();
+        p16(&mut lig, 6);
+        p16(&mut lig, 1);
+        p16(&mut lig, 12);
+        lig.extend(coverage1(&[1]));
+        p16(&mut lig, 1);
+        p16(&mut lig, 4);
+        p16(&mut lig, 1);
+        p16(&mut lig, 500);
+
+        let mut gdef = Vec::new();
+        p32(&mut gdef, 0x0001_0000);
+        p16(&mut gdef, 0);
+        p16(&mut gdef, 12);
+        p16(&mut gdef, 12 + attach.len() as u16);
+        p16(&mut gdef, 0);
+        gdef.extend(&attach);
+        gdef.extend(&lig);
+        let mapping = Mapping {
+            old_ids: vec![0, 1],
+        };
+        let out = subset_gdef(&gdef, &mapping).expect("subset");
+        assert_eq!(u16be(&out, 6), Some(12));
+        assert_eq!(u16be(&out, 8), Some(12 + attach.len() as u16));
+        assert_eq!(&out[12..12 + attach.len()], &attach[..]);
+        assert_eq!(&out[12 + attach.len()..], &lig[..]);
+    }
     #[test]
     fn post_v3_and_name_pruning() {
         let mut post = Vec::new();
