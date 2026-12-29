@@ -71,6 +71,29 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("opentype/loca/maxp_num_glyphs", opentype_loca_maxp_num_glyphs),
     ("opentype/maxadvancewidth", opentype_maxadvancewidth),
     ("opentype/maxp_version", opentype_maxp_version),
+    ("opentype/name/empty_records", opentype_name_empty_records),
+    (
+        "opentype/name/postscript_name_consistency",
+        opentype_name_postscript_name_consistency,
+    ),
+    (
+        "opentype/name/match_familyname_fullfont",
+        opentype_name_match_familyname_fullfont,
+    ),
+    ("opentype/fsselection_wws", opentype_fsselection_wws),
+    ("opentype/weight_class_fvar", opentype_weight_class_fvar),
+    ("opentype/code_pages", opentype_code_pages),
+    (
+        "opentype/varfont/same_size_instance_records",
+        opentype_varfont_same_size_instance_records,
+    ),
+    ("opentype/fvar/valid_range", opentype_fvar_valid_range),
+    (
+        "opentype/fvar/registered_axis_tags",
+        opentype_fvar_registered_axis_tags,
+    ),
+    ("opentype/caret_slope", opentype_caret_slope),
+    ("opentype/xavgcharwidth", opentype_xavgcharwidth),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -2282,4 +2305,534 @@ fn opentype_maxp_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         "maxp table version is 0.5, but should be 1.0 for TrueType outlines",
         "maxp.version",
     )])
+}
+
+// ── opentype/name/empty_records ────────────────────────────────────────────
+
+fn supported_name_encoding(platform_id: u16, encoding_id: u16) -> bool {
+    platform_id == 0
+        || matches!((platform_id, encoding_id), (1, 0) | (3, 0) | (3, 1) | (3, 10))
+}
+
+fn opentype_name_empty_records(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for rec in &name.records {
+        if !supported_name_encoding(rec.platform_id, rec.encoding_id) {
+            continue;
+        }
+        let empty = match name.decode(rec) {
+            None => true,
+            Some(s) => s.trim().is_empty(),
+        };
+        if !empty {
+            continue;
+        }
+        let loc = format!(
+            "name.{}/{}/{}/{}",
+            rec.platform_id, rec.encoding_id, rec.language_id, rec.name_id
+        );
+        v.push(err(
+            "opentype/name/empty_records",
+            format!(
+                "Empty name record found for name ID={} platform ID={} encoding ID={} language ID={}",
+                rec.name_id, rec.platform_id, rec.encoding_id, rec.language_id
+            ),
+            &loc,
+        ));
+    }
+    Ok(v)
+}
+
+// ── opentype/name/postscript_name_consistency ──────────────────────────────
+
+fn opentype_name_postscript_name_consistency(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut values: Vec<String> = Vec::new();
+    for rec in &name.records {
+        if rec.name_id != 6 {
+            continue;
+        }
+        if let Some(value) = name.decode(rec) {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+    }
+    if values.len() <= 1 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/name/postscript_name_consistency",
+        format!(
+            "More than one entry found for PostScript name; we got: {}",
+            values.join(", ")
+        ),
+        "name.nameID.6",
+    )])
+}
+
+// ── opentype/name/match_familyname_fullfont ────────────────────────────────
+
+fn name_strings(name: Option<&Name>, name_id: u16) -> Vec<String> {
+    let Some(name) = name else {
+        return vec![];
+    };
+    name.records
+        .iter()
+        .filter(|r| r.name_id == name_id)
+        .filter_map(|r| name.decode(r))
+        .collect()
+}
+
+fn opentype_name_match_familyname_fullfont(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let full_names = name_strings(name.as_ref(), 4);
+    if full_names.is_empty() {
+        return Ok(vec![err(
+            "opentype/name/match_familyname_fullfont",
+            "Font is missing a Full Name entry",
+            "name.nameID.4",
+        )]);
+    }
+    let family_names: Vec<String> = [1u16, 16, 21]
+        .iter()
+        .flat_map(|id| name_strings(name.as_ref(), *id))
+        .collect();
+    for value in &full_names {
+        if family_names.iter().any(|family| value.starts_with(family.as_str())) {
+            continue;
+        }
+        return Ok(vec![err(
+            "opentype/name/match_familyname_fullfont",
+            format!(
+                "Full font name '{value}' does not start with the family name '{}'",
+                family_names.join(", ")
+            ),
+            "name.nameID.4",
+        )]);
+    }
+    Ok(vec![])
+}
+
+// ── opentype/fsselection_wws ───────────────────────────────────────────────
+
+fn has_name_id(font: &Font<'_>, name_id: u16) -> Result<bool, CheckError> {
+    if !font.has_table("name") {
+        return Ok(false);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(false);
+    };
+    Ok(name
+        .records
+        .iter()
+        .any(|r| r.name_id == name_id && name.decode(r).is_some()))
+}
+
+fn opentype_fsselection_wws(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("OS/2") {
+        return Ok(vec![]);
+    }
+    let os2 = need(font.os2(), "fs_selection")?;
+    let wws_set = os2.fs_selection & 0x0100 != 0;
+    let has_family = has_name_id(font, 21)?;
+    let has_subfamily = has_name_id(font, 22)?;
+    let has_names = has_family || has_subfamily;
+    let mut v = Vec::new();
+    if wws_set && has_names {
+        v.push(warn(
+            "opentype/fsselection_wws",
+            "OS/2 fsSelection WWS bit is set, but the font has name IDs 21/22 (WWS Family/Subfamily). The WWS bit should only be set when the font's naming is already WWS-conformant without needing IDs 21/22.",
+            "OS/2.fsSelection",
+        ));
+    }
+    if !wws_set && !has_names {
+        v.push(warn(
+            "opentype/fsselection_wws",
+            "OS/2 fsSelection WWS bit is not set, and the font does not have name IDs 21/22 (WWS Family/Subfamily). If the font's naming is WWS-conformant, the WWS bit should be set.",
+            "OS/2.fsSelection",
+        ));
+    }
+    Ok(v)
+}
+
+// ── opentype/weight_class_fvar ─────────────────────────────────────────────
+
+fn opentype_weight_class_fvar(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let Some(axis) = fvar.axes.iter().find(|a| a.tag == "wght") else {
+        return Ok(vec![]);
+    };
+    if !font.has_table("OS/2") {
+        return Ok(vec![]);
+    }
+    let Some(os2) = font.os2().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let fvar_value = f64::from(axis.default_value_raw) / 65536.0;
+    let os2_value = os2.us_weight_class;
+    if i64::from(os2_value) == fvar_value as i64 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/weight_class_fvar",
+        format!(
+            "OS/2 usWeightClass is {os2_value}, but fvar default is {}",
+            format_number(fvar_value)
+        ),
+        "OS/2.usWeightClass",
+    )])
+}
+
+// ── opentype/code_pages ────────────────────────────────────────────────────
+
+fn opentype_code_pages(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("OS/2") {
+        return Ok(vec![]);
+    }
+    let Some(os2) = font.os2().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let no_code_pages = match os2.code_page_range {
+        None => true,
+        Some([a, b]) => a == 0 && b == 0,
+    };
+    if !no_code_pages {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/code_pages",
+        "No code pages defined in the OS/2 table ulCodePageRange1 and CodePageRange2 fields.",
+        "OS/2.ulCodePageRange1",
+    )])
+}
+
+// ── opentype/varfont/same_size_instance_records ────────────────────────────
+
+fn opentype_varfont_same_size_instance_records(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    if fvar.instances.is_empty() {
+        return Ok(vec![]);
+    }
+    let sizes: HashSet<bool> = fvar
+        .instances
+        .iter()
+        .map(|i| i.postscript_name_id.is_none())
+        .collect();
+    if sizes.len() <= 1 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/varfont/same_size_instance_records",
+        "Instance records don't all have the same size.",
+        "fvar.instances",
+    )])
+}
+
+// ── opentype/fvar/valid_range ──────────────────────────────────────────────
+
+fn opentype_fvar_valid_range(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for axis in &fvar.axes {
+        let tag = &axis.tag;
+        let min = f64::from(axis.min_value_raw) / 65536.0;
+        let default = f64::from(axis.default_value_raw) / 65536.0;
+        let max = f64::from(axis.max_value_raw) / 65536.0;
+        let loc = format!("fvar.axes.{tag}");
+        if max <= min {
+            v.push(err(
+                "opentype/fvar/valid_range",
+                format!(
+                    "The '{tag}' axis has maxValue ({}) <= minValue ({}). This defines no usable variation range.",
+                    format_number(max),
+                    format_number(min)
+                ),
+                &loc,
+            ));
+        }
+        if default < min || default > max {
+            v.push(err(
+                "opentype/fvar/valid_range",
+                format!(
+                    "The default value ({}) for the '{tag}' axis is outside the range [{}, {}].",
+                    format_number(default),
+                    format_number(min),
+                    format_number(max)
+                ),
+                &loc,
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── opentype/fvar/registered_axis_tags ─────────────────────────────────────
+
+const REGISTERED_AXIS_TAGS: [(&str, &str); 5] = [
+    ("ital", "Italic"),
+    ("opsz", "Optical Size"),
+    ("slnt", "Slant"),
+    ("wdth", "Width"),
+    ("wght", "Weight"),
+];
+
+fn opentype_fvar_registered_axis_tags(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let mut v = Vec::new();
+    for axis in &fvar.axes {
+        let tag = axis.tag.clone();
+        let lower = tag.to_lowercase();
+        let loc = format!("fvar.axes.{tag}");
+        if let Some((_, registered_name)) =
+            REGISTERED_AXIS_TAGS.iter().find(|(t, _)| *t == lower)
+        {
+            if tag != lower {
+                v.push(err(
+                    "opentype/fvar/registered_axis_tags",
+                    format!(
+                        "The registered axis tag \"{tag}\" is invalid because it is not in lowercase."
+                    ),
+                    &loc,
+                ));
+            }
+            match name.as_ref().and_then(|n| best_name(n, axis.name_id)) {
+                None => v.push(err(
+                    "opentype/fvar/registered_axis_tags",
+                    format!(
+                        "The axis tag \"{tag}\" name ID \"{}\" is missing in the name table.",
+                        axis.name_id
+                    ),
+                    &loc,
+                )),
+                Some(axis_name) if axis_name != *registered_name => v.push(warn(
+                    "opentype/fvar/registered_axis_tags",
+                    format!(
+                        "The registered axis tag \"{tag}\" has an invalid name \"{axis_name}\". Expected name is \"{registered_name}\"."
+                    ),
+                    &loc,
+                )),
+                _ => {}
+            }
+        } else if tag != tag.to_uppercase() {
+            v.push(err(
+                "opentype/fvar/registered_axis_tags",
+                format!(
+                    "The unregistered axis tag \"{tag}\" is invalid because it is not in uppercase."
+                ),
+                &loc,
+            ));
+        } else {
+            v.push(info(
+                "opentype/fvar/registered_axis_tags",
+                format!("This variable font uses an unregistered axis tag \"{tag}\"."),
+                &loc,
+            ));
+        }
+    }
+    Ok(v)
+}
+
+// ── opentype/caret_slope ───────────────────────────────────────────────────
+
+fn opentype_caret_slope(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let post = need(font.post(), "italic_angle")?;
+    let head = need(font.head(), "units_per_em")?;
+    let hhea = need(font.hhea(), "caret_slope_run")?;
+    let post_italic_angle = f64::from(post.italic_angle_raw) / 65536.0;
+    let upem = head.units_per_em;
+    let run = hhea.caret_slope_run;
+    let rise = hhea.caret_slope_rise;
+    if rise == 0 {
+        return Ok(vec![err(
+            "opentype/caret_slope",
+            "caretSlopeRise must not be zero. Set it to 1 for upright fonts.",
+            "hhea.caretSlopeRise",
+        )]);
+    }
+    let hhea_angle =
+        (-f64::from(run) / f64::from(rise)).atan() * 180.0 / std::f64::consts::PI;
+    let expected_run = (-(post_italic_angle * std::f64::consts::PI / 180.0).tan()
+        * f64::from(upem))
+    .round() as i64;
+    let expected_rise: i64 = if expected_run == 0 {
+        1
+    } else {
+        i64::from(upem)
+    };
+    if (post_italic_angle - hhea_angle).abs() <= 0.1 {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "opentype/caret_slope",
+        format!(
+            "hhea.caretSlopeRise and hhea.caretSlopeRun do not match with post.italicAngle.\nGot caretSlopeRise: {rise}, caretSlopeRun: {run}, expected caretSlopeRise: {expected_rise}, caretSlopeRun: {expected_run}"
+        ),
+        "hhea.caretSlopeRise",
+    )])
+}
+
+// ── opentype/xavgcharwidth ─────────────────────────────────────────────────
+
+const AVG_CHAR_WEIGHTS: [(char, u32); 27] = [
+    ('a', 64),
+    ('b', 14),
+    ('c', 27),
+    ('d', 35),
+    ('e', 100),
+    ('f', 20),
+    ('g', 14),
+    ('h', 42),
+    ('i', 63),
+    ('j', 3),
+    ('k', 6),
+    ('l', 35),
+    ('m', 20),
+    ('n', 56),
+    ('o', 56),
+    ('p', 17),
+    ('q', 4),
+    ('r', 49),
+    ('s', 56),
+    ('t', 71),
+    ('u', 31),
+    ('v', 10),
+    ('w', 18),
+    ('x', 3),
+    ('y', 18),
+    ('z', 2),
+    (' ', 166),
+];
+
+fn opentype_xavgcharwidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let os2 = font.os2().map_err(check_error)?;
+    let hmtx_present = font.has_table("hmtx");
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let os2 = os2.ok_or_else(|| nil_method("version"))?;
+    if !hmtx_present {
+        return Err(nil_method("parsed?"));
+    }
+    let hhea = hhea.ok_or_else(|| nil_method("number_of_h_metrics"))?;
+    let maxp = maxp.ok_or_else(|| nil_method("num_glyphs"))?;
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let (rule, expected): (&str, i64) = if os2.version >= 3 {
+        let mut sum: i64 = 0;
+        let mut count: i64 = 0;
+        for metric in &hmtx.h_metrics {
+            let width = i64::from(metric.advance_width);
+            if width > 0 {
+                sum += width;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err(CheckError::new(
+                "RuntimeError",
+                "No non-zero width glyphs in font for average character width calculation",
+            ));
+        }
+        (
+            "the average of the widths of all glyphs in the font",
+            sum / count,
+        )
+    } else {
+        let cmap = need(font.cmap(), "unicode_mappings")?;
+        let map: HashMap<u32, u32> = cmap.mappings().into_iter().collect();
+        let mut ids = Vec::new();
+        for (c, _) in AVG_CHAR_WEIGHTS {
+            match map.get(&(c as u32)) {
+                Some(&gid) => ids.push(gid),
+                None => {
+                    return Err(CheckError::new(
+                        "RuntimeError",
+                        "Missing glyph in font for average character width calculation",
+                    ))
+                }
+            }
+        }
+        let mut sum: i64 = 0;
+        for (i, (_, weight)) in AVG_CHAR_WEIGHTS.iter().enumerate() {
+            let advance = hmtx
+                .advance_width(ids[i])
+                .map(i64::from)
+                .unwrap_or(0);
+            sum += advance * i64::from(*weight);
+        }
+        (
+            "the weighted average of the widths of the latin lowercase glyphs in the font",
+            sum / 1000,
+        )
+    };
+    let actual = i64::from(os2.x_avg_char_width);
+    let difference = (expected - actual).abs();
+    if difference == 0 {
+        return Ok(vec![]);
+    }
+    let common = format!(
+        "OS/2 xAvgCharWidth is {actual} but it should be {expected} which corresponds to {rule}."
+    );
+    if difference <= 10 {
+        Ok(vec![info(
+            "opentype/xavgcharwidth",
+            format!(
+                "{common} These are similar values, which may be a symptom of the slightly different calculation of the xAvgCharWidth value in font editors. There's further discussion on this at https://github.com/fonttools/fontbakery/issues/1622"
+            ),
+            "OS/2.xAvgCharWidth",
+        )])
+    } else {
+        Ok(vec![warn(
+            "opentype/xavgcharwidth",
+            format!(
+                "{common} This may indicate a problem with the font editor or the font compiler."
+            ),
+            "OS/2.xAvgCharWidth",
+        )])
+    }
 }
