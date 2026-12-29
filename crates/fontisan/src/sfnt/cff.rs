@@ -29,6 +29,13 @@ impl CffNumber {
             Self::Real(r) => r,
         }
     }
+    fn from_f64(v: f64) -> Self {
+        if v.is_finite() && v.fract() == 0.0 && v >= i64::MIN as f64 && v < i64::MAX as f64 {
+            Self::Int(v as i64)
+        } else {
+            Self::Real(v)
+        }
+    }
 }
 
 /// One operator's operand stack: a scalar (one operand) or an array
@@ -47,6 +54,26 @@ impl CffDict {
     /// Hash semantics: the last assignment of an operator wins.
     pub fn get(&self, op: u16) -> Option<&CffValue> {
         self.0.iter().rev().find(|(o, _)| *o == op).map(|(_, v)| v)
+    }
+
+    /// Build a DICT from CFF2 parser `(operator, operands)` pairs, mapping
+    /// integral operators back to the CFF1/CFF2 escape encoding (12xx).
+    pub(crate) fn from_cff2_ops(ops: Vec<(u32, Vec<f64>)>) -> Self {
+        let converted = ops
+            .into_iter()
+            .filter_map(|(op, operands)| {
+                let op = u16::try_from(op).ok()?;
+                let numbers: Vec<CffNumber> =
+                    operands.into_iter().map(CffNumber::from_f64).collect();
+                let value = if numbers.len() == 1 {
+                    CffValue::Scalar(numbers[0])
+                } else {
+                    CffValue::Array(numbers)
+                };
+                Some((op, value))
+            })
+            .collect();
+        Self(converted)
     }
 }
 

@@ -4,8 +4,7 @@
 //! A glyph's "outline" here is its raw byte range, not a drawn path: the glyf
 //! slice located through loca, or the CharStrings INDEX entry. The selection
 //! order, the edge cases and the error classes follow `Fontisan::Reference`
-//! (`outline_data`), including the spec-based CFF2 walk the goldens use in place
-//! of Ruby's broken `Tables::Cff2` (TRIAGE: CFF2-PARSER).
+//! (`outline_data`), matching the glyf, CFF and CFF2 walks the facade uses.
 mod cff;
 mod cff2;
 mod charstring;
@@ -29,14 +28,11 @@ pub fn outline_hashes(input: &[u8], index: usize) -> Result<Json, ConvertError> 
     let font = Font::load(input, index, super::Options::default())
         .map_err(crate::t1::read_surface_if_type1)
         .map_err(surface)?;
-    // The facade never serves CFF2 here: Ruby's `raw_table` cannot fetch the
-    // CFF2 table, so `outline_data` falls through to nil without walking it
-    // — even a malformed CFF2 (the fuzz corpus's huge-count case) hashes as
-    // nil, because the raise only fires where raw_table works (the read docs
-    // keep the spec-based CFF2 walk for the goldens, TRIAGE: CFF2-PARSER).
-    // This op matches the facade: walk only where Ruby walks.
+    // Ruby's `outline_data` walks glyf, CFF or CFF2, in that order; walk
+    // the same set so lazy loading and malformed CFF2 match the facade.
     let walks = (font.raw_table_data("glyf").is_some() && font.raw_table_data("loca").is_some())
-        || font.raw_table_data("CFF ").is_some();
+        || font.raw_table_data("CFF ").is_some()
+        || font.raw_table_data("CFF2").is_some();
     let Some(outlines) = walks
         .then(|| font.outlines())
         .transpose()
@@ -93,13 +89,13 @@ impl Outlines<'_> {
     }
 
     /// Decodes one glyph's outline points in font units: glyf contours of
-    /// on/off-curve points with composites resolved, or CFF Type 2 charstrings
-    /// interpreted into cubic contours. A glyph id out of range and a
-    /// malformed glyph are `CorruptedTableError`s; CFF2 refuses typed.
+    /// on/off-curve points with composites resolved, or CFF/CFF2 Type 2
+    /// charstrings interpreted into cubic contours. A glyph id out of range
+    /// and a malformed glyph are `CorruptedTableError`s.
     pub fn decode_points(&self, glyph_id: usize) -> Result<Option<GlyphOutline>, Error> {
         match self.kind {
             OutlineKind::Glyf => points::decode_glyph(&self.glyphs, glyph_id, 0),
-            OutlineKind::Cff => {
+            OutlineKind::Cff | OutlineKind::Cff2 => {
                 let state = self
                     .cff
                     .as_ref()
@@ -107,15 +103,8 @@ impl Outlines<'_> {
                 let bytes = self.glyphs.get(glyph_id).ok_or_else(|| {
                     Error::new(ErrorClass::CorruptedTable, "glyph id is out of range")
                 })?;
-                charstring::decode_glyph(bytes, state)
+                charstring::decode_glyph(bytes, state, glyph_id)
             }
-            kind => Err(Error::new(
-                ErrorClass::Unsupported,
-                format!(
-                    "{} outline points are not decoded (byte ranges only)",
-                    kind.as_str()
-                ),
-            )),
         }
     }
 
@@ -551,10 +540,11 @@ impl Font<'_> {
             }));
         }
         if let Some(data) = self.raw_table_data("CFF2") {
+            let (glyphs, state) = cff2::parse_all(data)?;
             return Ok(Some(Outlines {
                 kind: OutlineKind::Cff2,
-                glyphs: cff2::glyphs(data)?,
-                cff: None,
+                glyphs,
+                cff: Some(state),
             }));
         }
         Ok(None)
@@ -609,6 +599,29 @@ impl Font<'_> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// The audit's `ot_cff` view of `font.table("CFF2")`: the CharStrings
+    /// INDEX count, or `Ok(None)` when the table is absent/unreadable. A
+    /// malformed table is the `Err` Ruby's `Tables::Cff2.read` raises.
+    pub fn cff2_charstring_count(&self) -> Result<Option<usize>, Error> {
+        let Some(Some(data)) = self.available("CFF2")? else {
+            return Ok(None);
+        };
+        cff2::glyphs(data).map(|g| Some(g.len()))
+    }
+
+    /// `font.table("CFF2").private_dict(font_index)`: the first Font DICT's
+    /// Private DICT operators, or `Ok(None)` when absent. A malformed table
+    /// is the `Err` Ruby's `font.table("CFF2")` raises.
+    pub fn cff2_private_dict(
+        &self,
+        font_index: usize,
+    ) -> Result<Option<super::cff::CffDict>, Error> {
+        let Some(Some(data)) = self.available("CFF2")? else {
+            return Ok(None);
+        };
+        Ok(cff2::private_dict(data, font_index)?.map(super::cff::CffDict::from_cff2_ops))
     }
 }
 

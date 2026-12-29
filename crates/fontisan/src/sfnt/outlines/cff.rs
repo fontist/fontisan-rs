@@ -136,8 +136,15 @@ fn dict_ops(dict: &[u8]) -> Result<Vec<(u32, Vec<i64>)>, Error> {
     Ok(found)
 }
 
+/// One Font DICT's Private DICT bytes and local Subr INDEX entries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FontSource<'a> {
+    pub private: Option<&'a [u8]>,
+    pub subrs: Vec<&'a [u8]>,
+}
+
 /// Everything Type 2 interpretation needs beyond the charstring bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CffState<'a> {
     /// The Global Subr INDEX entries, in order.
     pub gsubrs: Vec<&'a [u8]>,
@@ -145,6 +152,143 @@ pub struct CffState<'a> {
     pub private: Option<&'a [u8]>,
     /// The Private DICT's local Subr INDEX entries, in order.
     pub subrs: Vec<&'a [u8]>,
+    /// Per-Font DICT sources (CID-keyed CFF and CFF2 FDArray).
+    pub(crate) font_sources: Vec<FontSource<'a>>,
+    /// FD index per glyph (empty: every glyph uses Font DICT 0).
+    pub(crate) fd_select: Vec<u16>,
+    /// CFF2 charstring semantics (vsindex/blend operators).
+    pub(crate) cff2: bool,
+    /// CFF2 VariationStore (region list and region indexes).
+    pub(crate) var_store: Option<super::cff2::VarStore>,
+}
+
+impl<'a> CffState<'a> {
+    /// The Private DICT and local Subr INDEX applying to `glyph_id`.
+    pub(crate) fn source_for(&'a self, glyph_id: usize) -> (Option<&'a [u8]>, &'a [&'a [u8]]) {
+        if !self.font_sources.is_empty() {
+            let fd = self.fd_select.get(glyph_id).copied().unwrap_or(0) as usize;
+            return match self.font_sources.get(fd) {
+                Some(source) => (source.private, &source.subrs),
+                None => (None, &[]),
+            };
+        }
+        (self.private, &self.subrs)
+    }
+}
+
+/// Parses the Private DICT at `(off, len)` and the local Subr INDEX it names.
+fn private_source<'a>(data: &'a [u8], off: i64, len: i64) -> Result<FontSource<'a>, Error> {
+    let start = usize::try_from(off)
+        .map_err(|_| corrupted("Failed to parse Private DICT: negative seek"))?;
+    let size = usize::try_from(len)
+        .map_err(|_| corrupted("Failed to parse Private DICT: negative length"))?;
+    let bytes = take(data, start, size)?;
+    let ops = dict_ops(bytes)?;
+    let mut source = FontSource {
+        private: Some(bytes),
+        subrs: Vec::new(),
+    };
+    if let Some((_, subrs)) = ops.iter().find(|(op, _)| *op == 19) {
+        let Some(subrs) = subrs.last().copied() else {
+            return Err(corrupted("Private DICT Subrs has no offset"));
+        };
+        let at = start
+            + usize::try_from(subrs)
+                .map_err(|_| corrupted("Failed to parse local Subrs INDEX: negative offset"))?;
+        let ix = index(data, at)
+            .map_err(|e| corrupted(format!("Failed to parse local Subrs INDEX: {}", e.message)))?;
+        source.subrs = ix.items.iter().map(|&(s, e)| &data[s..e]).collect();
+    }
+    Ok(source)
+}
+
+fn dict_private(ops: &[(u32, Vec<i64>)]) -> Option<(i64, i64)> {
+    // The Private operator carries [length, offset] (TN 5177 5.15): the
+    // second operand is the offset the Subrs offset reads against.
+    ops.iter()
+        .find(|(op, _)| *op == 18)
+        .and_then(|(_, operands)| match operands.as_slice() {
+            [length, offset] => Some((*offset, *length)),
+            [only] => Some((*only, *only)),
+            _ => None,
+        })
+}
+
+fn dict_operand(ops: &[(u32, Vec<i64>)], op: u32) -> Option<i64> {
+    ops.iter()
+        .find(|(candidate, _)| *candidate == op)
+        .and_then(|(_, operands)| operands.last().copied())
+}
+
+fn be16(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+pub(super) fn fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> Result<Vec<u16>, Error> {
+    let slice = |pos: usize, n: usize| -> Result<&[u8], Error> {
+        pos.checked_add(n)
+            .and_then(|end| data.get(pos..end))
+            .ok_or_else(|| corrupted("Unexpected end of FDSelect"))
+    };
+    let format = *data
+        .get(offset)
+        .ok_or_else(|| corrupted("Unexpected end of FDSelect"))?;
+    match format {
+        0 => Ok(slice(offset + 1, num_glyphs)?
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect()),
+        3 => {
+            let mut pos = offset + 1;
+            let count = usize::from(be16(slice(pos, 2)?));
+            pos += 2;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bytes = slice(pos, 3)?;
+                ranges.push((usize::from(be16(bytes)), u16::from(bytes[2])));
+                pos += 3;
+            }
+            let sentinel = usize::from(be16(slice(pos, 2)?));
+            Ok(expand_ranges(num_glyphs, &ranges, sentinel))
+        }
+        4 => {
+            let mut pos = offset + 1;
+            let count = u32::from_be_bytes(slice(pos, 4)?.try_into().unwrap()) as usize;
+            pos += 4;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bytes = slice(pos, 6)?;
+                ranges.push((
+                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
+                    be16(&bytes[4..6]),
+                ));
+                pos += 6;
+            }
+            let bytes = slice(pos, 4)?;
+            let sentinel = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            Ok(expand_ranges(num_glyphs, &ranges, sentinel))
+        }
+        other => Err(corrupted(format!("Invalid FDSelect format: {other}"))),
+    }
+}
+
+fn expand_ranges(num_glyphs: usize, ranges: &[(usize, u16)], sentinel: usize) -> Vec<u16> {
+    let mut out = vec![0u16; num_glyphs];
+    for (i, &(first, fd)) in ranges.iter().enumerate() {
+        if first >= num_glyphs {
+            continue;
+        }
+        let limit = if i + 1 < ranges.len() {
+            ranges[i + 1].0
+        } else {
+            sentinel
+        };
+        let stop = limit.min(num_glyphs);
+        if stop > first {
+            out[first..stop].fill(fd);
+        }
+    }
+    out
 }
 
 /// Walks the whole CFF: the charstrings plus the Type 2 interpretation state.
@@ -174,53 +318,21 @@ pub(crate) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
     // Ruby parses every Top DICT eagerly; any bad operand fails the whole table.
     let mut cs = None;
     let mut private = None;
+    let mut fd_array = None;
+    let mut fd_select_offset = None;
     for (n, &(s, e)) in tops.items.iter().enumerate() {
         let ops = dict_ops(&data[s..e])?;
-        let charstrings = ops
-            .iter()
-            .find(|(op, _)| *op == 17)
-            .and_then(|(_, operands)| operands.last().copied());
-        // The Private operator carries [length, offset] (TN 5177 5.15): the
-        // second operand is the offset the Subrs offset reads against.
-        let privates =
-            ops.iter()
-                .find(|(op, _)| *op == 18)
-                .and_then(|(_, operands)| match operands.as_slice() {
-                    [length, offset] => Some((*offset, *length)),
-                    [only] => Some((*only, *only)),
-                    _ => None,
-                });
         if n == 0 {
-            cs = charstrings;
-            private = privates;
+            cs = dict_operand(&ops, 17);
+            private = dict_private(&ops);
+            fd_array = dict_operand(&ops, 1236);
+            fd_select_offset = dict_operand(&ops, 1237);
         }
     }
     let mut state = CffState {
         gsubrs: gsubrs.items.iter().map(|&(s, e)| &data[s..e]).collect(),
-        private: None,
-        subrs: Vec::new(),
+        ..CffState::default()
     };
-    if let Some((off, len)) = private {
-        let start = usize::try_from(off)
-            .map_err(|_| corrupted("Failed to parse Private DICT: negative seek"))?;
-        let size = usize::try_from(len)
-            .map_err(|_| corrupted("Failed to parse Private DICT: negative length"))?;
-        let bytes = take(data, start, size)?;
-        let ops = dict_ops(bytes)?;
-        state.private = Some(bytes);
-        if let Some((_, subrs)) = ops.iter().find(|(op, _)| *op == 19) {
-            let Some(subrs) = subrs.last().copied() else {
-                return Err(corrupted("Private DICT Subrs has no offset"));
-            };
-            let at = start
-                + usize::try_from(subrs)
-                    .map_err(|_| corrupted("Failed to parse local Subrs INDEX: negative offset"))?;
-            let ix = index(data, at).map_err(|e| {
-                corrupted(format!("Failed to parse local Subrs INDEX: {}", e.message))
-            })?;
-            state.subrs = ix.items.iter().map(|&(s, e)| &data[s..e]).collect();
-        }
-    }
     let Some(off) = cs else {
         return Ok((Vec::new(), state));
     };
@@ -228,7 +340,32 @@ pub(crate) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
     let off = usize::try_from(off)
         .map_err(|_| corrupted("Failed to parse CharStrings INDEX: negative seek"))?;
     let ix = index(data, off).map_err(wrap)?;
-    Ok((ix.items.iter().map(|&(s, e)| &data[s..e]).collect(), state))
+    let glyphs: Vec<&[u8]> = ix.items.iter().map(|&(s, e)| &data[s..e]).collect();
+
+    if let Some(fd_offset) = fd_array {
+        let fd_offset = usize::try_from(fd_offset)
+            .map_err(|_| corrupted("Failed to parse FDArray: negative seek"))?;
+        let fd_index = index(data, fd_offset)
+            .map_err(|e| corrupted(format!("Failed to parse FDArray: {}", e.message)))?;
+        for &(s, e) in &fd_index.items {
+            let ops = dict_ops(&data[s..e])?;
+            let source = match dict_private(&ops) {
+                Some((off, len)) => private_source(data, off, len)?,
+                None => FontSource::default(),
+            };
+            state.font_sources.push(source);
+        }
+    } else if let Some((off, len)) = private {
+        let source = private_source(data, off, len)?;
+        state.private = source.private;
+        state.subrs = source.subrs;
+    }
+    if let Some(select_offset) = fd_select_offset {
+        let select_offset = usize::try_from(select_offset)
+            .map_err(|_| corrupted("Failed to parse FDSelect: negative seek"))?;
+        state.fd_select = fd_select(data, select_offset, glyphs.len())?;
+    }
+    Ok((glyphs, state))
 }
 
 /// Ruby's CFF-facing message: every walk failure names the table.
