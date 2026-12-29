@@ -210,7 +210,7 @@ pub(super) fn closure(
 ) -> Result<BTreeSet<u32>, SubsetError> {
     let mut result: BTreeSet<u32> = BTreeSet::from([0]);
     result.extend(glyph_ids.iter().copied().filter(|g| *g < num_glyphs));
-    if find(tables, "CFF ").is_some() {
+    if find(tables, "CFF ").is_some() || find(tables, "CFF2").is_some() {
         return Ok(result);
     }
     let Some(glyf) = find(tables, "glyf") else {
