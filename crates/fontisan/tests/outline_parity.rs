@@ -417,9 +417,9 @@ fn cff2_charstrings_use_the_uint32_count_and_truncation_is_reported() {
     );
     let f = sfnt(0x4F54544F, &[(b"CFF2", data[..data.len() - 1].to_vec())]);
     let e = Font::from_bytes(&f).unwrap().outlines().unwrap_err();
-    assert_eq!(e.class, ErrorClass::Truncated);
+    assert_eq!(e.class, ErrorClass::CorruptedTable);
     let f = sfnt(0x4F54544F, &[(b"CFF2", data[..3].to_vec())]);
-    assert_eq!(summary_of(&f).error, Some(ErrorClass::Truncated));
+    assert_eq!(summary_of(&f).error, Some(ErrorClass::CorruptedTable));
 }
 
 #[test]

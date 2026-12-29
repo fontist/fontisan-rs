@@ -12,15 +12,16 @@ fn corrupted(msg: impl Into<String>) -> Error {
     Error::new(ErrorClass::CorruptedTable, msg)
 }
 
-fn truncated(msg: impl Into<String>) -> Error {
-    Error::new(ErrorClass::Truncated, msg)
+fn store_slice(store: &[u8], pos: usize, len: usize) -> Result<&[u8], Error> {
+    pos.checked_add(len)
+        .and_then(|end| store.get(pos..end))
+        .ok_or_else(|| corrupted("Unexpected end of CFF2 variation store"))
 }
 
-fn slice(data: &[u8], offset: usize, length: usize) -> Result<&[u8], Error> {
-    offset
-        .checked_add(length)
-        .and_then(|end| data.get(offset..end))
-        .ok_or_else(|| truncated(format!("{length} bytes at {offset} past {}", data.len())))
+fn dict_bytes(data: &[u8], pos: usize, len: usize) -> Result<&[u8], Error> {
+    pos.checked_add(len)
+        .and_then(|end| data.get(pos..end))
+        .ok_or_else(|| corrupted("Unexpected end of DICT"))
 }
 
 fn be16(b: &[u8]) -> u16 {
@@ -43,22 +44,29 @@ struct Index {
 }
 
 fn index(data: &[u8], start: usize) -> Result<Index, Error> {
-    let count = be32(slice(data, start, 4)?) as usize;
+    let eof = || corrupted(format!("unexpected EOF in CFF2 INDEX at offset {start}"));
+    let count_bytes = start
+        .checked_add(4)
+        .and_then(|end| data.get(start..end))
+        .ok_or_else(eof)?;
+    let count = be32(count_bytes) as usize;
     if count == 0 {
         return Ok(Index {
             items: Vec::new(),
             end: start + 4,
         });
     }
-    let off_size = usize::from(slice(data, start + 4, 1)?[0]);
+    let off_size = usize::from(*data.get(start + 4).ok_or_else(eof)?);
     if !(1..=4).contains(&off_size) {
-        return Err(truncated(format!("invalid CFF2 offSize: {off_size}")));
+        return Err(corrupted(format!("invalid CFF2 offSize: {off_size}")));
     }
-    let offsets_len = (count + 1)
-        .checked_mul(off_size)
-        .ok_or_else(|| truncated("CFF2 INDEX offsets overflow"))?;
     let offsets_start = start + 5;
-    let offsets = slice(data, offsets_start, offsets_len)?;
+    let offsets_len = count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(off_size))
+        .ok_or_else(eof)?;
+    let data_start = offsets_start.checked_add(offsets_len).ok_or_else(eof)?;
+    let offsets = data.get(offsets_start..data_start).ok_or_else(eof)?;
     let read_at = |i: usize| -> usize {
         offsets[i * off_size..(i + 1) * off_size]
             .iter()
@@ -70,19 +78,20 @@ fn index(data: &[u8], start: usize) -> Result<Index, Error> {
             "CFF2 INDEX first offset must be 1, got {first}"
         )));
     }
-    let data_start = offsets_start + offsets_len;
+    for i in 0..count {
+        if read_at(i + 1) < read_at(i) {
+            return Err(corrupted("CFF2 INDEX offsets not ascending"));
+        }
+    }
     let last = read_at(count);
-    let data_size = last
-        .checked_sub(1)
-        .ok_or_else(|| corrupted("CFF2 INDEX last offset is zero"))?;
-    slice(data, data_start, data_size)?;
+    let data_size = last.checked_sub(1).ok_or_else(eof)?;
+    if data_size > data.len().saturating_sub(data_start) {
+        return Err(eof());
+    }
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
         let a = read_at(i);
         let b = read_at(i + 1);
-        if b < a || a == 0 {
-            return Err(corrupted("CFF2 INDEX offsets not ascending"));
-        }
         items.push((data_start + a - 1, data_start + b - 1));
     }
     Ok(Index {
@@ -108,23 +117,31 @@ struct RegionAxis {
 
 impl VarStore {
     fn read(data: &[u8], offset: usize) -> Result<Self, Error> {
-        let length = usize::from(be16(slice(data, offset, 2)?));
-        let store = slice(data, offset + 2, length)?;
+        let length_bytes = offset
+            .checked_add(2)
+            .and_then(|end| data.get(offset..end))
+            .ok_or_else(|| corrupted(format!("Invalid CFF2 variation store offset: {offset}")))?;
+        let length = usize::from(be16(length_bytes));
+        let store_start = offset + 2;
+        let store = store_start
+            .checked_add(length)
+            .and_then(|end| data.get(store_start..end))
+            .ok_or_else(|| corrupted("CFF2 variation store runs past the table"))?;
         Self::parse(store)
     }
 
     fn parse(store: &[u8]) -> Result<Self, Error> {
-        let format = be16(slice(store, 0, 2)?);
+        let format = be16(store_slice(store, 0, 2)?);
         if format != 1 {
             return Err(corrupted(format!(
                 "Invalid CFF2 variation store format: {format}"
             )));
         }
-        let region_list_offset = be32(slice(store, 2, 4)?) as usize;
-        let data_count = usize::from(be16(slice(store, 6, 2)?));
+        let region_list_offset = be32(store_slice(store, 2, 4)?) as usize;
+        let data_count = usize::from(be16(store_slice(store, 6, 2)?));
         let mut data_offsets = Vec::with_capacity(data_count);
         for i in 0..data_count {
-            data_offsets.push(be32(slice(store, 8 + i * 4, 4)?) as usize);
+            data_offsets.push(be32(store_slice(store, 8 + i * 4, 4)?) as usize);
         }
         let regions = Self::parse_region_list(store, region_list_offset)?;
         let mut item_region_indices = Vec::with_capacity(data_count);
@@ -138,14 +155,14 @@ impl VarStore {
     }
 
     fn parse_region_list(store: &[u8], base: usize) -> Result<Vec<Vec<RegionAxis>>, Error> {
-        let axis_count = usize::from(be16(slice(store, base, 2)?));
-        let region_count = usize::from(be16(slice(store, base + 2, 2)?));
+        let axis_count = usize::from(be16(store_slice(store, base, 2)?));
+        let region_count = usize::from(be16(store_slice(store, base + 2, 2)?));
         let mut regions = Vec::with_capacity(region_count);
         let mut pos = base + 4;
         for _ in 0..region_count {
             let mut axes = Vec::with_capacity(axis_count);
             for _ in 0..axis_count {
-                let b = slice(store, pos, 6)?;
+                let b = store_slice(store, pos, 6)?;
                 axes.push(RegionAxis {
                     start: f64::from(be_i16(&b[0..2])) / 16384.0,
                     peak: f64::from(be_i16(&b[2..4])) / 16384.0,
@@ -159,9 +176,9 @@ impl VarStore {
     }
 
     fn parse_item_data(store: &[u8], base: usize) -> Result<Vec<u16>, Error> {
-        let header = slice(store, base, 6)?;
+        let header = store_slice(store, base, 6)?;
         let region_index_count = usize::from(be16(&header[4..6]));
-        let bytes = slice(store, base + 6, region_index_count * 2)?;
+        let bytes = store_slice(store, base + 6, region_index_count * 2)?;
         Ok((0..region_index_count)
             .map(|i| be16(&bytes[i * 2..i * 2 + 2]))
             .collect())
@@ -225,15 +242,15 @@ impl VarStore {
 fn dict_number(data: &[u8], pos: usize) -> Result<(f64, usize), Error> {
     let lead = *data
         .get(pos)
-        .ok_or_else(|| truncated("Unexpected end of DICT"))?;
+        .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
     let mut p = pos + 1;
     match lead {
         28 => {
-            let b = slice(data, p, 2)?;
+            let b = dict_bytes(data, p, 2)?;
             Ok((f64::from(i16::from_be_bytes([b[0], b[1]])), p + 2))
         }
         29 => {
-            let b = slice(data, p, 4)?;
+            let b = dict_bytes(data, p, 4)?;
             Ok((
                 f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])),
                 p + 4,
@@ -244,7 +261,7 @@ fn dict_number(data: &[u8], pos: usize) -> Result<(f64, usize), Error> {
             loop {
                 let byte = *data
                     .get(p)
-                    .ok_or_else(|| truncated("Unexpected end of DICT"))?;
+                    .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
                 p += 1;
                 let high = byte >> 4;
                 let low = byte & 0x0F;
@@ -274,7 +291,7 @@ fn dict_number(data: &[u8], pos: usize) -> Result<(f64, usize), Error> {
         247..=250 => {
             let b = *data
                 .get(p)
-                .ok_or_else(|| truncated("Unexpected end of DICT"))?;
+                .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
             Ok((
                 (f64::from(lead) - 247.0) * 256.0 + f64::from(b) + 108.0,
                 p + 1,
@@ -283,7 +300,7 @@ fn dict_number(data: &[u8], pos: usize) -> Result<(f64, usize), Error> {
         251..=254 => {
             let b = *data
                 .get(p)
-                .ok_or_else(|| truncated("Unexpected end of DICT"))?;
+                .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
             Ok((
                 -(f64::from(lead) - 251.0) * 256.0 - f64::from(b) - 108.0,
                 p + 1,
@@ -351,7 +368,7 @@ fn parse_dict(data: &[u8], var_store: Option<&VarStore>) -> Result<Cff2Dict, Err
             let op = if lead == 12 {
                 let second = *data
                     .get(pos)
-                    .ok_or_else(|| truncated("Unexpected end of DICT"))?;
+                    .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
                 pos += 1;
                 1200 + u32::from(second)
             } else {
@@ -398,7 +415,16 @@ fn private_range(ops: &[(u32, Vec<f64>)]) -> Option<(usize, usize)> {
 
 /// Walks the CFF2 table: the CharStrings INDEX plus per-glyph Type 2 state.
 pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error> {
-    let header = slice(data, 0, 5)?;
+    if data.is_empty() {
+        return Err(corrupted("Failed to parse CFF2 table: empty data"));
+    }
+    if data.len() < 5 {
+        return Err(corrupted(format!(
+            "Failed to parse CFF2 header: need 5 bytes, got {}",
+            data.len()
+        )));
+    }
+    let header = &data[..5];
     let (major, minor, header_size, top_len) = (
         header[0],
         header[1],
@@ -413,8 +439,13 @@ pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
             "Invalid CFF2 header size: {header_size}"
         )));
     }
-    let top_bytes = slice(data, header_size, top_len)?;
-    let top_ops = parse_dict(top_bytes, None)?;
+    let top_end = header_size
+        .checked_add(top_len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| corrupted("CFF2 Top DICT runs past the table"))?;
+    let top_bytes = &data[header_size..top_end];
+    let top_ops = parse_dict(top_bytes, None)
+        .map_err(|e| corrupted(format!("Failed to parse CFF2 Top DICT: {}", e.message)))?;
     let charstrings_offset = operand(&top_ops, 17).and_then(|v| v.last().copied());
     let vstore_offset = operand(&top_ops, 24).and_then(|v| v.last().copied());
     let fd_array_offset = operand(&top_ops, 1236).and_then(|v| v.last().copied());
@@ -423,9 +454,18 @@ pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
     let gsubrs = index(data, header_size + top_len)?;
     let var_store = match vstore_offset {
         Some(offset) => {
-            let offset = usize::try_from(offset as i64)
-                .map_err(|_| corrupted("Invalid CFF2 variation store offset"))?;
-            Some(VarStore::read(data, offset)?)
+            let raw = offset as i64;
+            let offset = usize::try_from(raw).map_err(|_| {
+                corrupted(format!(
+                    "Failed to parse CFF2 variation store: Invalid CFF2 variation store offset: {raw}"
+                ))
+            })?;
+            Some(VarStore::read(data, offset).map_err(|e| {
+                corrupted(format!(
+                    "Failed to parse CFF2 variation store: {}",
+                    e.message
+                ))
+            })?)
         }
         None => None,
     };
@@ -435,10 +475,7 @@ pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
             let offset = usize::try_from(offset as i64)
                 .map_err(|_| corrupted("Failed to parse CharStrings INDEX: negative seek"))?;
             let ix = index(data, offset).map_err(|e| {
-                Error::new(
-                    e.class,
-                    format!("Failed to parse CharStrings INDEX: {}", e.message),
-                )
+                corrupted(format!("Failed to parse CharStrings INDEX: {}", e.message))
             })?;
             ix.items.iter().map(|&(s, e)| &data[s..e]).collect()
         }
@@ -458,10 +495,17 @@ pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
         let fd_index = index(data, offset)
             .map_err(|e| corrupted(format!("Failed to parse FDArray: {}", e.message)))?;
         for &(s, e) in &fd_index.items {
-            let ops = parse_dict(&data[s..e], state.var_store.as_ref())?;
+            let ops = parse_dict(&data[s..e], state.var_store.as_ref())
+                .map_err(|e| corrupted(format!("Failed to parse FDArray: {}", e.message)))?;
             let source = match private_range(&ops) {
                 Some((private_offset, size)) => {
-                    let bytes = slice(data, private_offset, size)?;
+                    let Some(bytes) = private_offset
+                        .checked_add(size)
+                        .and_then(|end| data.get(private_offset..end))
+                    else {
+                        state.font_sources.push(FontSource::default());
+                        continue;
+                    };
                     let private_ops = parse_dict(bytes, state.var_store.as_ref())?;
                     let mut source = FontSource {
                         private: Some(bytes),
@@ -488,7 +532,8 @@ pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error
     if let Some(offset) = fd_select_offset {
         let offset = usize::try_from(offset as i64)
             .map_err(|_| corrupted("Failed to parse FDSelect: negative seek"))?;
-        state.fd_select = super::cff::fd_select(data, offset, glyphs.len())?;
+        state.fd_select = super::cff::fd_select(data, offset, glyphs.len())
+            .map_err(|e| corrupted(format!("Failed to parse FDSelect: {}", e.message)))?;
     }
 
     Ok((glyphs, state))
@@ -539,6 +584,30 @@ mod tests {
         d.extend_from_slice(&u32::MAX.to_be_bytes()); // count
         d.push(0); // offSize 0
         d.extend_from_slice(&[0; 8]);
-        assert_eq!(glyphs(&d).unwrap_err().class, ErrorClass::Truncated);
+        let error = glyphs(&d).unwrap_err();
+        assert_eq!(error.class, ErrorClass::CorruptedTable);
+        assert_eq!(error.message, "invalid CFF2 offSize: 0");
+    }
+
+    /// Header and Top DICT bounds errors carry Ruby `Cff2#parse!` classes/messages.
+    #[test]
+    fn header_and_top_dict_errors_match_the_table_parser() {
+        let e = glyphs(&[]).unwrap_err();
+        assert_eq!(e.message, "Failed to parse CFF2 table: empty data");
+        let e = glyphs(&[2, 0, 5]).unwrap_err();
+        assert_eq!(
+            e.message,
+            "Failed to parse CFF2 header: need 5 bytes, got 3"
+        );
+        let e = glyphs(&[1, 0, 5, 0, 3, 139 + 8, 139 + 8, 17]).unwrap_err();
+        assert_eq!(e.message, "Invalid CFF2 version: 1.0");
+        let e = glyphs(&[2, 0, 5, 0, 99, 139 + 8, 139 + 8, 17]).unwrap_err();
+        assert_eq!(e.message, "CFF2 Top DICT runs past the table");
+        // Top DICT operand byte 28 with one byte left: Ruby reports end of DICT.
+        let e = glyphs(&[2, 0, 5, 0, 2, 28, 1]).unwrap_err();
+        assert_eq!(
+            e.message,
+            "Failed to parse CFF2 Top DICT: Unexpected end of DICT"
+        );
     }
 }
