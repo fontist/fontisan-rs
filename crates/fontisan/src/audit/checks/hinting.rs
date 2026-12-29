@@ -1,10 +1,9 @@
 //! `hinting` (Ruby `HintingCheck`): TrueType hint programs against `maxp`,
-//! `gasp`, and the CFF Private DICT hinting hints.
+//! `gasp`, and the CFF/CFF2 Private DICT hinting hints.
 //!
 //! CFF quirks reproduced from the reference:
-//!  * Ruby's `font.table("CFF2")` is nil (`Tables::Cff` is only mapped for
-//!    `CFF `, and only for OpenType-flavored `OTTO` fonts), so CFF2 and
-//!    TrueType-flavored fonts give no issue.
+//!  * `Tables::Cff` and `Tables::Cff2` are mapped only for OpenType-flavored
+//!    (`OTTO`) fonts, so TrueType-flavored fonts give no issue.
 //!  * `Cff.read` parses eagerly and its failure raises out of the check
 //!    (`Fontisan::CorruptedTableError: Failed to parse CFF table: ...`); only
 //!    the Private DICT lookup is rescued (no issue).
@@ -96,13 +95,18 @@ fn truetype(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 }
 
 fn cff(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if font.has_table("CFF2") || font.sfnt_version != OTTO {
+    if font.sfnt_version != OTTO {
         return Ok(Vec::new());
     }
-    let Some(cff) = font.cff().map_err(check_error)? else {
-        return Ok(Vec::new());
+    let private = if font.has_table("CFF2") {
+        font.cff2_private_dict(0).map_err(check_error)?
+    } else {
+        let Some(cff) = font.cff().map_err(check_error)? else {
+            return Ok(Vec::new());
+        };
+        cff.private_dict(0)
     };
-    let Some(private) = cff.private_dict(0) else {
+    let Some(private) = private else {
         return Ok(Vec::new());
     };
     let has_blues = [6u16, 7]

@@ -1662,16 +1662,6 @@ fn contour_count(font: &Font<'_>) -> usize {
     let Ok(Some(outlines)) = font.outlines() else {
         return 0;
     };
-    // Ruby's OutlineExtractor: CFF without a Top DICT Private (CID-keyed) has
-    // no CharString (`charstring_for_glyph` nil) -> no outline -> 0 contours.
-    if outlines.kind == OutlineKind::Cff
-        && outlines
-            .cff
-            .as_ref()
-            .is_some_and(|state| state.private.is_none())
-    {
-        return 0;
-    }
     match outlines.decode_points(0) {
         Ok(Some(o)) => o.contours.len(),
         _ => 0,
@@ -4576,14 +4566,6 @@ fn whitespace_outline_ink(outlines: Option<&crate::sfnt::Outlines<'_>>, gid: u32
     let Some(outlines) = outlines else {
         return false;
     };
-    if outlines.kind == OutlineKind::Cff
-        && outlines
-            .cff
-            .as_ref()
-            .is_some_and(|state| state.private.is_none())
-    {
-        return false;
-    }
     matches!(
         outlines.decode_points(gid as usize),
         Ok(Some(outline)) if outline.contours.iter().any(|c| c.points.len() >= 2)
@@ -5736,14 +5718,7 @@ fn valid_glyphnames(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 const INVISIBLE_LETTERS: [u32; 4] = [0x115F, 0x1160, 0x3164, 0xFFA0];
 
-fn outline_unsupported(font: &Font<'_>) -> bool {
-    font.has_table("CFF2") || cid_keyed_cff(font)
-}
-
 fn empty_letters(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if outline_unsupported(font) {
-        return Ok(vec![]);
-    }
     let Some(cmap) = font.cmap().map_err(check_error)? else {
         return Ok(vec![]);
     };
@@ -5968,14 +5943,6 @@ fn glyph_contour_count(outlines: Option<&crate::sfnt::Outlines<'_>>, gid: u32) -
     let Some(outlines) = outlines else {
         return 0;
     };
-    if outlines.kind == OutlineKind::Cff
-        && outlines
-            .cff
-            .as_ref()
-            .is_some_and(|state| state.private.is_none())
-    {
-        return 0;
-    }
     match outlines.decode_points(gid as usize) {
         Ok(Some(outline)) => outline.contours.len(),
         _ => 0,
@@ -5991,9 +5958,6 @@ fn contour_issue_text(name: &str, cp: Option<u32>, count: usize, expected: &[usi
 }
 
 fn universal_contour_count(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if outline_unsupported(font) {
-        return Ok(vec![]);
-    }
     let maxp = need(font.maxp(), "num_glyphs")?;
     let cmap = font.cmap().map_err(check_error)?;
     let mappings: Vec<(u32, u32)> = cmap.as_ref().map(Cmap::mappings).unwrap_or_default();
