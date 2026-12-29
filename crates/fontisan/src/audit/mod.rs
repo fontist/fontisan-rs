@@ -2,6 +2,7 @@
 //! lives in `checks/<name>.rs` as `pub fn run(font) -> Result<Vec<Issue>, CheckError>`.
 
 pub mod checks;
+pub mod desired_glyph_data;
 pub mod fontspector;
 pub mod googlefonts_data;
 mod json;

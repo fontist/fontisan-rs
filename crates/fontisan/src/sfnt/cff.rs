@@ -55,6 +55,7 @@ impl CffDict {
 pub struct Cff {
     data: Vec<u8>,
     names: Vec<Vec<u8>>,
+    strings: Vec<Vec<u8>>,
     top_dicts: Vec<CffDict>,
 }
 
@@ -277,7 +278,7 @@ impl Cff {
                 names.len()
             )));
         }
-        next(&mut io, &mut pos).map_err(failed)?; // String INDEX
+        let strings = next(&mut io, &mut pos).map_err(failed)?; // String INDEX
         next(&mut io, &mut pos).map_err(failed)?; // Global Subr INDEX
         let top_dicts = tops
             .into_iter()
@@ -286,6 +287,7 @@ impl Cff {
         Ok(Self {
             data: data.to_vec(),
             names: names.into_iter().map(<[u8]>::to_vec).collect(),
+            strings: strings.into_iter().map(<[u8]>::to_vec).collect(),
             top_dicts,
         })
     }
@@ -298,6 +300,134 @@ impl Cff {
     /// The font names (Name INDEX).
     pub fn names(&self) -> &[Vec<u8>] {
         &self.names
+    }
+
+    /// Whether Top DICT `top_index` carries the ROS operator (a CID-keyed
+    /// CFF font).
+    pub fn is_cid(&self, top_index: usize) -> bool {
+        self.top_dicts
+            .get(top_index)
+            .is_some_and(|top| top.get(0x0C1E).is_some())
+    }
+
+    /// The CharStrings INDEX count at +offset+, or None when out of bounds.
+    fn index_count(&self, offset: usize) -> Option<usize> {
+        let b = self.data.get(offset..offset + 2)?;
+        Some(usize::from(u16::from_be_bytes([b[0], b[1]])))
+    }
+
+    /// The CFF standard string (SID 0-390) or a String INDEX entry.
+    fn string_for_sid(&self, sid: u16) -> Option<String> {
+        let sid = usize::from(sid);
+        if let Some(name) = crate::sfnt::standard_strings::STANDARD.get(sid) {
+            return Some((*name).to_string());
+        }
+        let bytes = self.strings.get(sid - 391)?;
+        String::from_utf8(bytes.clone()).ok()
+    }
+
+    /// The glyph names from the Charset of Top DICT `top_index`, one entry per
+    /// glyph (None where the charset has no name for the glyph), following
+    /// skrifa's `GlyphNames` selection: None when the charset or charstrings
+    /// operators are missing, the font is CID-keyed, or the charset is
+    /// malformed.
+    pub fn charset_glyph_names(&self, top_index: usize) -> Option<Vec<Option<String>>> {
+        let top = self.top_dicts.get(top_index)?;
+        if top.get(0x0C1E).is_some() {
+            return None;
+        }
+        let int_value = |op: u16| match top.get(op) {
+            Some(CffValue::Scalar(CffNumber::Int(i))) if *i >= 0 => Some(*i as usize),
+            _ => None,
+        };
+        let charset_offset = int_value(15)?;
+        let charstrings_offset = int_value(17)?;
+        let num_glyphs = self.index_count(charstrings_offset)?;
+        let sids = self.charset_sids(charset_offset, num_glyphs)?;
+        Some(
+            sids.into_iter()
+                .map(|sid| sid.and_then(|sid| self.string_for_sid(sid)))
+                .collect(),
+        )
+    }
+
+    fn charset_sids(&self, offset: usize, num_glyphs: usize) -> Option<Vec<Option<u16>>> {
+        let mut sids: Vec<Option<u16>> = vec![None; num_glyphs];
+        if num_glyphs == 0 {
+            return Some(sids);
+        }
+        if offset <= 2 {
+            let predefined: &[u16] = match offset {
+                0 => {
+                    return {
+                        for (gid, slot) in sids.iter_mut().enumerate().take(229) {
+                            *slot = Some(gid as u16);
+                        }
+                        Some(sids)
+                    };
+                }
+                1 => &EXPERT_CHARSET,
+                _ => &EXPERT_SUBSET_CHARSET,
+            };
+            for (gid, slot) in sids.iter_mut().enumerate() {
+                *slot = predefined.get(gid).copied();
+            }
+            return Some(sids);
+        }
+        let d = self.data.get(offset..)?;
+        let format = *d.first()?;
+        sids[0] = Some(0);
+        let mut gid = 1usize;
+        match format {
+            0 => {
+                while gid < num_glyphs {
+                    let at = 1 + (gid - 1) * 2;
+                    let b = d.get(at..at + 2);
+                    if let Some(b) = b {
+                        sids[gid] = Some(u16::from_be_bytes([b[0], b[1]]));
+                    }
+                    gid += 1;
+                }
+            }
+            1 => {
+                let mut pos = 1usize;
+                while gid < num_glyphs {
+                    let Some(b) = d.get(pos..pos + 3) else {
+                        break;
+                    };
+                    let first = u16::from_be_bytes([b[0], b[1]]);
+                    let n_left = usize::from(b[2]);
+                    pos += 3;
+                    for i in 0..=n_left {
+                        if gid >= num_glyphs {
+                            break;
+                        }
+                        sids[gid] = Some(first.wrapping_add(i as u16));
+                        gid += 1;
+                    }
+                }
+            }
+            2 => {
+                let mut pos = 1usize;
+                while gid < num_glyphs {
+                    let Some(b) = d.get(pos..pos + 5) else {
+                        break;
+                    };
+                    let first = u16::from_be_bytes([b[0], b[1]]);
+                    let n_left = usize::from(u16::from_be_bytes([b[2], b[3]]));
+                    pos += 5;
+                    for i in 0..=n_left {
+                        if gid >= num_glyphs {
+                            break;
+                        }
+                        sids[gid] = Some(first.wrapping_add(i as u16));
+                        gid += 1;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(sids)
     }
 
     /// The CharStrings INDEX count (number of glyphs) for Top DICT
@@ -347,6 +477,26 @@ impl Font<'_> {
         }
     }
 }
+
+const EXPERT_CHARSET: [u16; 166] = [
+    0, 1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242,
+    243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259,
+    260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276,
+    277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295,
+    296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314,
+    315, 316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150, 164, 169, 327,
+    328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346,
+    347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365,
+    366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378,
+];
+
+const EXPERT_SUBSET_CHARSET: [u16; 87] = [
+    0, 1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242, 243, 244, 245, 246,
+    247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264,
+    265, 266, 109, 110, 267, 268, 269, 270, 272, 300, 301, 302, 305, 314, 315, 158, 155, 163, 320,
+    321, 322, 323, 324, 325, 326, 150, 164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336,
+    337, 338, 339, 340, 341, 342, 343, 344, 345, 346,
+];
 
 #[cfg(test)]
 mod tests {
