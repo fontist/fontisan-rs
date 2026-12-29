@@ -3,10 +3,12 @@
 
 pub mod checks;
 pub mod fontspector;
+pub mod googlefonts_data;
 mod json;
 pub mod report;
 pub(crate) mod ruby;
 pub mod types;
+pub mod unicode_categories;
 
 pub use json::{command_error_json, dir_row, dir_row_profile};
 pub use report::{

@@ -54,6 +54,7 @@ impl CffDict {
 #[derive(Clone, Debug)]
 pub struct Cff {
     data: Vec<u8>,
+    names: Vec<Vec<u8>>,
     top_dicts: Vec<CffDict>,
 }
 
@@ -284,6 +285,7 @@ impl Cff {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             data: data.to_vec(),
+            names: names.into_iter().map(<[u8]>::to_vec).collect(),
             top_dicts,
         })
     }
@@ -291,6 +293,29 @@ impl Cff {
     /// The Top DICTs in table order.
     pub fn top_dicts(&self) -> &[CffDict] {
         &self.top_dicts
+    }
+
+    /// The font names (Name INDEX).
+    pub fn names(&self) -> &[Vec<u8>] {
+        &self.names
+    }
+
+    /// The CharStrings INDEX count (number of glyphs) for Top DICT
+    /// `top_index` (operator 17); `None` when the offset is missing or out of
+    /// bounds.
+    pub fn num_glyphs(&self, top_index: usize) -> Option<usize> {
+        let top = self.top_dicts.get(top_index)?;
+        let offset = match top.get(17)? {
+            CffValue::Scalar(CffNumber::Int(i)) => *i,
+            CffValue::Scalar(CffNumber::Real(r)) => *r as i64,
+            _ => return None,
+        };
+        if offset < 0 {
+            return None;
+        }
+        let at = usize::try_from(offset).ok()?;
+        let b = self.data.get(at..at + 2)?;
+        Some(usize::from(u16::from_be_bytes([b[0], b[1]])))
     }
 
     /// `Cff#private_dict(index)`; any failure (all rescued by the reference
