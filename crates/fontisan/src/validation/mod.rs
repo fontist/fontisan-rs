@@ -251,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn fontspector_profile_is_the_100_checks() {
+    fn fontspector_profile_is_the_116_checks() {
         let p = profile("fontspector").unwrap();
-        assert_eq!(p.requirements.len(), 100);
+        assert_eq!(p.requirements.len(), 116);
         assert!(
             p.requirements
                 .iter()

@@ -182,6 +182,31 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
         "googlefonts/parametric_axes_hidden",
         googlefonts_parametric_axes_hidden,
     ),
+    ("STAT_in_statics", stat_in_statics),
+    ("whitespace_ink", whitespace_ink),
+    ("nested_components", nested_components),
+    ("transformed_components", transformed_components),
+    ("opentype/GDEF_mark_chars", opentype_gdef_mark_chars),
+    ("opentype/GDEF_non_mark_chars", opentype_gdef_non_mark_chars),
+    (
+        "opentype/glyf_non_transformed_duplicate_components",
+        opentype_glyf_non_transformed_duplicate_components,
+    ),
+    ("opentype/points_out_of_bounds", opentype_points_out_of_bounds),
+    ("opentype/hmtx_cff_num_glyphs", opentype_hmtx_cff_num_glyphs),
+    ("opentype/name/postscript_vs_cff", opentype_name_postscript_vs_cff),
+    ("googlefonts/gasp", googlefonts_gasp),
+    ("googlefonts/old_ttfautohint", googlefonts_old_ttfautohint),
+    ("googlefonts/name/license_url", googlefonts_name_license_url),
+    ("googlefonts/vendor_id", googlefonts_vendor_id),
+    (
+        "googlefonts/family_name_compliance",
+        googlefonts_family_name_compliance,
+    ),
+    (
+        "googlefonts/name/mandatory_entries",
+        googlefonts_name_mandatory_entries,
+    ),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -4362,6 +4387,1105 @@ fn googlefonts_parametric_axes_hidden(font: &Font<'_>) -> Result<Vec<Issue>, Che
                     axis.tag
                 ),
                 &format!("fvar.axes.{}", axis.tag),
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── Wave 16: universal/STAT_in_statics ─────────────────────────────────────
+
+fn stat_in_statics(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("STAT") || font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(stat) = font.stat().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut indices: Vec<u16> = Vec::new();
+    for value in &stat.axis_values {
+        match value {
+            crate::sfnt::AxisValue::Fixed { axis_index, .. } => indices.push(*axis_index),
+            crate::sfnt::AxisValue::Multi { axis_values, .. } => {
+                for (index, _) in axis_values {
+                    indices.push(*index);
+                }
+            }
+            crate::sfnt::AxisValue::Unsupported { .. } => {}
+        }
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for index in indices {
+        let tag = stat
+            .design_axes
+            .get(index as usize)
+            .map(|a| a.tag.clone())
+            .ok_or_else(|| {
+                CheckError::new("RuntimeError", "Bad axis index in avis value record")
+            })?;
+        *counts.entry(tag).or_insert(0) += 1;
+    }
+    let mut issues = Vec::new();
+    for (axis, count) in counts {
+        if count > 1 {
+            issues.push(err(
+                "STAT_in_statics",
+                format!(
+                    "The STAT table has more than a single entry for the '{axis}' axis ({count}) on this static font which will causes problems on Windows."
+                ),
+                "STAT.axisValues",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── whitespace_ink ─────────────────────────────────────────────────────────
+
+const WHITESPACE_EXTRA_NON_DRAWING: [u32; 6] =
+    [0x180E, 0x200B, 0x2028, 0x2029, 0x2060, 0xFEFF];
+const WHITESPACE_BUT_NOT: [u32; 2] = [0xAD, 0x1680];
+
+fn whitespace_outline_ink(outlines: Option<&crate::sfnt::Outlines<'_>>, gid: u32) -> bool {
+    let Some(outlines) = outlines else {
+        return false;
+    };
+    if outlines.kind == OutlineKind::Cff
+        && outlines
+            .cff
+            .as_ref()
+            .is_some_and(|state| state.private.is_none())
+    {
+        return false;
+    }
+    matches!(
+        outlines.decode_points(gid as usize),
+        Ok(Some(outline)) if outline.contours.iter().any(|c| c.points.len() >= 2)
+    )
+}
+
+fn whitespace_ink(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let outlines = font.outlines().ok().flatten();
+    let mut inky: Vec<(u32, u32)> = Vec::new();
+    for (cp, gid) in cmap.mappings() {
+        let whitespace = WHITESPACE_EXTRA_NON_DRAWING.contains(&cp)
+            || crate::audit::unicode_categories::Category::Zs.contains(cp);
+        if !whitespace || WHITESPACE_BUT_NOT.contains(&cp) {
+            continue;
+        }
+        if whitespace_outline_ink(outlines.as_ref(), gid) {
+            inky.push((cp, gid));
+        }
+    }
+    if inky.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets = inky
+        .iter()
+        .map(|(_, gid)| format!("* {}", glyph_name(font, *gid)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![err(
+        "whitespace_ink",
+        format!(
+            "The following glyphs have ink; they should be replaced by an empty glyph:\n\n{bullets}"
+        ),
+        "cmap",
+    )])
+}
+
+// ── nested_components ──────────────────────────────────────────────────────
+
+fn nested_components(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") {
+        return Ok(vec![]);
+    }
+    let maxp = font.maxp().map_err(check_error)?;
+    let count = maxp.map(|m| usize::from(m.num_glyphs)).unwrap_or(0);
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    if outlines.kind != OutlineKind::Glyf {
+        return Ok(vec![]);
+    }
+    let mut composites: HashSet<u32> = HashSet::new();
+    for gid in 0..count {
+        if matches!(outlines.glyf_composite(gid), Ok(Some(_))) {
+            composites.insert(gid as u32);
+        }
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for gid in 0..count {
+        let Ok(Some(composite)) = outlines.glyf_composite(gid) else {
+            continue;
+        };
+        if composite
+            .components
+            .iter()
+            .any(|c| composites.contains(&u32::from(c.glyph_index)))
+        {
+            failures.push(glyph_name(font, gid as u32));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets = failures
+        .iter()
+        .map(|name| format!("* {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![err(
+        "nested_components",
+        format!(
+            "The following glyphs have components which are themselves component glyphs:\n\n{bullets}"
+        ),
+        "glyf",
+    )])
+}
+
+// ── transformed_components ────────────────────────────────────────────────
+
+fn transformed_components(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") {
+        return Ok(vec![]);
+    }
+    let maxp = font.maxp().map_err(check_error)?;
+    let count = maxp.map(|m| usize::from(m.num_glyphs)).unwrap_or(0);
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    if outlines.kind != OutlineKind::Glyf {
+        return Ok(vec![]);
+    }
+    let is_hinted = font.has_table("fpgm");
+    let mut failures: Vec<String> = Vec::new();
+    for gid in 0..count {
+        let Ok(Some(composite)) = outlines.glyf_composite(gid) else {
+            continue;
+        };
+        for component in &composite.components {
+            let m = component.transformation_matrix();
+            let bad = if is_hinted {
+                !(m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0)
+            } else {
+                m[0] * m[3] < 0.0
+            };
+            if bad {
+                let name = glyph_name(font, gid as u32);
+                let component_name = glyph_name(font, u32::from(component.glyph_index));
+                failures.push(format!("{name} (component {component_name})"));
+            }
+        }
+    }
+    if failures.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets = failures
+        .iter()
+        .map(|name| format!("* {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![err(
+        "transformed_components",
+        format!(
+            "The following glyphs had components with scaling or rotation or inverted outline direction:\n\n{bullets}"
+        ),
+        "glyf",
+    )])
+}
+
+// ── opentype/GDEF_mark_chars ───────────────────────────────────────────────
+
+fn opentype_gdef_mark_chars(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GDEF") {
+        return Ok(vec![]);
+    }
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut marks: Vec<(u32, u32)> = Vec::new();
+    for (cp, gid) in cmap.mappings() {
+        if crate::audit::unicode_categories::is_mark(cp) && gdef_class_u32(font, gid) != 3 {
+            marks.push((cp, gid));
+        }
+    }
+    if marks.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets = marks
+        .iter()
+        .map(|(cp, gid)| format!("* U+{cp:04X} ({})", glyph_name(font, *gid)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![warn(
+        "opentype/GDEF_mark_chars",
+        format!("The following mark characters should be in the GDEF mark glyph class:\n\n{bullets}"),
+        "GDEF.glyphClassDef",
+    )])
+}
+
+// ── opentype/GDEF_non_mark_chars ───────────────────────────────────────────
+
+fn opentype_gdef_non_mark_chars(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("GDEF") {
+        return Ok(vec![]);
+    }
+    let classes: HashMap<u16, u16> = match font.gdef() {
+        Ok(Some(gdef)) => match gdef.glyph_class_def.as_ref() {
+            Some(cd) => cd.entries().into_iter().collect(),
+            None => return Ok(vec![]),
+        },
+        _ => return Ok(vec![]),
+    };
+    if classes.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut in_mark: Vec<(u16, u32)> = Vec::new();
+    for (cp, gid) in cmap.mappings() {
+        if crate::audit::unicode_categories::is_mark(cp) {
+            continue;
+        }
+        if gid > 0xFFFF {
+            continue;
+        }
+        if classes.get(&(gid as u16)).copied().unwrap_or(0) == 3 {
+            in_mark.push((gid as u16, cp));
+        }
+    }
+    in_mark.sort();
+    if in_mark.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets = in_mark
+        .iter()
+        .map(|(gid, cp)| format!("* U+{cp:04X} ({})", glyph_name(font, u32::from(*gid))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![warn(
+        "opentype/GDEF_non_mark_chars",
+        format!(
+            "The following non-mark characters should not be in the GDEF mark glyph class:\n\n{bullets}"
+        ),
+        "GDEF.glyphClassDef",
+    )])
+}
+
+// ── opentype/glyf_non_transformed_duplicate_components ─────────────────────
+
+fn opentype_glyf_non_transformed_duplicate_components(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") {
+        return Ok(vec![]);
+    }
+    let maxp = font.maxp().map_err(check_error)?;
+    let count = maxp.map(|m| usize::from(m.num_glyphs)).unwrap_or(0);
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    if outlines.kind != OutlineKind::Glyf {
+        return Ok(vec![]);
+    }
+    let mut issues = Vec::new();
+    for gid in 0..count {
+        let Ok(Some(composite)) = outlines.glyf_composite(gid) else {
+            continue;
+        };
+        let mut seen: HashSet<(u16, i16, i16)> = HashSet::new();
+        for component in &composite.components {
+            if !component.args_are_xy() {
+                continue;
+            }
+            if !seen.insert((component.glyph_index, component.arg1, component.arg2)) {
+                issues.push(err(
+                    "opentype/glyf_non_transformed_duplicate_components",
+                    format!(
+                        "{}: duplicate component {} at {},{}. Duplicate components may cause rendering issues.",
+                        glyph_name(font, gid as u32),
+                        glyph_name(font, u32::from(component.glyph_index)),
+                        component.arg1,
+                        component.arg2
+                    ),
+                    "glyf",
+                ));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/points_out_of_bounds ─────────────────────────────────────────
+
+fn opentype_points_out_of_bounds(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") {
+        return Ok(vec![]);
+    }
+    let maxp = font.maxp().map_err(check_error)?;
+    let count = maxp.map(|m| usize::from(m.num_glyphs)).unwrap_or(0);
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    if outlines.kind != OutlineKind::Glyf {
+        return Ok(vec![]);
+    }
+    let mut issues = Vec::new();
+    for gid in 0..count {
+        let Ok(Some(header)) = outlines.glyf_header(gid) else {
+            continue;
+        };
+        if header.num_contours < 0 {
+            continue;
+        }
+        let Ok(Some(outline)) = outlines.decode_points(gid) else {
+            continue;
+        };
+        let name = glyph_name(font, gid as u32);
+        for contour in &outline.contours {
+            for point in &contour.points {
+                if point.x < i32::from(header.x_min) || point.x > i32::from(header.x_max) {
+                    issues.push(warn(
+                        "opentype/points_out_of_bounds",
+                        format!(
+                            "{name} (x={}, bounds are {}<->{})",
+                            point.x, header.x_min, header.x_max
+                        ),
+                        "glyf",
+                    ));
+                }
+                if point.y < i32::from(header.y_min) || point.y > i32::from(header.y_max) {
+                    issues.push(warn(
+                        "opentype/points_out_of_bounds",
+                        format!(
+                            "{name} (y={}, bounds are {}<->{})",
+                            point.y, header.y_min, header.y_max
+                        ),
+                        "glyf",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/hmtx_cff_num_glyphs ───────────────────────────────────────────
+
+fn opentype_hmtx_cff_num_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("CFF ") || !font.has_table("hmtx") {
+        return Ok(vec![]);
+    }
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let (Some(hhea), Some(maxp)) = (hhea, maxp) else {
+        return Ok(vec![]);
+    };
+    if !font.has_table("CFF ") {
+        return Ok(vec![]);
+    }
+    let Some(cff) = font.cff().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let number_of_h_metrics = hmtx.h_metrics.len();
+    let Some(cff_num_glyphs) = cff.num_glyphs(0) else {
+        return Ok(vec![err(
+            "opentype/hmtx_cff_num_glyphs",
+            "Failed to read the charset of the CFF table. Please inspect the CFF table for correctness.",
+            "CFF.charset",
+        )]);
+    };
+    if number_of_h_metrics != cff_num_glyphs {
+        Ok(vec![err(
+            "opentype/hmtx_cff_num_glyphs",
+            "Mismatch in number of glyphs between the \"hmtx\" table and the \"cff\" table.",
+            "hmtx.numberOfHMetrics",
+        )])
+    } else if number_of_h_metrics != usize::from(maxp.num_glyphs) {
+        Ok(vec![err(
+            "opentype/hmtx_cff_num_glyphs",
+            "Mismatch in number of glyphs between the \"hmtx\" table and the \"maxp\" table.",
+            "hmtx.numberOfHMetrics",
+        )])
+    } else {
+        Ok(vec![])
+    }
+}
+
+// ── opentype/name/postscript_vs_cff ────────────────────────────────────────
+
+fn opentype_name_postscript_vs_cff(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("CFF ") {
+        return Ok(vec![]);
+    }
+    let Some(cff) = font.cff().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let names = cff.names();
+    if names.len() > 1 {
+        return Ok(vec![err(
+            "opentype/name/postscript_vs_cff",
+            "Unexpected number of font names in CFF table.",
+            "CFF.nameIndex",
+        )]);
+    }
+    let Some(first) = names.first() else {
+        return Err(CheckError::new(
+            "RuntimeError",
+            "Error reading CFF table: no font name found",
+        ));
+    };
+    let cff_name = String::from_utf8_lossy(first).into_owned();
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let string = name.as_ref().and_then(|n| {
+        n.records
+            .iter()
+            .find(|r| r.name_id == 6)
+            .and_then(|r| n.decode(r))
+    });
+    if let Some(string) = string {
+        if cff_name != string {
+            return Ok(vec![err(
+                "opentype/name/postscript_vs_cff",
+                format!(
+                    "Name table PostScript name '{string}' does not match CFF table FontName '{cff_name}'."
+                ),
+                "name.nameID.6",
+            )]);
+        }
+    }
+    Ok(vec![])
+}
+
+// ── googlefonts/gasp ───────────────────────────────────────────────────────
+
+const GASP_NON_HINTING_MESSAGE: &str = "If you are dealing with an unhinted font, it can be fixed by running the fonts through the command 'gftools fix-nonhinting'\nGFTools is available at https://pypi.org/project/gftools/";
+
+fn gasp_meaning(bits: u16) -> String {
+    let mut meaning = Vec::new();
+    if bits & 0x0001 != 0 {
+        meaning.push("- Use grid-fitting");
+    }
+    if bits & 0x0002 != 0 {
+        meaning.push("- Use grayscale rendering");
+    }
+    if bits & 0x0004 != 0 {
+        meaning.push("- Use gridfitting with ClearType symmetric smoothing");
+    }
+    if bits & 0x0008 != 0 {
+        meaning.push("- Use smoothing along multiple axes with ClearType®");
+    }
+    meaning.join("\n\t")
+}
+
+fn gasp_ranges(font: &Font<'_>) -> Vec<(u16, u16)> {
+    let Some(data) = font.table_data("gasp") else {
+        return vec![];
+    };
+    if data.len() < 4 {
+        return vec![];
+    }
+    let count = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    let mut out = Vec::new();
+    for i in 0..count {
+        let off = 4 + i * 4;
+        if off + 4 > data.len() {
+            break;
+        }
+        out.push((
+            u16::from_be_bytes([data[off], data[off + 1]]),
+            u16::from_be_bytes([data[off + 2], data[off + 3]]),
+        ));
+    }
+    out
+}
+
+fn gasp_ranges_table(ranges: &[(u16, u16)]) -> String {
+    let rows: Vec<[String; 2]> = ranges
+        .iter()
+        .map(|(max, bits)| [format!("PPM <= {max}"), gasp_meaning(*bits)])
+        .collect();
+    let mut widths = [0usize; 2];
+    for row in &rows {
+        for (col, cell) in row.iter().enumerate() {
+            let w = cell
+                .split('\n')
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(0);
+            if w > widths[col] {
+                widths[col] = w;
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let cells: Vec<Vec<&str>> = row.iter().map(|cell| cell.split('\n').collect()).collect();
+        let height = cells.iter().map(|c| c.len()).max().unwrap_or(0);
+        for line_index in 0..height {
+            let mut line = String::from("|");
+            for (col, cell_lines) in cells.iter().enumerate() {
+                let text = cell_lines.get(line_index).copied().unwrap_or("");
+                let pad = widths[col].saturating_sub(text.chars().count());
+                line.push(' ');
+                line.push_str(text);
+                for _ in 0..pad {
+                    line.push(' ');
+                }
+                line.push_str(" |");
+            }
+            lines.push(line);
+        }
+        if row_index == 0 {
+            let sep = widths
+                .iter()
+                .map(|w| format!("|{}", "-".repeat(w + 2)))
+                .collect::<Vec<_>>()
+                .join("");
+            lines.push(format!("{sep}|"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn googlefonts_gasp(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if font.has_table("CFF ") || font.has_table("CFF2") {
+        return Ok(vec![]);
+    }
+    if !font.has_table("gasp") {
+        return Ok(vec![err(
+            "googlefonts/gasp",
+            format!(
+                "Font is missing the 'gasp' table. Try exporting the font with autohinting enabled.\n{GASP_NON_HINTING_MESSAGE}"
+            ),
+            "gasp",
+        )]);
+    }
+    let ranges = gasp_ranges(font);
+    if ranges.is_empty() {
+        return Ok(vec![err(
+            "googlefonts/gasp",
+            format!("The 'gasp' table has no values.\n{GASP_NON_HINTING_MESSAGE}"),
+            "gasp",
+        )]);
+    }
+    if !ranges.iter().any(|(max, _)| *max == 0xFFFF) {
+        return Ok(vec![warn(
+            "googlefonts/gasp",
+            "The 'gasp' table does not have an entry that applies for all font sizes. The gaspRange value for such entry should be set to 0xFFFF.",
+            "gasp",
+        )]);
+    }
+    let mut issues = vec![info(
+        "googlefonts/gasp",
+        format!(
+            "These are the ppm ranges declared on the gasp table:\n\n{}\n",
+            gasp_ranges_table(&ranges)
+        ),
+        "gasp",
+    )];
+    for (max, behavior) in &ranges {
+        if *max != 0xFFFF {
+            issues.push(warn(
+                "googlefonts/gasp",
+                format!("The gasp table has a range of {max} that may be unnecessary"),
+                "gasp",
+            ));
+        } else if *behavior != 0x0F {
+            issues.push(warn(
+                "googlefonts/gasp",
+                format!(
+                    "The gasp range 0xFFFF value 0x{behavior:02X} should be set to 0x0F"
+                ),
+                "gasp",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/old_ttfautohint ────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SemverPre {
+    Num(u64),
+    Alpha(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Semver {
+    nums: [u64; 3],
+    pre: Option<Vec<SemverPre>>,
+}
+
+fn semver_num(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+fn parse_semver(version: &str) -> Option<Semver> {
+    let mut core = version;
+    if let Some(plus) = core.find('+') {
+        let build = &core[plus + 1..];
+        core = &core[..plus];
+        if build.split('.').any(|id| {
+            id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return None;
+        }
+    }
+    let mut pre_text: Option<&str> = None;
+    if let Some(dash) = core.find('-') {
+        pre_text = Some(&core[dash + 1..]);
+        core = &core[..dash];
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (i, part) in parts.iter().enumerate() {
+        nums[i] = semver_num(part)?;
+    }
+    let pre = match pre_text {
+        None => None,
+        Some(text) => {
+            let mut ids = Vec::new();
+            for id in text.split('.') {
+                if id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    let value = semver_num(id)?;
+                    ids.push(SemverPre::Num(value));
+                } else {
+                    ids.push(SemverPre::Alpha(id.to_string()));
+                }
+            }
+            Some(ids)
+        }
+    };
+    Some(Semver { nums, pre })
+}
+
+fn semver_less(left: &Semver, right: &Semver) -> bool {
+    for i in 0..3 {
+        if left.nums[i] != right.nums[i] {
+            return left.nums[i] < right.nums[i];
+        }
+    }
+    match (&left.pre, &right.pre) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => {
+            for (p, q) in a.iter().zip(b.iter()) {
+                if p != q {
+                    return match (p, q) {
+                        (SemverPre::Num(i), SemverPre::Num(j)) => i < j,
+                        (SemverPre::Num(_), SemverPre::Alpha(_)) => true,
+                        (SemverPre::Alpha(_), SemverPre::Num(_)) => false,
+                        (SemverPre::Alpha(i), SemverPre::Alpha(j)) => i < j,
+                    };
+                }
+            }
+            a.len() < b.len()
+        }
+    }
+}
+
+fn googlefonts_old_ttfautohint(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let version_strings = name_strings(name.as_ref(), 5);
+    let ttfa_version = version_strings
+        .iter()
+        .find_map(|vstring| TTFAUTOHINT_RE.captures(vstring))
+        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()));
+    let Some(ttfa_version) = ttfa_version else {
+        return Ok(vec![info(
+            "googlefonts/old_ttfautohint",
+            format!(
+                "Could not detect which version of ttfautohint was used in this font. It is typically specified as a comment in the font version entries of the 'name' table. Such font version strings are currently: {}",
+                version_strings.join(", ")
+            ),
+            "name.nameID.5",
+        )]);
+    };
+    match parse_semver(&ttfa_version) {
+        None => Ok(vec![err(
+            "googlefonts/old_ttfautohint",
+            format!(
+                "Failed to parse ttfautohint version values: latest = '1.8.4'; used_in_font = '{ttfa_version}'"
+            ),
+            "name.nameID.5",
+        )]),
+        Some(parsed) => {
+            let latest = parse_semver("1.8.4").expect("latest version parses");
+            if semver_less(&parsed, &latest) {
+                Ok(vec![warn(
+                    "googlefonts/old_ttfautohint",
+                    format!(
+                        "ttfautohint used in font = {ttfa_version}; latest = 1.8.4; Need to re-run with the newer version!"
+                    ),
+                    "name.nameID.5",
+                )])
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+}
+
+// ── Google Fonts name helpers: English-or-first name lookup ───────────────
+
+fn name_language_class(rec: &crate::sfnt::NameRecord) -> u8 {
+    let lang = rec.language_id;
+    if lang >= 0x8000 {
+        return 3;
+    }
+    match rec.platform_id {
+        3 => {
+            if lang == 0x0409 {
+                0
+            } else if lang < 0x0401 {
+                2
+            } else {
+                3
+            }
+        }
+        1 => {
+            if lang > 151 {
+                2
+            } else if lang == 0 {
+                1
+            } else {
+                3
+            }
+        }
+        _ => 2,
+    }
+}
+
+fn name_english_or_first(name: &Name, name_id: u16) -> Option<String> {
+    let mut best: Option<String> = None;
+    let mut best_rank: i32 = -1;
+    let matched: Vec<&crate::sfnt::NameRecord> = name
+        .records
+        .iter()
+        .filter(|r| r.name_id == name_id)
+        .collect();
+    for (i, rec) in matched.iter().enumerate() {
+        let lang = name_language_class(rec);
+        let string = name.decode(rec).unwrap_or_default();
+        if lang == 0 {
+            return Some(string);
+        }
+        let rank = match lang {
+            1 => 2,
+            2 => 1,
+            _ if i == 0 => 0,
+            _ => continue,
+        };
+        if rank > best_rank {
+            best_rank = rank;
+            best = Some(string);
+        }
+    }
+    best
+}
+
+fn googlefonts_best_familyname(font: &Font<'_>) -> Result<Option<String>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(None);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(None);
+    };
+    for id in [21u16, 16, 1] {
+        if let Some(value) = name_english_or_first(&name, id) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+// ── googlefonts/name/license_url ───────────────────────────────────────────
+
+struct GfLicense {
+    filename: &'static str,
+    url: &'static str,
+    placeholder: &'static str,
+}
+
+const LEGACY_UFL_FAMILIES: [&str; 4] =
+    ["Ubuntu", "Ubuntu Sans", "Ubuntu Mono", "Ubuntu Sans Mono"];
+
+const GF_LICENSES: [GfLicense; 3] = [
+    GfLicense {
+        filename: "OFL.txt",
+        url: "https://openfontlicense.org",
+        placeholder: "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://openfontlicense.org",
+    },
+    GfLicense {
+        filename: "LICENSE.txt",
+        url: "https://www.apache.org/licenses/LICENSE-2.0",
+        placeholder: "Licensed under the Apache License, Version 2.0",
+    },
+    GfLicense {
+        filename: "UFL.txt",
+        url: "https://www.ubuntu.com/legal/terms-and-policies/font-licence",
+        placeholder: "Licensed under the Ubuntu Font Licence 1.0.",
+    },
+];
+
+fn license_identify(desc: &str) -> Option<&'static GfLicense> {
+    let normalized = desc.replace("http://", "https://");
+    GF_LICENSES
+        .iter()
+        .find(|license| normalized == license.placeholder)
+}
+
+fn googlefonts_name_license_url(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let Some(name) = name else {
+        return Ok(vec![]);
+    };
+    let mut problems: Vec<Issue> = Vec::new();
+    let mut detected: Option<&'static GfLicense> = None;
+    for desc in name_strings(Some(&name), 13) {
+        if desc.contains("http://") {
+            problems.push(warn(
+                "googlefonts/name/license_url",
+                "Please consider using HTTPS URLs in the license description",
+                "name.nameID.13",
+            ));
+        }
+        detected = license_identify(&desc);
+        if detected.is_some() {
+            break;
+        }
+    }
+    if let Some(license) = detected {
+        if license.filename == "UFL.txt" {
+            let best = googlefonts_best_familyname(font)?;
+            let is_legacy = LEGACY_UFL_FAMILIES
+                .iter()
+                .any(|lf| best.as_deref() == Some(*lf));
+            if !is_legacy {
+                problems.push(err(
+                    "googlefonts/name/license_url",
+                    "The Ubuntu Font License is only acceptable on the Google Fonts collection for legacy font families that already adopted such license. New Families should use either Apache or Open Font License.",
+                    "name.nameID.14",
+                ));
+                return Ok(problems);
+            }
+        }
+        let expected_url = license.url;
+        for found_url in name_strings(Some(&name), 14) {
+            if found_url.contains("http://") {
+                problems.push(warn(
+                    "googlefonts/name/license_url",
+                    "Please consider using HTTPS URLs in the license info URL",
+                    "name.nameID.14",
+                ));
+            }
+            if found_url.replace("http://", "https://") == expected_url {
+                return Ok(problems);
+            } else if found_url.contains("scripts.sil.org/OFL") {
+                problems.push(warn(
+                    "googlefonts/name/license_url",
+                    "OFL url is no longer \"https://scripts.sil.org/OFL\". Use 'https://openfontlicense.org' instead.",
+                    "name.nameID.14",
+                ));
+            } else {
+                problems.push(err(
+                    "googlefonts/name/license_url",
+                    format!(
+                        "Licensing inconsistency in name table entries! NameID=LICENSE_DESCRIPTION (LICENSE DESCRIPTION) indicates {} licensing, but NameID=LICENSE_URL (LICENSE URL) has '{found_url}'. Expected: '{expected_url}'",
+                        license.filename.replace(".txt", "")
+                    ),
+                    "name.nameID.14",
+                ));
+            }
+        }
+    }
+    Ok(problems)
+}
+
+// ── googlefonts/vendor_id ──────────────────────────────────────────────────
+
+const GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE: &str = "If you registered it recently, then it's safe to ignore this warning message. Otherwise, you should set it to your own unique 4 character code, and register it with Microsoft at https://www.microsoft.com/typography/links/vendorlist.aspx\n";
+
+fn vendor_tag_string(raw: &[u8; 4]) -> String {
+    let mut out = String::new();
+    for &byte in raw {
+        if (0x20..=0x7E).contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("{{0x{byte:02X}}}"));
+        }
+    }
+    out
+}
+
+fn googlefonts_vendor_id(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let os2 = need(font.os2(), "ach_vend_id")?;
+    let vendor_id = vendor_tag_string(&os2.ach_vend_id);
+    let bad = ["UKWN", "ukwn", "PfEd", "PYRS"];
+    if vendor_id.is_empty() {
+        Ok(vec![warn(
+            "googlefonts/vendor_id",
+            format!(
+                "OS/2 VendorID is not set.\n{GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE}"
+            ),
+            "OS/2.achVendID",
+        )])
+    } else if bad.contains(&vendor_id.as_str()) {
+        Ok(vec![warn(
+            "googlefonts/vendor_id",
+            format!(
+                "OS/2 VendorID is '{vendor_id}', a font editor default.\n{GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE}"
+            ),
+            "OS/2.achVendID",
+        )])
+    } else if !crate::audit::googlefonts_data::VENDOR_IDS.contains(vendor_id.as_str()) {
+        Ok(vec![warn(
+            "googlefonts/vendor_id",
+            format!(
+                "OS/2 VendorID value '{vendor_id}' is not yet recognized.\n{GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE}"
+            ),
+            "OS/2.achVendID",
+        )])
+    } else {
+        Ok(vec![])
+    }
+}
+
+// ── googlefonts/family_name_compliance ─────────────────────────────────────
+
+fn googlefonts_family_name_compliance(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let family_name = googlefonts_best_familyname(font)?
+        .ok_or_else(|| CheckError::new("RuntimeError", "Couldn't determine family name"))?;
+    let family_name = family_name.strip_suffix(" SC").unwrap_or(&family_name).to_string();
+    let mut problems = Vec::new();
+    let camel_name = family_name
+        .strip_suffix(" SC")
+        .unwrap_or(family_name.as_str());
+    let camel = camel_name
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    if camel && !crate::audit::googlefonts_data::CAMELCASE_EXCEPTIONS.contains(family_name.as_str())
+    {
+        problems.push(err(
+            "googlefonts/family_name_compliance",
+            format!(
+                "\"{family_name}\" is a CamelCased name. To solve this, simply use spaces instead in the font name."
+            ),
+            "name.nameID.1",
+        ));
+    }
+    let abbreviated = family_name
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+        && !crate::audit::googlefonts_data::ABBREVIATION_EXCEPTIONS
+            .iter()
+            .any(|e| family_name.contains(e.as_str()));
+    if abbreviated {
+        problems.push(err(
+            "googlefonts/family_name_compliance",
+            format!("\"{family_name}\" contains an abbreviation."),
+            "name.nameID.1",
+        ));
+    }
+    let mut forbidden_chars: Vec<char> = family_name
+        .chars()
+        .filter(|&c| !c.is_ascii_alphanumeric() && c != ' ')
+        .collect();
+    forbidden_chars.sort_unstable();
+    forbidden_chars.dedup();
+    let forbidden: String = forbidden_chars.into_iter().collect();
+    if !forbidden.is_empty() {
+        problems.push(err(
+            "googlefonts/family_name_compliance",
+            format!(
+                "\"{family_name}\" contains the following characters which are not allowed: \"{forbidden}\"."
+            ),
+            "name.nameID.1",
+        ));
+    }
+    if !family_name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        problems.push(err(
+            "googlefonts/family_name_compliance",
+            format!("\"{family_name}\" doesn't start with an uppercase letter."),
+            "name.nameID.1",
+        ));
+    }
+    Ok(problems)
+}
+
+// ── googlefonts/name/mandatory_entries ─────────────────────────────────────
+
+fn googlefonts_name_mandatory_entries(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let required: [(u16, &str); 6] = [
+        (1, "FAMILY_NAME"),
+        (2, "SUBFAMILY_NAME"),
+        (4, "FULL_NAME"),
+        (6, "POSTSCRIPT_NAME"),
+        (9, "DESIGNER"),
+        (5, "VERSION_STRING"),
+    ];
+    let mut issues = Vec::new();
+    for (name_id, debug) in required {
+        let strings = name_strings(name.as_ref(), name_id);
+        if strings.is_empty() || strings.iter().any(|s| s.is_empty()) {
+            issues.push(err(
+                "googlefonts/name/mandatory_entries",
+                format!("Font lacks entry with nameId={name_id} ({debug})"),
+                &format!("name.nameID.{name_id}"),
             ));
         }
     }
