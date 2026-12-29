@@ -39,7 +39,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     // validate_loca_format
     if font.has_table("head") && font.has_table("loca") {
         let receiver = match font.format() {
-            Format::Woff => Some("#<Fontisan::WoffFont>"),
+            Format::Woff => Some("an instance of Fontisan::WoffFont"),
             Format::Woff2 => Some("an instance of Fontisan::Woff2Font"),
             _ => None,
         };

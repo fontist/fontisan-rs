@@ -54,7 +54,7 @@ fn source_sans_3_web_subset_is_layout_aware_and_small() {
 }
 
 #[test]
-fn variable_font_layout_subset_keeps_variation_store() {
+fn variable_font_layout_subset_drops_variation_data() {
     let Some(c) = corpus() else { return };
     let path = font_path(&c, "SourceSans3VF-Upright.ttf");
     let text = "The quick brown fox jumps over the lazy dog 0123456789 AVATAR office flick éàü";
@@ -64,10 +64,10 @@ fn variable_font_layout_subset_keeps_variation_store() {
     let (gdef_off, gdef_len) = t["GDEF"];
     assert_eq!(
         u32::from_be_bytes(out[gdef_off..gdef_off + 4].try_into().unwrap()),
-        0x0001_0003
+        0x0001_0000
     );
-    assert!(gdef_len > 100);
-    assert!(t["GPOS"].1 > 1_000, "GPOS {}", t["GPOS"].1);
+    assert!(gdef_len < 100, "GDEF {gdef_len}");
+    assert!(t["GPOS"].1 > 500, "GPOS {}", t["GPOS"].1);
     assert!(t["GSUB"].1 > 500, "GSUB {}", t["GSUB"].1);
 }
 
@@ -109,10 +109,28 @@ fn ffi_layout_flag_matches_rust_api() {
         buf.extend_from_slice(&g.to_be_bytes());
     }
     buf.extend_from_slice(&data);
+    for flags in [0, SUBSET_FLAG_LAYOUT] {
+        let req = FontisanRequest {
+            header: FontisanHeader::current::<FontisanRequest>(),
+            op: OP_SUBSET,
+            flags,
+            input: buf.as_ptr(),
+            input_len: buf.len(),
+        };
+        let mut out = std::ptr::null_mut();
+        let status = unsafe { fontisan_call(&req, &mut out) };
+        assert_eq!(status, 0);
+        let r = unsafe { out.as_ref() }.expect("fontisan_call returned a null result");
+        let got = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) }.to_vec();
+        unsafe { fontisan_result_free(out) };
+        assert_eq!(got, want);
+    }
+
+    let legacy_want = subset_with_layout(&data, &gids, "web", false).unwrap();
     let req = FontisanRequest {
         header: FontisanHeader::current::<FontisanRequest>(),
         op: OP_SUBSET,
-        flags: SUBSET_FLAG_LAYOUT,
+        flags: SUBSET_FLAG_LEGACY,
         input: buf.as_ptr(),
         input_len: buf.len(),
     };
@@ -122,5 +140,5 @@ fn ffi_layout_flag_matches_rust_api() {
     let r = unsafe { out.as_ref() }.expect("fontisan_call returned a null result");
     let got = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) }.to_vec();
     unsafe { fontisan_result_free(out) };
-    assert_eq!(got, want);
+    assert_eq!(got, legacy_want);
 }

@@ -16,8 +16,8 @@ fn largest_power_of_two_le(n: u64) -> u64 {
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     // Ruby reads search_range off the WOFF/WOFF2 header, which has none.
     let header = match font.format() {
-        crate::sfnt::Format::Woff => Some("#<Fontisan::WoffHeader>"),
-        crate::sfnt::Format::Woff2 => Some("#<Fontisan::Woff2::Woff2Header>"),
+        crate::sfnt::Format::Woff => Some("an instance of Fontisan::WoffHeader"),
+        crate::sfnt::Format::Woff2 => Some("an instance of Fontisan::Woff2::Woff2Header"),
         _ => None,
     };
     if let Some(h) = header {
