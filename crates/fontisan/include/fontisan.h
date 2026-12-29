@@ -1,5 +1,8 @@
-/* fontisan C ABI, version 1. Hand-maintained; layout is checked by
- * crates/fontisan/tests/ffi_abi.rs. Any change here bumps FONTISAN_ABI_VERSION. */
+/* fontisan C ABI, version 3. Hand-maintained; layout is checked by
+ * crates/fontisan/tests/ffi_abi.rs. Additive declarations (new structs,
+ * functions, op codes and appended status/kind values) keep the version;
+ * changing an existing struct layout or the semantics of an existing call
+ * bumps FONTISAN_ABI_VERSION. */
 #ifndef FONTISAN_H
 #define FONTISAN_H
 #include <stddef.h>
@@ -26,7 +29,9 @@ enum {
    * the Ruby error surface (audit load failures are wrapped as BaseCommand does). */
   FONTISAN_E_READ_FAILED = 9,
   /* dfont / Type 1: not read natively; serve the file with the Ruby engine. */
-  FONTISAN_E_UNSUPPORTED = 10
+  FONTISAN_E_UNSUPPORTED = 10,
+  /* A non-null handle pointer does not carry the live-handle magic. */
+  FONTISAN_E_INVALID_HANDLE = 11
 };
 
 /* Error kinds: fontisan_result.error_kind, 0 on success. Switch on this, not on the message.
@@ -152,6 +157,107 @@ uint32_t fontisan_abi_version(void);
  * call frees every pointer inside it. Never free engine memory otherwise. */
 int32_t fontisan_call(const fontisan_request *req, fontisan_result **out);
 void fontisan_result_free(fontisan_result *result);
+
+/* ---- Font handles (additive in ABI 3) ----
+ *
+ * A handle owns one parsed font face (the requested loading mode, lazy flag and
+ * collection face index) and caches the parsed font plus the derived read row,
+ * outline hashes, glyph map and audit reports. Repeated queries reuse that
+ * state instead of reparsing the source; the handle is immutable after open,
+ * so concurrent calls on the same handle are safe. The source bytes are copied
+ * at open: the caller may free them immediately. Close the handle with
+ * fontisan_handle_close only after every call on it has finished. */
+
+typedef struct fontisan_handle fontisan_handle;
+
+typedef struct {
+  fontisan_header header;
+  const uint8_t *source; /* font bytes; copied into the handle */
+  size_t source_len;
+  uint32_t face_index;   /* collection face (0 for a single font) */
+  uint32_t flags;        /* FONTISAN_HANDLE_METADATA | FONTISAN_HANDLE_LAZY */
+} fontisan_handle_options;
+
+#define FONTISAN_HANDLE_METADATA 1u /* mode: :metadata (same value as FONTISAN_READ_METADATA) */
+#define FONTISAN_HANDLE_LAZY 2u     /* lazy: true (same value as FONTISAN_READ_LAZY) */
+
+/* Opens a handle. On success *out_handle receives the handle and the status is
+ * FONTISAN_OK; on failure *out_handle is NULL. *out_result may be NULL, or
+ * receives a result block (filled on failure with the usual error row) that
+ * the caller releases with fontisan_result_free. Face index out of range, an
+ * unknown flag or an unreadable/unsupported font is reported through that
+ * error row. */
+int32_t fontisan_handle_open(const fontisan_handle_options *options,
+                             fontisan_handle **out_handle,
+                             fontisan_result **out_result);
+
+/* Runs one operation on a handle. `req` is a normal fontisan_request (same
+ * header validation) whose `op` is one of the stateless op codes, with the
+ * input stripped of the font bytes because the handle supplies the source:
+ *
+ *   FONTISAN_OP_READ:            input empty; flags 0 or the handle's open flags.
+ *                                Payload = packed rows with one row, the handle
+ *                                face's read document.
+ *   FONTISAN_OP_OUTLINE_HASHES:  input empty. Payload = the face's
+ *                                {"kind","hashes"} JSON.
+ *   FONTISAN_OP_GLYPH_IDS:      input = basename + codepoint list (no font
+ *                                bytes). Payload = sorted unique u32 BE glyph ids.
+ *   FONTISAN_OP_AUDIT:           input = [profile prefix when AUDIT_PROFILE]
+ *                                u32 BE name length, source name (no font bytes);
+ *                                flags = FONTISAN_AUDIT_* as on the stateless op.
+ *                                Payload = packed rows with one audit report.
+ *   FONTISAN_OP_CONVERT:         input = the 16-byte target/source-hint/timestamp
+ *                                prefix. Payload = the converted font.
+ *   FONTISAN_OP_SUBSET:          input = 16-byte profile/glyph-count prefix +
+ *                                glyph ids; flags as on FONTISAN_OP_SUBSET.
+ *                                Payload = the subset font.
+ *   FONTISAN_OP_INSTANCE:        input = the axis list. Payload = the static
+ *                                instance.
+ *
+ * Read, outlines, glyph_ids and audit use the handle's selected face (face 0 is
+ * byte-identical to the stateless ops; pass face 0 for parity with stateless
+ * glyph_ids). Convert, subset and instance operate on the source bytes with
+ * the same semantics as the stateless ops. Other ops fail with
+ * FONTISAN_E_UNKNOWN_OP. Errors use the usual result block and error row.
+ * If `out` is NULL the call returns FONTISAN_E_NULL without running;
+ * otherwise `*out` receives the result block. */
+int32_t fontisan_handle_call(const fontisan_handle *handle,
+                             const fontisan_request *req,
+                             fontisan_result **out);
+
+/* Frees a handle. NULL is a no-op. Do not call it while another thread is
+ * inside fontisan_handle_call on the same handle, and never use it after. */
+void fontisan_handle_close(fontisan_handle *handle);
+
+/* ---- Bounded parallel batches (additive in ABI 3) ----
+ *
+ * Scan or audit a directory with a bounded worker pool. File discovery and
+ * row order are identical to the sequential FONTISAN_OP_SCAN /
+ * FONTISAN_OP_AUDIT_DIR ops, so the packed-rows payload is byte-identical for
+ * every worker count. Panics in an item are caught, the remaining items finish,
+ * and the batch fails with the existing FONTISAN_E_PANIC error row naming the
+ * first panicking file in path order; argument and I/O failures use the usual
+ * error-row model. */
+
+#define FONTISAN_MAX_BATCH_WORKERS 64u
+#define FONTISAN_DEFAULT_BATCH_WORKERS 8u
+
+typedef struct {
+  fontisan_header header;
+  uint32_t op;      /* FONTISAN_OP_SCAN (10) or FONTISAN_OP_AUDIT_DIR (11) */
+  uint32_t flags;   /* audit flags for OP_AUDIT_DIR; ignored for OP_SCAN */
+  uint32_t workers; /* 0 = default (min(available parallelism, 8)); clipped to 1..64 */
+  uint32_t reserved; /* write 0 */
+  const uint8_t *input; /* same path (and profile prefix) as the stateless op */
+  size_t input_len;
+} fontisan_batch_options;
+
+/* Runs the batch. Payload is the same packed rows as the stateless op, in the
+ * same deterministic file order; *out receives the result block (release with
+ * fontisan_result_free). If `out` is NULL the call returns FONTISAN_E_NULL
+ * without running. */
+int32_t fontisan_batch(const fontisan_batch_options *options,
+                       fontisan_result **out);
 
 #ifdef __cplusplus
 }

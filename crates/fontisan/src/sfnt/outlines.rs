@@ -20,6 +20,30 @@ use sha2::{Digest, Sha256};
 use crate::convert::ConvertError;
 use crate::json::Json;
 
+/// Parsed per-glyph outline hashes (the facade's `outline_hashes` row before
+/// JSON rendering): the outline kind, or `None` when the font has no outline
+/// data the loading mode exposes, and the SHA-256 of every glyph's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineHashes {
+    pub kind: Option<OutlineKind>,
+    pub hashes: Vec<[u8; 32]>,
+}
+
+impl OutlineHashes {
+    /// The canonical `{"kind": ..., "hashes": [...]}` JSON payload.
+    pub fn to_json(&self) -> Json {
+        let hashes = self.hashes.iter().map(|h| Json::Str(hex(h))).collect();
+        Json::Obj(vec![
+            (
+                "kind",
+                self.kind
+                    .map_or(Json::Null, |k| Json::Str(k.as_str().to_string())),
+            ),
+            ("hashes", Json::Arr(hashes)),
+        ])
+    }
+}
+
 /// The facade's `outline_hashes` for face `index` of `input` (fontisan#192
 /// gap 2): `{"kind": "glyf"|"cff"|"cff2"|null, "hashes": [hex, ...]}`, or the
 /// facade's load error (the read ops' Ruby class + message surface).
@@ -28,6 +52,13 @@ pub fn outline_hashes(input: &[u8], index: usize) -> Result<Json, ConvertError> 
     let font = Font::load(input, index, super::Options::default())
         .map_err(crate::t1::read_surface_if_type1)
         .map_err(surface)?;
+    outline_hashes_for(&font).map(|row| row.to_json())
+}
+
+/// [`outline_hashes`] over an already loaded font, so a handle reuses its
+/// cached parse instead of reloading the source bytes.
+pub fn outline_hashes_for(font: &Font<'_>) -> Result<OutlineHashes, ConvertError> {
+    let surface = |e: Error| ConvertError::new(e.class.ruby_name(), e.message.clone());
     // Ruby's `outline_data` walks glyf, CFF or CFF2, in that order; walk
     // the same set so lazy loading and malformed CFF2 match the facade.
     let walks = (font.raw_table_data("glyf").is_some() && font.raw_table_data("loca").is_some())
@@ -39,20 +70,15 @@ pub fn outline_hashes(input: &[u8], index: usize) -> Result<Json, ConvertError> 
         .map_err(surface)?
         .flatten()
     else {
-        return Ok(Json::Obj(vec![
-            ("kind", Json::Null),
-            ("hashes", Json::Arr(Vec::new())),
-        ]));
+        return Ok(OutlineHashes {
+            kind: None,
+            hashes: Vec::new(),
+        });
     };
-    let hashes = outlines
-        .hashes()
-        .iter()
-        .map(|h| Json::Str(hex(h)))
-        .collect();
-    Ok(Json::Obj(vec![
-        ("kind", Json::Str(outlines.kind.as_str().to_string())),
-        ("hashes", Json::Arr(hashes)),
-    ]))
+    Ok(OutlineHashes {
+        kind: Some(outlines.kind),
+        hashes: outlines.hashes(),
+    })
 }
 
 /// Which outline table family a font's glyphs come from.
