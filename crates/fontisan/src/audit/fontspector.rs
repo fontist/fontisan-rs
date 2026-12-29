@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::audit::ruby::{check_error, float_to_s, need, nil_method};
-use crate::audit::unicode_categories::Category;
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
+use crate::audit::unicode_categories::Category;
 use crate::sfnt::{Cmap, FeatureTable, Font, Format, LayoutTable, Name, OutlineKind, Tag};
 
 pub const REGISTRY: &[(&str, CheckFn)] = &[
@@ -66,11 +66,23 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("name/repeating_characters", name_repeating_characters),
     ("opentype/unitsperem", opentype_unitsperem),
     ("opentype/post_table_version", opentype_post_table_version),
-    ("opentype/layout_valid_feature_tags", opentype_layout_valid_feature_tags),
-    ("opentype/layout_valid_script_tags", opentype_layout_valid_script_tags),
-    ("opentype/layout_valid_language_tags", opentype_layout_valid_language_tags),
+    (
+        "opentype/layout_valid_feature_tags",
+        opentype_layout_valid_feature_tags,
+    ),
+    (
+        "opentype/layout_valid_script_tags",
+        opentype_layout_valid_script_tags,
+    ),
+    (
+        "opentype/layout_valid_language_tags",
+        opentype_layout_valid_language_tags,
+    ),
     ("opentype/postscript_name", opentype_postscript_name),
-    ("opentype/loca/maxp_num_glyphs", opentype_loca_maxp_num_glyphs),
+    (
+        "opentype/loca/maxp_num_glyphs",
+        opentype_loca_maxp_num_glyphs,
+    ),
     ("opentype/maxadvancewidth", opentype_maxadvancewidth),
     ("opentype/maxp_version", opentype_maxp_version),
     ("opentype/name/empty_records", opentype_name_empty_records),
@@ -132,10 +144,7 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("opentype/glyf_unused_data", opentype_glyf_unused_data),
     ("opentype/vendor_id", opentype_vendor_id),
     ("opentype/GDEF_spacing_marks", opentype_gdef_spacing_marks),
-    (
-        "arabic_spacing_symbols",
-        universal_arabic_spacing_symbols,
-    ),
+    ("arabic_spacing_symbols", universal_arabic_spacing_symbols),
     ("legacy_accents", universal_legacy_accents),
     ("ligature_carets", universal_ligature_carets),
     ("color_cpal_brightness", universal_color_cpal_brightness),
@@ -193,9 +202,15 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
         "opentype/glyf_non_transformed_duplicate_components",
         opentype_glyf_non_transformed_duplicate_components,
     ),
-    ("opentype/points_out_of_bounds", opentype_points_out_of_bounds),
+    (
+        "opentype/points_out_of_bounds",
+        opentype_points_out_of_bounds,
+    ),
     ("opentype/hmtx_cff_num_glyphs", opentype_hmtx_cff_num_glyphs),
-    ("opentype/name/postscript_vs_cff", opentype_name_postscript_vs_cff),
+    (
+        "opentype/name/postscript_vs_cff",
+        opentype_name_postscript_vs_cff,
+    ),
     ("googlefonts/gasp", googlefonts_gasp),
     ("googlefonts/old_ttfautohint", googlefonts_old_ttfautohint),
     ("googlefonts/name/license_url", googlefonts_name_license_url),
@@ -207,7 +222,8 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     (
         "googlefonts/name/mandatory_entries",
         googlefonts_name_mandatory_entries,
-    ),    ("valid_glyphnames", valid_glyphnames),
+    ),
+    ("valid_glyphnames", valid_glyphnames),
     ("empty_letters", empty_letters),
     ("base_has_width", base_has_width),
     ("alt_caron", alt_caron),
@@ -215,10 +231,16 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("opentype/monospace", opentype_monospace),
     ("STAT_strings", stat_strings),
     ("googlefonts/STAT/axis_order", googlefonts_stat_axis_order),
-    ("googlefonts/STAT/opsz_not_elided", googlefonts_stat_opsz_not_elided),
+    (
+        "googlefonts/STAT/opsz_not_elided",
+        googlefonts_stat_opsz_not_elided,
+    ),
     ("googlefonts/vertical_metrics", googlefonts_vertical_metrics),
     ("googlefonts/name/license", googlefonts_name_license),
-    ("googlefonts/meta/script_lang_tags", googlefonts_meta_script_lang_tags),
+    (
+        "googlefonts/meta/script_lang_tags",
+        googlefonts_meta_script_lang_tags,
+    ),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -2189,10 +2211,7 @@ fn opentype_unitsperem(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 fn post_major_minor(raw: i32) -> (u16, u16) {
     let v = raw as u32;
-    (
-        ((v >> 16) & 0xFFFF) as u16,
-        ((v & 0xFFFF) >> 12) as u16,
-    )
+    (((v >> 16) & 0xFFFF) as u16, ((v & 0xFFFF) >> 12) as u16)
 }
 
 fn opentype_post_table_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -2238,177 +2257,94 @@ fn opentype_post_table_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError
 // ── opentype/layout_valid_*_tags ───────────────────────────────────────────
 
 const VALID_FEATURE_TAGS: &[&str] = &[
-    "aalt", "abvf", "abvm", "abvs", "afrc", "akhn",
-    "blwf", "blwm", "blws", "c2pc", "c2sc", "calt",
-    "case", "ccmp", "cfar", "chws", "cjct", "clig",
-    "cpct", "cpsp", "cswh", "curs", "dist", "dlig",
-    "dnom", "dtls", "expt", "falt", "fin2", "fin3",
-    "fina", "flac", "frac", "fwid", "half", "haln",
-    "halt", "hist", "hkna", "hlig", "hngl", "hojo",
-    "hwid", "init", "isol", "ital", "jalt", "jp04",
-    "jp78", "jp83", "jp90", "kern", "lfbd", "liga",
-    "ljmo", "lnum", "locl", "ltra", "ltrm", "mark",
-    "med2", "medi", "mgrk", "mkmk", "mset", "nalt",
-    "nlck", "nukt", "numr", "onum", "opbd", "ordn",
-    "ornm", "palt", "pcap", "pkna", "pnum", "pref",
-    "pres", "pstf", "psts", "pwid", "qwid", "rand",
-    "rclt", "rkrf", "rlig", "rphf", "rtbd", "rtla",
-    "rtlm", "ruby", "rvrn", "salt", "sinf", "size",
-    "smcp", "smpl", "ssty", "stch", "subs", "sups",
-    "swsh", "titl", "tjmo", "tnam", "tnum", "trad",
-    "twid", "unic", "valt", "vatu", "vchw", "vert",
-    "vhal", "vjmo", "vkna", "vkrn", "vpal", "vrt2",
+    "aalt", "abvf", "abvm", "abvs", "afrc", "akhn", "blwf", "blwm", "blws", "c2pc", "c2sc", "calt",
+    "case", "ccmp", "cfar", "chws", "cjct", "clig", "cpct", "cpsp", "cswh", "curs", "dist", "dlig",
+    "dnom", "dtls", "expt", "falt", "fin2", "fin3", "fina", "flac", "frac", "fwid", "half", "haln",
+    "halt", "hist", "hkna", "hlig", "hngl", "hojo", "hwid", "init", "isol", "ital", "jalt", "jp04",
+    "jp78", "jp83", "jp90", "kern", "lfbd", "liga", "ljmo", "lnum", "locl", "ltra", "ltrm", "mark",
+    "med2", "medi", "mgrk", "mkmk", "mset", "nalt", "nlck", "nukt", "numr", "onum", "opbd", "ordn",
+    "ornm", "palt", "pcap", "pkna", "pnum", "pref", "pres", "pstf", "psts", "pwid", "qwid", "rand",
+    "rclt", "rkrf", "rlig", "rphf", "rtbd", "rtla", "rtlm", "ruby", "rvrn", "salt", "sinf", "size",
+    "smcp", "smpl", "ssty", "stch", "subs", "sups", "swsh", "titl", "tjmo", "tnam", "tnum", "trad",
+    "twid", "unic", "valt", "vatu", "vchw", "vert", "vhal", "vjmo", "vkna", "vkrn", "vpal", "vrt2",
     "vrtr", "zero",
 ];
 const VALID_SCRIPT_TAGS: &[&str] = &[
-    "adlm", "ahom", "hluw", "arab", "armn", "avst",
-    "bali", "bamu", "bass", "batk", "beng", "bng2",
-    "berf", "bhks", "bopo", "brah", "brai", "bugi",
-    "buhd", "byzm", "cans", "cari", "aghb", "cakm",
-    "cham", "cher", "chrs", "hani", "copt", "cprt",
-    "cpmn", "cyrl", "DFLT", "dsrt", "deva", "dev2",
-    "diak", "dogr", "dupl", "egyp", "elba", "elym",
-    "ethi", "gara", "geor", "glag", "goth", "gran",
-    "grek", "gujr", "gjr2", "gong", "guru", "gur2",
-    "gukh", "hang", "jamo", "rohg", "hano", "hatr",
-    "hebr", "kana", "armi", "phli", "prti", "java",
-    "jurc", "kthi", "knda", "knd2", "kana", "kawi",
-    "kali", "khar", "kits", "khmr", "khoj", "sind",
-    "krai", "lao ", "latn", "lepc", "limb", "lina",
-    "linb", "lisu", "lyci", "lydi", "mahj", "maka",
-    "mlym", "mlm2", "mand", "mani", "marc", "gonm",
-    "math", "medf", "mtei", "mend", "merc", "mero",
-    "plrd", "modi", "mong", "mroo", "mult", "musc",
-    "mymr", "mym2", "nbat", "nagm", "nand", "newa",
-    "talu", "nko ", "nshu", "hmnp", "orya", "ory2",
-    "ogam", "olck", "onao", "ital", "hung", "narb",
-    "perm", "xpeo", "sogo", "sarb", "orkh", "ougr",
-    "osge", "osma", "hmng", "palm", "pauc", "phag",
-    "phnx", "pcun", "phlp", "rjng", "runr", "samr",
-    "saur", "seal", "shrd", "shaw", "sidd", "sidt",
-    "sgnw", "sinh", "sogd", "sora", "soyo", "xsux",
-    "sund", "sunu", "sylo", "syrc", "tglg", "tagb",
-    "tale", "lana", "tavt", "tayo", "takr", "taml",
-    "tml2", "tnsa", "tang", "telu", "tel2", "thaa",
-    "thai", "tibt", "tfng", "tirh", "todr", "tols",
-    "toto", "tutg", "ugar", "vai ", "vith", "wcho",
-    "wara", "yezi", "yi  ", "zanb",
+    "adlm", "ahom", "hluw", "arab", "armn", "avst", "bali", "bamu", "bass", "batk", "beng", "bng2",
+    "berf", "bhks", "bopo", "brah", "brai", "bugi", "buhd", "byzm", "cans", "cari", "aghb", "cakm",
+    "cham", "cher", "chrs", "hani", "copt", "cprt", "cpmn", "cyrl", "DFLT", "dsrt", "deva", "dev2",
+    "diak", "dogr", "dupl", "egyp", "elba", "elym", "ethi", "gara", "geor", "glag", "goth", "gran",
+    "grek", "gujr", "gjr2", "gong", "guru", "gur2", "gukh", "hang", "jamo", "rohg", "hano", "hatr",
+    "hebr", "kana", "armi", "phli", "prti", "java", "jurc", "kthi", "knda", "knd2", "kana", "kawi",
+    "kali", "khar", "kits", "khmr", "khoj", "sind", "krai", "lao ", "latn", "lepc", "limb", "lina",
+    "linb", "lisu", "lyci", "lydi", "mahj", "maka", "mlym", "mlm2", "mand", "mani", "marc", "gonm",
+    "math", "medf", "mtei", "mend", "merc", "mero", "plrd", "modi", "mong", "mroo", "mult", "musc",
+    "mymr", "mym2", "nbat", "nagm", "nand", "newa", "talu", "nko ", "nshu", "hmnp", "orya", "ory2",
+    "ogam", "olck", "onao", "ital", "hung", "narb", "perm", "xpeo", "sogo", "sarb", "orkh", "ougr",
+    "osge", "osma", "hmng", "palm", "pauc", "phag", "phnx", "pcun", "phlp", "rjng", "runr", "samr",
+    "saur", "seal", "shrd", "shaw", "sidd", "sidt", "sgnw", "sinh", "sogd", "sora", "soyo", "xsux",
+    "sund", "sunu", "sylo", "syrc", "tglg", "tagb", "tale", "lana", "tavt", "tayo", "takr", "taml",
+    "tml2", "tnsa", "tang", "telu", "tel2", "thaa", "thai", "tibt", "tfng", "tirh", "todr", "tols",
+    "toto", "tutg", "ugar", "vai ", "vith", "wcho", "wara", "yezi", "yi  ", "zanb",
 ];
 const VALID_LANG_TAGS: &[&str] = &[
-    "AAQ ", "ABA ", "ABK ", "ACH ", "ACR ", "ACY ",
-    "ADY ", "AFK ", "AFR ", "AGW ", "AIO ", "AKA ",
-    "AKB ", "ALS ", "ALT ", "AMH ", "ANG ", "APPH",
-    "ARA ", "ARG ", "ARI ", "ARK ", "ASM ", "AST ",
-    "ATH ", "ATS ", "AVN ", "AVR ", "AWA ", "AYM ",
-    "AZB ", "AZE ", "BAD ", "BAD0", "BAG ", "BAL ",
-    "BAN ", "BAR ", "BAU ", "BBC ", "BBR ", "BCH ",
-    "BCR ", "BDC ", "BDY ", "BEL ", "BEM ", "BEN ",
-    "BGC ", "BGQ ", "BGR ", "BHI ", "BHO ", "BIK ",
-    "BIL ", "BIS ", "BJJ ", "BKF ", "BLI ", "BLK ",
-    "BLN ", "BLT ", "BMB ", "BML ", "BOS ", "BPY ",
-    "BRE ", "BRH ", "BRI ", "BRM ", "BRX ", "BSH ",
-    "BSK ", "BTD ", "BTI ", "BTK ", "BTM ", "BTS ",
-    "BTX ", "BTZ ", "BUG ", "BYV ", "CAK ", "CAT ",
-    "CAY ", "CBG ", "CBK ", "CCHN", "CEB ", "CGG ",
-    "CHA ", "CHE ", "CHG ", "CHH ", "CHI ", "CHK ",
-    "CHK0", "CHO ", "CHP ", "CHR ", "CHU ", "CHY ",
-    "CJA ", "CJM ", "CMI ", "CMR ", "COO ", "COP ",
-    "COR ", "COS ", "CPP ", "CRE ", "CRR ", "CRT ",
-    "CSB ", "CSL ", "CSY ", "CTG ", "CTO ", "CTT ",
-    "CUK ", "DAG ", "DAN ", "DAR ", "DAX ", "DCR ",
-    "DEU ", "DGO ", "DGR ", "DHG ", "DHV ", "DIQ ",
-    "DIV ", "DJR ", "DJR0", "DNG ", "DNJ ", "DNK ",
-    "DRI ", "DUJ ", "DUN ", "DZN ", "EBI ", "ECR ",
-    "EDO ", "EFI ", "ELL ", "EMK ", "EMP ", "ENG ",
-    "ERZ ", "ESP ", "ESU ", "ETI ", "EUQ ", "EVK ",
-    "EVN ", "EWE ", "FAN ", "FAN0", "FAR ", "FAT ",
-    "FIN ", "FJI ", "FLE ", "FMP ", "FNE ", "FON ",
-    "FOS ", "FRA ", "FRC ", "FRI ", "FRL ", "FRP ",
-    "FTA ", "FUL ", "FUV ", "GAD ", "GAE ", "GAG ",
-    "GAL ", "GAR ", "GAW ", "GEZ ", "GIH ", "GIL ",
-    "GIL0", "GKP ", "GLK ", "GMZ ", "GNN ", "GOG ",
-    "GON ", "GRN ", "GRO ", "GUA ", "GUC ", "GUF ",
-    "GUJ ", "GUZ ", "HAI ", "HAI0", "HAL ", "HAR ",
-    "HAU ", "HAW ", "HAY ", "HAZ ", "HBN ", "HEI ",
-    "HER ", "HIL ", "HIN ", "HMA ", "HMD ", "HMN ",
-    "HMO ", "HMZ ", "HND ", "HO  ", "HRI ", "HRV ",
-    "HUN ", "HUR ", "HYE ", "HYE0", "IBA ", "IBB ",
-    "IBO ", "IDO ", "IJO ", "ILE ", "ILO ", "INA ",
-    "IND ", "ING ", "INU ", "INUK", "IPK ", "IPPH",
-    "IRI ", "IRT ", "IRU ", "ISL ", "ISM ", "ITA ",
-    "IWR ", "JAM ", "JAN ", "JAV ", "JBO ", "JCT ",
-    "JDT ", "JII ", "JUD ", "JUL ", "KAB ", "KAB0",
-    "KAC ", "KAL ", "KAN ", "KAR ", "KAT ", "KAW ",
-    "KAZ ", "KBC ", "KDE ", "KEA ", "KEB ", "KEK ",
-    "KGE ", "KGF ", "KHA ", "KHK ", "KHM ", "KHS ",
-    "KHT ", "KHV ", "KHW ", "KIK ", "KIR ", "KIS ",
-    "KIU ", "KJD ", "KJJ ", "KJP ", "KJZ ", "KKN ",
-    "KLM ", "KMB ", "KMG ", "KMN ", "KMO ", "KMS ",
-    "KMZ ", "KNR ", "KOD ", "KOH ", "KOK ", "KOM ",
-    "KON ", "KON0", "KOP ", "KOR ", "KOS ", "KOZ ",
-    "KPL ", "KRI ", "KRK ", "KRL ", "KRM ", "KRN ",
-    "KRT ", "KSH ", "KSH0", "KSI ", "KSM ", "KSU ",
-    "KSW ", "KUA ", "KUI ", "KUL ", "KUM ", "KUR ",
-    "KUU ", "KUY ", "KVQ ", "KWK ", "KYK ", "KYU ",
-    "LAD ", "LAH ", "LAK ", "LAM ", "LAO ", "LAT ",
-    "LAZ ", "LCR ", "LDK ", "LEF ", "LEZ ", "LIJ ",
-    "LIM ", "LIN ", "LIS ", "LIV ", "LJP ", "LKI ",
-    "LMA ", "LMB ", "LMO ", "LMW ", "LOM ", "LPO ",
-    "LRC ", "LSB ", "LSM ", "LTH ", "LTZ ", "LUA ",
-    "LUB ", "LUG ", "LUH ", "LUO ", "LUT ", "LVI ",
-    "MAD ", "MAG ", "MAH ", "MAJ ", "MAK ", "MAL ",
-    "MAM ", "MAN ", "MAP ", "MAR ", "MAW ", "MBN ",
-    "MBO ", "MCH ", "MCR ", "MDE ", "MDR ", "MEN ",
-    "MER ", "MEV ", "MFA ", "MFE ", "MIN ", "MIZ ",
-    "MKD ", "MKR ", "MKW ", "MLE ", "MLG ", "MLN ",
-    "MLR ", "MLY ", "MND ", "MNG ", "MNI ", "MNK ",
-    "MNX ", "MOH ", "MOK ", "MOL ", "MON ", "MONT",
-    "MOR ", "MOS ", "MRI ", "MTH ", "MTS ", "MUN ",
-    "MUS ", "MWL ", "MWW ", "MYN ", "MZN ", "NAG ",
-    "NAH ", "NAN ", "NAP ", "NAS ", "NAU ", "NAV ",
-    "NCR ", "NDB ", "NDC ", "NDG ", "NDS ", "NEP ",
-    "NEW ", "NGA ", "NGR ", "NHC ", "NIS ", "NIU ",
-    "NKL ", "NKO ", "NLD ", "NOE ", "NOG ", "NOP ",
-    "NOR ", "NOV ", "NSM ", "NSO ", "NTA ", "NTO ",
-    "NUK ", "NYM ", "NYN ", "NZA ", "OCI ", "OCR ",
-    "OJB ", "ONE ", "ONO ", "ORI ", "ORO ", "OSS ",
-    "PAA ", "PAG ", "PAL ", "PAM ", "PAN ", "PAP ",
-    "PAP0", "PAS ", "PAU ", "PCC ", "PCD ", "PDC ",
-    "PGR ", "PHK ", "PIH ", "PIL ", "PLG ", "PLG0",
-    "PLK ", "PMS ", "PNB ", "POH ", "PON ", "PRO ",
-    "PTG ", "PWO ", "QIN ", "QUC ", "QUH ", "QUZ ",
-    "QVI ", "QWH ", "RAJ ", "RAR ", "RBU ", "RCR ",
-    "REJ ", "RIA ", "RHG ", "RIF ", "RIT ", "RKW ",
-    "RMS ", "RMY ", "ROM ", "ROY ", "RSY ", "RTM ",
-    "RUA ", "RUN ", "RUP ", "RUS ", "SAD ", "SAN ",
-    "SAS ", "SAT ", "SAY ", "SCN ", "SCO ", "SCS ",
-    "SEE ", "SEK ", "SEL ", "SFM ", "SGA ", "SGO ",
-    "SGS ", "SHI ", "SHN ", "SIB ", "SID ", "SIG ",
-    "SJA ", "SJE ", "SJU ", "SKS ", "SKY ", "SLA ",
-    "SLV ", "SML ", "SMO ", "SNA ", "SNA0", "SND ",
-    "SNH ", "SNK ", "SOG ", "SOP ", "SOT ", "SQI ",
-    "SRB ", "SRD ", "SRK ", "SRR ", "SSL ", "SSM ",
-    "STR ", "STQ ", "SUK ", "SUN ", "SUR ", "SVA ",
-    "SVE ", "SWA ", "SWK ", "SWZ ", "SXT ", "SXU ",
-    "SYL ", "SYR ", "SYRE", "SYRJ", "SYRN", "SZL ",
-    "TAB ", "TAJ ", "TAM ", "TAQ ", "TAT ", "TBV ",
-    "TCR ", "TDC ", "TDD ", "TEL ", "TET ", "TGL ",
-    "TGN ", "TGR ", "TGY ", "THA ", "THT ", "THP ",
-    "THV ", "THZ ", "TIB ", "TIV ", "TJL ", "TKM ",
-    "TLI ", "TMH ", "TLY ", "TMN ", "TNA ", "TNE ",
-    "TNG ", "TOD ", "TOD0", "TPI ", "TRK ", "TSG ",
-    "TSJ ", "TTQ ", "TUA ", "TUL ", "TUM ", "TUS ",
-    "TUV ", "TVL ", "TWI ", "TYZ ", "TZM ", "TZO ",
-    "UDI ", "UDM ", "UKR ", "UMB ", "UPPH", "URD ",
-    "USB ", "UYG ", "UZB ", "VEC ", "VEN ", "VIT ",
-    "VOL ", "VRO ", "WA  ", "WAG ", "WAR ", "WBL ",
-    "WCI ", "WCR ", "WDT ", "WEL ", "WLF ", "WLN ",
-    "WTM ", "WYN ", "XBD ", "XHS ", "XJB ", "XKF ",
-    "XOG ", "XPE ", "XUB ", "XUJ ", "YAK ", "YAO ",
-    "YAP ", "YBA ", "YCR ", "YGP ", "YIC ", "YIM ",
-    "YNA ", "YUF ", "YWQ ", "ZEA ", "ZGH ", "ZHA ",
-    "ZHH ", "ZHP ", "ZHS ", "ZHT ", "ZHTM", "ZND ",
-    "ZUL ", "ZZA ",
+    "AAQ ", "ABA ", "ABK ", "ACH ", "ACR ", "ACY ", "ADY ", "AFK ", "AFR ", "AGW ", "AIO ", "AKA ",
+    "AKB ", "ALS ", "ALT ", "AMH ", "ANG ", "APPH", "ARA ", "ARG ", "ARI ", "ARK ", "ASM ", "AST ",
+    "ATH ", "ATS ", "AVN ", "AVR ", "AWA ", "AYM ", "AZB ", "AZE ", "BAD ", "BAD0", "BAG ", "BAL ",
+    "BAN ", "BAR ", "BAU ", "BBC ", "BBR ", "BCH ", "BCR ", "BDC ", "BDY ", "BEL ", "BEM ", "BEN ",
+    "BGC ", "BGQ ", "BGR ", "BHI ", "BHO ", "BIK ", "BIL ", "BIS ", "BJJ ", "BKF ", "BLI ", "BLK ",
+    "BLN ", "BLT ", "BMB ", "BML ", "BOS ", "BPY ", "BRE ", "BRH ", "BRI ", "BRM ", "BRX ", "BSH ",
+    "BSK ", "BTD ", "BTI ", "BTK ", "BTM ", "BTS ", "BTX ", "BTZ ", "BUG ", "BYV ", "CAK ", "CAT ",
+    "CAY ", "CBG ", "CBK ", "CCHN", "CEB ", "CGG ", "CHA ", "CHE ", "CHG ", "CHH ", "CHI ", "CHK ",
+    "CHK0", "CHO ", "CHP ", "CHR ", "CHU ", "CHY ", "CJA ", "CJM ", "CMI ", "CMR ", "COO ", "COP ",
+    "COR ", "COS ", "CPP ", "CRE ", "CRR ", "CRT ", "CSB ", "CSL ", "CSY ", "CTG ", "CTO ", "CTT ",
+    "CUK ", "DAG ", "DAN ", "DAR ", "DAX ", "DCR ", "DEU ", "DGO ", "DGR ", "DHG ", "DHV ", "DIQ ",
+    "DIV ", "DJR ", "DJR0", "DNG ", "DNJ ", "DNK ", "DRI ", "DUJ ", "DUN ", "DZN ", "EBI ", "ECR ",
+    "EDO ", "EFI ", "ELL ", "EMK ", "EMP ", "ENG ", "ERZ ", "ESP ", "ESU ", "ETI ", "EUQ ", "EVK ",
+    "EVN ", "EWE ", "FAN ", "FAN0", "FAR ", "FAT ", "FIN ", "FJI ", "FLE ", "FMP ", "FNE ", "FON ",
+    "FOS ", "FRA ", "FRC ", "FRI ", "FRL ", "FRP ", "FTA ", "FUL ", "FUV ", "GAD ", "GAE ", "GAG ",
+    "GAL ", "GAR ", "GAW ", "GEZ ", "GIH ", "GIL ", "GIL0", "GKP ", "GLK ", "GMZ ", "GNN ", "GOG ",
+    "GON ", "GRN ", "GRO ", "GUA ", "GUC ", "GUF ", "GUJ ", "GUZ ", "HAI ", "HAI0", "HAL ", "HAR ",
+    "HAU ", "HAW ", "HAY ", "HAZ ", "HBN ", "HEI ", "HER ", "HIL ", "HIN ", "HMA ", "HMD ", "HMN ",
+    "HMO ", "HMZ ", "HND ", "HO  ", "HRI ", "HRV ", "HUN ", "HUR ", "HYE ", "HYE0", "IBA ", "IBB ",
+    "IBO ", "IDO ", "IJO ", "ILE ", "ILO ", "INA ", "IND ", "ING ", "INU ", "INUK", "IPK ", "IPPH",
+    "IRI ", "IRT ", "IRU ", "ISL ", "ISM ", "ITA ", "IWR ", "JAM ", "JAN ", "JAV ", "JBO ", "JCT ",
+    "JDT ", "JII ", "JUD ", "JUL ", "KAB ", "KAB0", "KAC ", "KAL ", "KAN ", "KAR ", "KAT ", "KAW ",
+    "KAZ ", "KBC ", "KDE ", "KEA ", "KEB ", "KEK ", "KGE ", "KGF ", "KHA ", "KHK ", "KHM ", "KHS ",
+    "KHT ", "KHV ", "KHW ", "KIK ", "KIR ", "KIS ", "KIU ", "KJD ", "KJJ ", "KJP ", "KJZ ", "KKN ",
+    "KLM ", "KMB ", "KMG ", "KMN ", "KMO ", "KMS ", "KMZ ", "KNR ", "KOD ", "KOH ", "KOK ", "KOM ",
+    "KON ", "KON0", "KOP ", "KOR ", "KOS ", "KOZ ", "KPL ", "KRI ", "KRK ", "KRL ", "KRM ", "KRN ",
+    "KRT ", "KSH ", "KSH0", "KSI ", "KSM ", "KSU ", "KSW ", "KUA ", "KUI ", "KUL ", "KUM ", "KUR ",
+    "KUU ", "KUY ", "KVQ ", "KWK ", "KYK ", "KYU ", "LAD ", "LAH ", "LAK ", "LAM ", "LAO ", "LAT ",
+    "LAZ ", "LCR ", "LDK ", "LEF ", "LEZ ", "LIJ ", "LIM ", "LIN ", "LIS ", "LIV ", "LJP ", "LKI ",
+    "LMA ", "LMB ", "LMO ", "LMW ", "LOM ", "LPO ", "LRC ", "LSB ", "LSM ", "LTH ", "LTZ ", "LUA ",
+    "LUB ", "LUG ", "LUH ", "LUO ", "LUT ", "LVI ", "MAD ", "MAG ", "MAH ", "MAJ ", "MAK ", "MAL ",
+    "MAM ", "MAN ", "MAP ", "MAR ", "MAW ", "MBN ", "MBO ", "MCH ", "MCR ", "MDE ", "MDR ", "MEN ",
+    "MER ", "MEV ", "MFA ", "MFE ", "MIN ", "MIZ ", "MKD ", "MKR ", "MKW ", "MLE ", "MLG ", "MLN ",
+    "MLR ", "MLY ", "MND ", "MNG ", "MNI ", "MNK ", "MNX ", "MOH ", "MOK ", "MOL ", "MON ", "MONT",
+    "MOR ", "MOS ", "MRI ", "MTH ", "MTS ", "MUN ", "MUS ", "MWL ", "MWW ", "MYN ", "MZN ", "NAG ",
+    "NAH ", "NAN ", "NAP ", "NAS ", "NAU ", "NAV ", "NCR ", "NDB ", "NDC ", "NDG ", "NDS ", "NEP ",
+    "NEW ", "NGA ", "NGR ", "NHC ", "NIS ", "NIU ", "NKL ", "NKO ", "NLD ", "NOE ", "NOG ", "NOP ",
+    "NOR ", "NOV ", "NSM ", "NSO ", "NTA ", "NTO ", "NUK ", "NYM ", "NYN ", "NZA ", "OCI ", "OCR ",
+    "OJB ", "ONE ", "ONO ", "ORI ", "ORO ", "OSS ", "PAA ", "PAG ", "PAL ", "PAM ", "PAN ", "PAP ",
+    "PAP0", "PAS ", "PAU ", "PCC ", "PCD ", "PDC ", "PGR ", "PHK ", "PIH ", "PIL ", "PLG ", "PLG0",
+    "PLK ", "PMS ", "PNB ", "POH ", "PON ", "PRO ", "PTG ", "PWO ", "QIN ", "QUC ", "QUH ", "QUZ ",
+    "QVI ", "QWH ", "RAJ ", "RAR ", "RBU ", "RCR ", "REJ ", "RIA ", "RHG ", "RIF ", "RIT ", "RKW ",
+    "RMS ", "RMY ", "ROM ", "ROY ", "RSY ", "RTM ", "RUA ", "RUN ", "RUP ", "RUS ", "SAD ", "SAN ",
+    "SAS ", "SAT ", "SAY ", "SCN ", "SCO ", "SCS ", "SEE ", "SEK ", "SEL ", "SFM ", "SGA ", "SGO ",
+    "SGS ", "SHI ", "SHN ", "SIB ", "SID ", "SIG ", "SJA ", "SJE ", "SJU ", "SKS ", "SKY ", "SLA ",
+    "SLV ", "SML ", "SMO ", "SNA ", "SNA0", "SND ", "SNH ", "SNK ", "SOG ", "SOP ", "SOT ", "SQI ",
+    "SRB ", "SRD ", "SRK ", "SRR ", "SSL ", "SSM ", "STR ", "STQ ", "SUK ", "SUN ", "SUR ", "SVA ",
+    "SVE ", "SWA ", "SWK ", "SWZ ", "SXT ", "SXU ", "SYL ", "SYR ", "SYRE", "SYRJ", "SYRN", "SZL ",
+    "TAB ", "TAJ ", "TAM ", "TAQ ", "TAT ", "TBV ", "TCR ", "TDC ", "TDD ", "TEL ", "TET ", "TGL ",
+    "TGN ", "TGR ", "TGY ", "THA ", "THT ", "THP ", "THV ", "THZ ", "TIB ", "TIV ", "TJL ", "TKM ",
+    "TLI ", "TMH ", "TLY ", "TMN ", "TNA ", "TNE ", "TNG ", "TOD ", "TOD0", "TPI ", "TRK ", "TSG ",
+    "TSJ ", "TTQ ", "TUA ", "TUL ", "TUM ", "TUS ", "TUV ", "TVL ", "TWI ", "TYZ ", "TZM ", "TZO ",
+    "UDI ", "UDM ", "UKR ", "UMB ", "UPPH", "URD ", "USB ", "UYG ", "UZB ", "VEC ", "VEN ", "VIT ",
+    "VOL ", "VRO ", "WA  ", "WAG ", "WAR ", "WBL ", "WCI ", "WCR ", "WDT ", "WEL ", "WLF ", "WLN ",
+    "WTM ", "WYN ", "XBD ", "XHS ", "XJB ", "XKF ", "XOG ", "XPE ", "XUB ", "XUJ ", "YAK ", "YAO ",
+    "YAP ", "YBA ", "YCR ", "YGP ", "YIC ", "YIM ", "YNA ", "YUF ", "YWQ ", "ZEA ", "ZGH ", "ZHA ",
+    "ZHH ", "ZHP ", "ZHS ", "ZHT ", "ZHTM", "ZND ", "ZUL ", "ZZA ",
 ];
 
 fn tag_str(tag: &Tag) -> String {
@@ -2536,10 +2472,7 @@ fn opentype_postscript_name(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         let Some(value) = name.decode(rec) else {
             continue;
         };
-        if value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        if value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             continue;
         }
         v.push(err(
@@ -2637,7 +2570,10 @@ fn opentype_maxp_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 fn supported_name_encoding(platform_id: u16, encoding_id: u16) -> bool {
     platform_id == 0
-        || matches!((platform_id, encoding_id), (1, 0) | (3, 0) | (3, 1) | (3, 10))
+        || matches!(
+            (platform_id, encoding_id),
+            (1, 0) | (3, 0) | (3, 1) | (3, 10)
+        )
 }
 
 fn opentype_name_empty_records(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -2677,9 +2613,7 @@ fn opentype_name_empty_records(font: &Font<'_>) -> Result<Vec<Issue>, CheckError
 
 // ── opentype/name/postscript_name_consistency ──────────────────────────────
 
-fn opentype_name_postscript_name_consistency(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn opentype_name_postscript_name_consistency(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("name") {
         return Ok(vec![]);
     }
@@ -2742,7 +2676,10 @@ fn opentype_name_match_familyname_fullfont(font: &Font<'_>) -> Result<Vec<Issue>
         .flat_map(|id| name_strings(name.as_ref(), *id))
         .collect();
     for value in &full_names {
-        if family_names.iter().any(|family| value.starts_with(family.as_str())) {
+        if family_names
+            .iter()
+            .any(|family| value.starts_with(family.as_str()))
+        {
             continue;
         }
         return Ok(vec![err(
@@ -2857,9 +2794,7 @@ fn opentype_code_pages(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 // ── opentype/varfont/same_size_instance_records ────────────────────────────
 
-fn opentype_varfont_same_size_instance_records(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn opentype_varfont_same_size_instance_records(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("fvar") {
         return Ok(vec![]);
     }
@@ -2954,9 +2889,7 @@ fn opentype_fvar_registered_axis_tags(font: &Font<'_>) -> Result<Vec<Issue>, Che
         let tag = axis.tag.clone();
         let lower = tag.to_lowercase();
         let loc = format!("fvar.axes.{tag}");
-        if let Some((_, registered_name)) =
-            REGISTERED_AXIS_TAGS.iter().find(|(t, _)| *t == lower)
-        {
+        if let Some((_, registered_name)) = REGISTERED_AXIS_TAGS.iter().find(|(t, _)| *t == lower) {
             if tag != lower {
                 v.push(err(
                     "opentype/fvar/registered_axis_tags",
@@ -3020,11 +2953,9 @@ fn opentype_caret_slope(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             "hhea.caretSlopeRise",
         )]);
     }
-    let hhea_angle =
-        (-f64::from(run) / f64::from(rise)).atan() * 180.0 / std::f64::consts::PI;
-    let expected_run = (-(post_italic_angle * std::f64::consts::PI / 180.0).tan()
-        * f64::from(upem))
-    .round() as i64;
+    let hhea_angle = (-f64::from(run) / f64::from(rise)).atan() * 180.0 / std::f64::consts::PI;
+    let expected_run = (-(post_italic_angle * std::f64::consts::PI / 180.0).tan() * f64::from(upem))
+        .round() as i64;
     let expected_rise: i64 = if expected_run == 0 {
         1
     } else {
@@ -3119,16 +3050,13 @@ fn opentype_xavgcharwidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
                     return Err(CheckError::new(
                         "RuntimeError",
                         "Missing glyph in font for average character width calculation",
-                    ))
+                    ));
                 }
             }
         }
         let mut sum: i64 = 0;
         for (i, (_, weight)) in AVG_CHAR_WEIGHTS.iter().enumerate() {
-            let advance = hmtx
-                .advance_width(ids[i])
-                .map(i64::from)
-                .unwrap_or(0);
+            let advance = hmtx.advance_width(ids[i]).map(i64::from).unwrap_or(0);
             sum += advance * i64::from(*weight);
         }
         (
@@ -3312,12 +3240,7 @@ fn opentype_fvar_regular_coords_correct(font: &Font<'_>) -> Result<Vec<Issue>, C
             "fvar.instances",
         )]);
     };
-    let get = |axis: &str| {
-        regular
-            .iter()
-            .find(|(t, _)| t == axis)
-            .map(|(_, v)| *v)
-    };
+    let get = |axis: &str| regular.iter().find(|(t, _)| t == axis).map(|(_, v)| *v);
     let mut issues = Vec::new();
     for (axis, expected) in REGULAR_COORDINATE_EXPECTATIONS {
         if let Some(actual) = get(axis) {
@@ -3424,9 +3347,7 @@ fn opentype_font_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 const FOUNDRY_REGISTERED_AXIS_TAGS: [&str; 5] = ["ital", "opsz", "slnt", "wdth", "wght"];
 
-fn opentype_varfont_foundry_defined_tag_name(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn opentype_varfont_foundry_defined_tag_name(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("fvar") {
         return Ok(vec![]);
     }
@@ -3450,16 +3371,11 @@ fn opentype_varfont_foundry_defined_tag_name(
                 &loc,
             ));
         }
-        let first_ok = tag
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase());
+        let first_ok = tag.chars().next().is_some_and(|c| c.is_ascii_uppercase());
         if !first_ok {
             issues.push(err(
                 "opentype/varfont/foundry_defined_tag_name",
-                format!(
-                    "Foundry-defined axis tag {tag} must begin with an uppercase letter"
-                ),
+                format!("Foundry-defined axis tag {tag} must begin with an uppercase letter"),
                 &loc,
             ));
         } else if !tag
@@ -3488,9 +3404,7 @@ fn format_coords_debug(raw: &[i32]) -> String {
     format!("[{}]", vals.join(", "))
 }
 
-fn opentype_varfont_distinct_instance_records(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn opentype_varfont_distinct_instance_records(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("fvar") {
         return Ok(vec![]);
     }
@@ -3761,7 +3675,10 @@ fn opentype_family_naming_recommendations(font: &Font<'_>) -> Result<Vec<Issue>,
             if value.len() > max {
                 issues.push(info(
                     "opentype/family_naming_recommendations",
-                    format!("{label} (\"{value}\") is too long ({} > {max})", value.len()),
+                    format!(
+                        "{label} (\"{value}\") is too long ({} > {max})",
+                        value.len()
+                    ),
                     &format!("name.nameID.{id}"),
                 ));
             }
@@ -3867,9 +3784,7 @@ fn opentype_gdef_spacing_marks(font: &Font<'_>) -> Result<Vec<Issue>, CheckError
     let spacing: Vec<u16> = cd
         .entries()
         .into_iter()
-        .filter(|&(gid, class)| {
-            class == 3 && hmtx.advance_width(u32::from(gid)).unwrap_or(0) > 0
-        })
+        .filter(|&(gid, class)| class == 3 && hmtx.advance_width(u32::from(gid)).unwrap_or(0) > 0)
         .map(|(gid, _)| gid)
         .collect();
     if spacing.is_empty() {
@@ -3892,8 +3807,8 @@ fn opentype_gdef_spacing_marks(font: &Font<'_>) -> Result<Vec<Issue>, CheckError
 // ── arabic_spacing_symbols ─────────────────────────────────────────────────
 
 const ARABIC_SPACING_SYMBOLS: [u32; 17] = [
-    0xFBB2, 0xFBB3, 0xFBB4, 0xFBB5, 0xFBB6, 0xFBB7, 0xFBB8, 0xFBB9, 0xFBBA, 0xFBBB, 0xFBBC,
-    0xFBBD, 0xFBBE, 0xFBBF, 0xFBC0, 0xFBC1, 0xFBC2,
+    0xFBB2, 0xFBB3, 0xFBB4, 0xFBB5, 0xFBB6, 0xFBB7, 0xFBB8, 0xFBB9, 0xFBBA, 0xFBBB, 0xFBBC, 0xFBBD,
+    0xFBBE, 0xFBBF, 0xFBC0, 0xFBC1, 0xFBC2,
 ];
 
 fn universal_arabic_spacing_symbols(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -3921,8 +3836,8 @@ fn universal_arabic_spacing_symbols(font: &Font<'_>) -> Result<Vec<Issue>, Check
 // ── legacy_accents ─────────────────────────────────────────────────────────
 
 const LEGACY_ACCENTS: [u32; 13] = [
-    0x00A8, 0x02D9, 0x0060, 0x00B4, 0x02DD, 0x02C6, 0x02C7, 0x02D8, 0x02DA, 0x02DC, 0x00AF,
-    0x00B8, 0x02DB,
+    0x00A8, 0x02D9, 0x0060, 0x00B4, 0x02DD, 0x02C6, 0x02C7, 0x02D8, 0x02DA, 0x02DC, 0x00AF, 0x00B8,
+    0x02DB,
 ];
 
 fn universal_legacy_accents(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -4113,9 +4028,7 @@ fn universal_fontdata_namecheck(_font: &Font<'_>) -> Result<Vec<Issue>, CheckErr
 
 // ── googlefonts/name/familyname_first_char ─────────────────────────────────
 
-fn googlefonts_name_familyname_first_char(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn googlefonts_name_familyname_first_char(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("name") {
         return Ok(vec![]);
     }
@@ -4137,19 +4050,14 @@ fn googlefonts_name_familyname_first_char(
 
 // ── googlefonts/name/description_max_length ────────────────────────────────
 
-fn googlefonts_name_description_max_length(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn googlefonts_name_description_max_length(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("name") {
         return Ok(vec![]);
     }
     let Some(name) = font.name().map_err(check_error)? else {
         return Ok(vec![]);
     };
-    if !name_strings(Some(&name), 10)
-        .iter()
-        .any(|s| s.len() > 200)
-    {
+    if !name_strings(Some(&name), 10).iter().any(|s| s.len() > 200) {
         return Ok(vec![]);
     }
     Ok(vec![warn(
@@ -4280,10 +4188,7 @@ fn illegal_particle_version_number(word: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
-    rest[0].is_ascii_digit()
-        && rest
-            .iter()
-            .all(|c| c.is_ascii_digit() || *c == '.')
+    rest[0].is_ascii_digit() && rest.iter().all(|c| c.is_ascii_digit() || *c == '.')
 }
 
 fn googlefonts_name_illegal_particles(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -4297,8 +4202,7 @@ fn googlefonts_name_illegal_particles(font: &Font<'_>) -> Result<Vec<Issue>, Che
     for (name_id, label) in [(1u16, "FAMILY_NAME"), (16, "TYPOGRAPHIC_FAMILY_NAME")] {
         for value in name_strings(Some(&name), name_id) {
             let words: Vec<&str> = value.split_whitespace().collect();
-            let is_illegal =
-                |w: &&str| *w == "VF" || illegal_particle_version_number(w);
+            let is_illegal = |w: &&str| *w == "VF" || illegal_particle_version_number(w);
             let particles: Vec<&str> = words.iter().copied().filter(is_illegal).collect();
             if particles.is_empty() {
                 continue;
@@ -4353,9 +4257,7 @@ fn googlefonts_varfont_has_hvar(font: &Font<'_>) -> Result<Vec<Issue>, CheckErro
 
 // ── googlefonts/varfont/slnt_needs_italic ──────────────────────────────────
 
-fn googlefonts_varfont_slnt_needs_italic(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn googlefonts_varfont_slnt_needs_italic(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("fvar") {
         return Ok(vec![]);
     }
@@ -4376,11 +4278,26 @@ fn googlefonts_varfont_slnt_needs_italic(
 // ── googlefonts/fstype ─────────────────────────────────────────────────────
 
 const FSTYPE_RESTRICTIONS: [(u32, &str); 5] = [
-    (0x0002, "* The font must not be modified, embedded or exchanged in any manner without first obtaining permission of the legal owner."),
-    (0x0004, "* The font may be embedded, and temporarily loaded on the remote system, but documents that use it must not be editable."),
-    (0x0008, "* The font may be embedded but must only be installed temporarily on other systems."),
-    (0x0100, "* The font may not be subsetted prior to embedding."),
-    (0x0200, "* Only bitmaps contained in the font may be embedded. No outline data may be embedded."),
+    (
+        0x0002,
+        "* The font must not be modified, embedded or exchanged in any manner without first obtaining permission of the legal owner.",
+    ),
+    (
+        0x0004,
+        "* The font may be embedded, and temporarily loaded on the remote system, but documents that use it must not be editable.",
+    ),
+    (
+        0x0008,
+        "* The font may be embedded but must only be installed temporarily on other systems.",
+    ),
+    (
+        0x0100,
+        "* The font may not be subsetted prior to embedding.",
+    ),
+    (
+        0x0200,
+        "* Only bitmaps contained in the font may be embedded. No outline data may be embedded.",
+    ),
 ];
 
 fn googlefonts_fstype(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -4442,9 +4359,7 @@ fn googlefonts_use_typo_metrics(font: &Font<'_>) -> Result<Vec<Issue>, CheckErro
         return Ok(vec![]);
     }
     let os2 = font.os2().map_err(check_error)?;
-    let set = os2
-        .map(|o| o.fs_selection & 0x0080 != 0)
-        .unwrap_or(false);
+    let set = os2.map(|o| o.fs_selection & 0x0080 != 0).unwrap_or(false);
     if set {
         return Ok(vec![]);
     }
@@ -4530,9 +4445,7 @@ fn googlefonts_color_fonts(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 static TTFAUTOHINT_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"ttfautohint \(v(.*)\) ([^;]*)").unwrap());
 
-fn googlefonts_has_ttfautohint_params(
-    font: &Font<'_>,
-) -> Result<Vec<Issue>, CheckError> {
+fn googlefonts_has_ttfautohint_params(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if !font.has_table("name") {
         return Ok(vec![]);
     }
@@ -4589,7 +4502,8 @@ fn googlefonts_parametric_axes_hidden(font: &Font<'_>) -> Result<Vec<Issue>, Che
     };
     let mut issues = Vec::new();
     for axis in &fvar.axes {
-        let Some((_, display_name)) = PARAMETRIC_AXES.iter().find(|(tag, _)| *tag == axis.tag) else {
+        let Some((_, display_name)) = PARAMETRIC_AXES.iter().find(|(tag, _)| *tag == axis.tag)
+        else {
             continue;
         };
         if axis.flags & 0x0001 == 0 {
@@ -4655,8 +4569,7 @@ fn stat_in_statics(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 // ── whitespace_ink ─────────────────────────────────────────────────────────
 
-const WHITESPACE_EXTRA_NON_DRAWING: [u32; 6] =
-    [0x180E, 0x200B, 0x2028, 0x2029, 0x2060, 0xFEFF];
+const WHITESPACE_EXTRA_NON_DRAWING: [u32; 6] = [0x180E, 0x200B, 0x2028, 0x2029, 0x2060, 0xFEFF];
 const WHITESPACE_BUT_NOT: [u32; 2] = [0xAD, 0x1680];
 
 fn whitespace_outline_ink(outlines: Option<&crate::sfnt::Outlines<'_>>, gid: u32) -> bool {
@@ -4836,7 +4749,9 @@ fn opentype_gdef_mark_chars(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         .join("\n");
     Ok(vec![warn(
         "opentype/GDEF_mark_chars",
-        format!("The following mark characters should be in the GDEF mark glyph class:\n\n{bullets}"),
+        format!(
+            "The following mark characters should be in the GDEF mark glyph class:\n\n{bullets}"
+        ),
         "GDEF.glyphClassDef",
     )])
 }
@@ -5219,9 +5134,7 @@ fn googlefonts_gasp(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         } else if *behavior != 0x0F {
             issues.push(warn(
                 "googlefonts/gasp",
-                format!(
-                    "The gasp range 0xFFFF value 0x{behavior:02X} should be set to 0x0F"
-                ),
+                format!("The gasp range 0xFFFF value 0x{behavior:02X} should be set to 0x0F"),
                 "gasp",
             ));
         }
@@ -5258,12 +5171,10 @@ fn parse_semver(version: &str) -> Option<Semver> {
     if let Some(plus) = core.find('+') {
         let build = &core[plus + 1..];
         core = &core[..plus];
-        if build.split('.').any(|id| {
-            id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }) {
+        if build
+            .split('.')
+            .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
             return None;
         }
     }
@@ -5285,11 +5196,7 @@ fn parse_semver(version: &str) -> Option<Semver> {
         Some(text) => {
             let mut ids = Vec::new();
             for id in text.split('.') {
-                if id.is_empty()
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                     return None;
                 }
                 if id.bytes().all(|b| b.is_ascii_digit()) {
@@ -5457,8 +5364,7 @@ struct GfLicense {
     placeholder: &'static str,
 }
 
-const LEGACY_UFL_FAMILIES: [&str; 4] =
-    ["Ubuntu", "Ubuntu Sans", "Ubuntu Mono", "Ubuntu Sans Mono"];
+const LEGACY_UFL_FAMILIES: [&str; 4] = ["Ubuntu", "Ubuntu Sans", "Ubuntu Mono", "Ubuntu Sans Mono"];
 
 const GF_LICENSES: [GfLicense; 3] = [
     GfLicense {
@@ -5579,9 +5485,7 @@ fn googlefonts_vendor_id(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     if vendor_id.is_empty() {
         Ok(vec![warn(
             "googlefonts/vendor_id",
-            format!(
-                "OS/2 VendorID is not set.\n{GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE}"
-            ),
+            format!("OS/2 VendorID is not set.\n{GF_SUGGEST_MICROSOFT_VENDORLIST_WEBSITE}"),
             "OS/2.achVendID",
         )])
     } else if bad.contains(&vendor_id.as_str()) {
@@ -5610,7 +5514,10 @@ fn googlefonts_vendor_id(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 fn googlefonts_family_name_compliance(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let family_name = googlefonts_best_familyname(font)?
         .ok_or_else(|| CheckError::new("RuntimeError", "Couldn't determine family name"))?;
-    let family_name = family_name.strip_suffix(" SC").unwrap_or(&family_name).to_string();
+    let family_name = family_name
+        .strip_suffix(" SC")
+        .unwrap_or(&family_name)
+        .to_string();
     let mut problems = Vec::new();
     let camel_name = family_name
         .strip_suffix(" SC")
@@ -5798,26 +5705,13 @@ fn valid_glyphnames(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
     let cmap = font.cmap().map_err(check_error)?;
     let map: HashMap<u32, u32> = cmap.as_ref().map(cmap_map).unwrap_or_default();
-    let spacename = map
-        .get(&0x20)
-        .and_then(|gid| table.name(*gid, false));
-    let nbspname = map
-        .get(&0xA0)
-        .and_then(|gid| table.name(*gid, false));
+    let spacename = map.get(&0x20).and_then(|gid| table.name(*gid, false));
+    let nbspname = map.get(&0xA0).and_then(|gid| table.name(*gid, false));
     if let Some(name) = &nbspname {
-        if name != "space"
-            && name != "uni00A0"
-            && Some(name) != spacename.as_ref()
-        {
+        if name != "space" && name != "uni00A0" && Some(name) != spacename.as_ref() {
             let message = format!("Glyph 0x00A0 is called {name}; must be named 'uni00A0'.");
-            if [
-                "nonbreakingspace",
-                "nbspace",
-                "u00A0",
-                "u000A0",
-                "u0000A0",
-            ]
-            .contains(&name.as_str())
+            if ["nonbreakingspace", "nbspace", "u00A0", "u000A0", "u0000A0"]
+                .contains(&name.as_str())
             {
                 issues.push(warn("valid_glyphnames", message, "post"));
             } else {
@@ -5868,7 +5762,9 @@ fn empty_letters(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             && crate::audit::unicode_categories::is_letter(cp)
             && blank
         {
-            let name = table.name(gid, true).unwrap_or_else(|| format!("glyph{gid}"));
+            let name = table
+                .name(gid, true)
+                .unwrap_or_else(|| format!("glyph{gid}"));
             empties.push((cp, name));
         }
     }
@@ -5930,7 +5826,9 @@ fn base_has_width(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             continue;
         };
         if cp == 0
-            || BASE_ZERO_WIDTH_CHARS.iter().any(|(zero_cp, _)| *zero_cp == cp)
+            || BASE_ZERO_WIDTH_CHARS
+                .iter()
+                .any(|(zero_cp, _)| *zero_cp == cp)
             || [
                 Category::Zs,
                 Category::Zl,
@@ -6039,7 +5937,8 @@ fn alt_caron(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             continue;
         }
         for component in &composite.components {
-            let comp_name = mangle_glyph_name(&table.name_or_glyph(u32::from(component.glyph_index)));
+            let comp_name =
+                mangle_glyph_name(&table.name_or_glyph(u32::from(component.glyph_index)));
             let Some(&cp) = name_to_codepoint.get(&comp_name) else {
                 continue;
             };
@@ -6214,7 +6113,9 @@ fn opentype_monospace(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
     let width_max = all_widths.iter().copied().max().unwrap_or(0);
     let (most_common_width, _) = most_common_width_of(&all_widths);
-    let ascii_ids: Vec<u32> = (32u32..127).filter_map(|ch| map.get(&ch).copied()).collect();
+    let ascii_ids: Vec<u32> = (32u32..127)
+        .filter_map(|ch| map.get(&ch).copied())
+        .collect();
     let seems_monospaced = if ascii_ids.len() > 76 {
         let ascii_widths: Vec<u16> = ascii_ids
             .iter()
@@ -6226,13 +6127,9 @@ fn opentype_monospace(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     } else {
         let mut widths: BTreeSet<u16> = BTreeSet::new();
         for (cp, gid) in &mappings {
-            if [
-                Category::Zl,
-                Category::Zp,
-                Category::Cc,
-            ]
-            .iter()
-            .any(|cat| cat.contains(*cp))
+            if [Category::Zl, Category::Zp, Category::Cc]
+                .iter()
+                .any(|cat| cat.contains(*cp))
                 || gdef_class_u32(font, *gid) == 3
             {
                 continue;
@@ -6299,9 +6196,7 @@ fn opentype_monospace(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             let bullets: Vec<String> = outliers
                 .iter()
                 .zip(outlier_names.iter())
-                .map(|((gid, _, advance), name)| {
-                    format!("{name} ({gid}), width: {advance}")
-                })
+                .map(|((gid, _, advance), name)| format!("{name} ({gid}), width: {advance}"))
                 .collect();
             issues.push(warn(
                 "opentype/monospace",
@@ -6508,9 +6403,7 @@ fn googlefonts_stat_opsz_not_elided(font: &Font<'_>) -> Result<Vec<Issue>, Check
                 *flags,
             ),
             crate::sfnt::AxisValue::Multi {
-                flags,
-                axis_values,
-                ..
+                flags, axis_values, ..
             } => (
                 axis_values.iter().any(|(index, _)| *index == opsz_index),
                 true,
@@ -6571,8 +6464,8 @@ fn googlefonts_vertical_metrics(font: &Font<'_>) -> Result<Vec<Issue>, CheckErro
             "hhea.lineGap",
         ));
     }
-    let hhea_sum = (f64::from(hhea_ascent) + f64::from(hhea_descent).abs() + f64::from(hhea_linegap))
-        / upm;
+    let hhea_sum =
+        (f64::from(hhea_ascent) + f64::from(hhea_descent).abs() + f64::from(hhea_linegap)) / upm;
     let hhea_sum_value = (hhea_sum * upm) as i32;
     if hhea_sum < 1.2 {
         issues.push(err(
@@ -6681,12 +6574,18 @@ fn googlefonts_meta_script_lang_tags(font: &Font<'_>) -> Result<Vec<Issue>, Chec
             for index in 0..count {
                 let off = 16 + index * 12;
                 let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
-                let data_offset =
-                    u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
-                        as usize;
-                let data_length =
-                    u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]])
-                        as usize;
+                let data_offset = u32::from_be_bytes([
+                    data[off + 4],
+                    data[off + 5],
+                    data[off + 6],
+                    data[off + 7],
+                ]) as usize;
+                let data_length = u32::from_be_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                ]) as usize;
                 records.push((tag, data_offset, data_length));
             }
         }
@@ -6696,9 +6595,7 @@ fn googlefonts_meta_script_lang_tags(font: &Font<'_>) -> Result<Vec<Issue>, Chec
         let payload = offset
             .checked_add(length)
             .and_then(|end| data.get(offset..end).filter(|_| end <= data.len()))
-            .ok_or_else(|| {
-                CheckError::new("RuntimeError", "meta table data map out of bounds")
-            })?;
+            .ok_or_else(|| CheckError::new("RuntimeError", "meta table data map out of bounds"))?;
         let typ = match &tag {
             b"dlng" => "dlng",
             _ => "slng",
@@ -6728,4 +6625,3 @@ fn googlefonts_meta_script_lang_tags(font: &Font<'_>) -> Result<Vec<Issue>, Chec
     }
     Ok(issues)
 }
-
