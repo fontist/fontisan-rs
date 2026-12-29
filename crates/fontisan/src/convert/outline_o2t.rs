@@ -188,9 +188,7 @@ pub(crate) fn convert(tables: &Tables) -> Result<Tables, ConvertError> {
             continue; // Ruby: charstring_for_glyph is nil, the glyph is empty
         }
         let mut it = Interp::new(&cff.global_subrs, local_subrs);
-        if cff.cid {
-            it.enable_ruby_masks();
-        }
+        it.enable_ruby_masks();
         it.run_main(cs).map_err(|e| glyph_error(&e, gid))?;
         total_ops = total_ops
             .checked_sub(it.ops_used())
