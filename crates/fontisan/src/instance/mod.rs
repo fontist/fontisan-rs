@@ -10,7 +10,7 @@
 
 mod axis;
 mod bytes;
-mod gvar;
+pub(crate) mod gvar;
 mod hvar;
 mod name;
 pub(crate) mod outline;

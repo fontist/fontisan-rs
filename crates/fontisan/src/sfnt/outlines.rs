@@ -14,6 +14,9 @@ mod points;
 use super::error::{Error, ErrorClass};
 use super::font::Font;
 pub use cff::CffState;
+pub(crate) use cff2::{
+    RegionAxis as Cff2RegionAxis, VarStore as Cff2VarStore, parse_all as parse_cff2,
+};
 pub use points::{Contour, GlyphOutline, Point};
 use sha2::{Digest, Sha256};
 

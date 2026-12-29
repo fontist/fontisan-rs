@@ -126,12 +126,22 @@ fn get(d: &[(u32, Vec<i64>)], op: u32) -> Option<&Vec<i64>> {
     d.iter().find(|(o, _)| *o == op).map(|(_, v)| v)
 }
 
+pub(crate) struct FontDictSource<'a> {
+    pub has_private: bool,
+    pub local_subrs: Option<Vec<&'a [u8]>>,
+}
+
 pub(crate) struct Cff<'a> {
     pub charstrings: Vec<&'a [u8]>,
     pub global_subrs: Vec<&'a [u8]>,
     /// None when Ruby's `charstring_for_glyph` returns nil (no Private DICT).
     pub local_subrs: Option<Vec<&'a [u8]>>,
     pub has_private: bool,
+    /// CID-keyed font (`ROS` operator in the Top DICT): per-FD Private DICT
+    /// sources and the FDSelect map.
+    pub cid: bool,
+    pub font_dicts: Vec<FontDictSource<'a>>,
+    pub fd_select: Option<Vec<u16>>,
     /// The Private DICT's own operands (BlueValues 6, StdHW 10, StdVW 11,
     /// defaultWidthX 20, nominalWidthX 21) - the Type 1 reverse conversion
     /// carries them into the PFB's Private dictionary.
@@ -167,6 +177,9 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         global_subrs: gsubrs.items,
         local_subrs: None,
         has_private: false,
+        cid: false,
+        font_dicts: vec![],
+        fd_select: None,
         private_ops: vec![],
         charset_names: None,
         strings: strings.items,
@@ -194,6 +207,43 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
             .collect();
         cff.charset_names = Some(names);
     }
+    // CID-keyed fonts resolve their Private DICT and Local Subr INDEX per
+    // Font DICT (FDArray/FDSelect) rather than a top-level Private entry.
+    if get(&top, 1230).is_some() {
+        cff.cid = true;
+        if let Some(off) = get(&top, 1236).and_then(|v| v.first().copied()) {
+            let off = usize::try_from(off)
+                .map_err(|_| "Failed to parse FDArray: negative seek".to_string())?;
+            let ix = index(data, off).map_err(|e| format!("Failed to parse FDArray: {e}"))?;
+            for item in ix.items {
+                let fd = dict(item).map_err(|e| format!("Failed to parse FDArray: {e}"))?;
+                let source = match get(&fd, 18) {
+                    Some(info) if info.len() == 2 => private_source(data, info[0], info[1])
+                        .map_err(|e| format!("Failed to parse FDArray: {e}"))?,
+                    Some(_) => FontDictSource {
+                        has_private: false,
+                        local_subrs: None,
+                    },
+                    None => FontDictSource {
+                        has_private: false,
+                        local_subrs: None,
+                    },
+                };
+                cff.font_dicts.push(source);
+            }
+        }
+        if let Some(off) = get(&top, 1237).and_then(|v| v.first().copied()) {
+            let off = usize::try_from(off)
+                .map_err(|_| "Failed to parse FDSelect: negative seek".to_string())?;
+            let count = cff.charstrings.len();
+            cff.fd_select = Some(
+                fd_select(data, off, count)
+                    .map_err(|e| format!("Failed to parse FDSelect: {e}"))?,
+            );
+        }
+        return Ok(cff);
+    }
+
     // private_dict: [size, offset]; size <= 0 / offset past the end -> nil.
     let Some(p) = get(&top, 18) else {
         return Ok(cff);
@@ -219,6 +269,112 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         cff.local_subrs = Some(index(data, abs)?.items);
     }
     Ok(cff)
+}
+
+/// Private DICT and Local Subr INDEX at `(offset, size)` for one CID Font
+/// DICT (`Tables::Cff#private_sources`).
+fn private_source<'a>(data: &'a [u8], size: i64, offset: i64) -> R<FontDictSource<'a>> {
+    if size <= 0 || offset < 0 {
+        return Ok(FontDictSource {
+            has_private: false,
+            local_subrs: None,
+        });
+    }
+    let start = usize::try_from(offset).map_err(|_| "negative seek".to_string())?;
+    if start > data.len() {
+        return Ok(FontDictSource {
+            has_private: false,
+            local_subrs: None,
+        });
+    }
+    let end = start.saturating_add(size as usize).min(data.len());
+    let pd = dict(&data[start..end]).map_err(|e| format!("Failed to parse Private DICT: {e}"))?;
+    let mut source = FontDictSource {
+        has_private: true,
+        local_subrs: None,
+    };
+    if let Some(s) = get(&pd, 19) {
+        let subrs = *s
+            .first()
+            .ok_or_else(|| "Failed to parse Local Subr INDEX: missing offset".to_string())?;
+        let abs = offset + subrs;
+        let abs = usize::try_from(abs)
+            .map_err(|_| "Failed to parse Local Subr INDEX: negative seek".to_string())?;
+        source.local_subrs = Some(
+            index(data, abs)
+                .map_err(|e| format!("Failed to parse Local Subr INDEX: {e}"))?
+                .items,
+        );
+    }
+    Ok(source)
+}
+
+/// Ruby `Tables::Cff::FdSelect.read`: format 0/3/4 per-glyph FD map.
+fn fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> R<Vec<u16>> {
+    let eof = || "Unexpected end of FDSelect".to_string();
+    let byte = *data.get(offset).ok_or_else(eof)?;
+    let mut pos = offset + 1;
+    let u16_at = |p: usize| -> R<u16> {
+        let b = data.get(p..p + 2).ok_or_else(eof)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let u32_at = |p: usize| -> R<u32> {
+        let b = data.get(p..p + 4).ok_or_else(eof)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    match byte {
+        0 => {
+            let bytes = data.get(pos..pos + num_glyphs).ok_or_else(eof)?;
+            Ok(bytes.iter().map(|&b| u16::from(b)).collect())
+        }
+        3 => {
+            let count = usize::from(u16_at(pos)?);
+            pos += 2;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let first = usize::from(u16_at(pos)?);
+                let fd = u16::from(*data.get(pos + 2).ok_or_else(eof)?);
+                pos += 3;
+                ranges.push((first, fd));
+            }
+            let sentinel = usize::from(u16_at(pos)?);
+            Ok(assignments(num_glyphs, &ranges, sentinel))
+        }
+        4 => {
+            let count = u32_at(pos)? as usize;
+            pos += 4;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let first = u32_at(pos)? as usize;
+                let fd = u16_at(pos + 4)?;
+                pos += 6;
+                ranges.push((first, fd));
+            }
+            let sentinel = u32_at(pos)? as usize;
+            Ok(assignments(num_glyphs, &ranges, sentinel))
+        }
+        other => Err(format!("Invalid FDSelect format: {other}")),
+    }
+}
+
+fn assignments(num_glyphs: usize, ranges: &[(usize, u16)], sentinel: usize) -> Vec<u16> {
+    let mut result = vec![0u16; num_glyphs];
+    for (index, &(first, fd)) in ranges.iter().enumerate() {
+        let limit = if index + 1 < ranges.len() {
+            ranges[index + 1].0
+        } else {
+            sentinel
+        };
+        if first >= num_glyphs {
+            continue;
+        }
+        let stop = limit.min(num_glyphs);
+        if stop <= first {
+            continue;
+        }
+        result[first..stop].fill(fd);
+    }
+    result
 }
 
 /// Ruby's `string_for_sid` + `sid_to_glyph_name`: the standard string for
@@ -584,3 +740,21 @@ const EXPERT_SUBSET: [&str; 94] = [
     "Igravesmall",
     "Iacutesmall",
 ];
+
+impl Cff<'_> {
+    /// `(has_private_dict, local_subrs)` for one glyph, selected through the
+    /// FDSelect/FDArray for CID-keyed fonts (`charstring_for_glyph`).
+    pub(crate) fn glyph_private(&self, glyph_id: usize) -> (bool, Option<&[&[u8]]>) {
+        if self.cid {
+            let fd_index = self.fd_select.as_ref().map_or(0, |select| {
+                select.get(glyph_id).copied().unwrap_or(0) as usize
+            });
+            match self.font_dicts.get(fd_index) {
+                Some(source) => (source.has_private, source.local_subrs.as_deref()),
+                None => (false, None),
+            }
+        } else {
+            (self.has_private, self.local_subrs.as_deref())
+        }
+    }
+}

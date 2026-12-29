@@ -109,10 +109,10 @@ pub(crate) struct VarStore {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct RegionAxis {
-    start: f64,
-    peak: f64,
-    end: f64,
+pub(crate) struct RegionAxis {
+    pub(crate) start: f64,
+    pub(crate) peak: f64,
+    pub(crate) end: f64,
 }
 
 impl VarStore {
@@ -182,6 +182,14 @@ impl VarStore {
         Ok((0..region_index_count)
             .map(|i| be16(&bytes[i * 2..i * 2 + 2]))
             .collect())
+    }
+
+    pub(crate) fn regions(&self) -> &[Vec<RegionAxis>] {
+        &self.regions
+    }
+
+    pub(crate) fn item_region_indices(&self) -> &[Vec<u16>] {
+        &self.item_region_indices
     }
 
     pub(crate) fn region_count(&self, store_index: usize) -> usize {
@@ -414,7 +422,7 @@ fn private_range(ops: &[(u32, Vec<f64>)]) -> Option<(usize, usize)> {
 }
 
 /// Walks the CFF2 table: the CharStrings INDEX plus per-glyph Type 2 state.
-pub(super) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error> {
+pub(crate) fn parse_all(data: &[u8]) -> Result<(Vec<&[u8]>, CffState<'_>), Error> {
     if data.is_empty() {
         return Err(corrupted("Failed to parse CFF2 table: empty data"));
     }

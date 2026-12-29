@@ -44,6 +44,7 @@ pub use layout::{
     FeatureList, FeatureRecord, FeatureTable, LangSys, LangSysRecord, LayoutTable, Lookup,
     LookupList, LookupRecord, Script, ScriptList, ScriptRecord, Tag,
 };
+pub(crate) use outlines::{Cff2RegionAxis, Cff2VarStore, parse_cff2};
 pub use outlines::{
     CffState, Contour, GlyfComponent, GlyfComposite, GlyfHeader, GlyphDigests, GlyphOutline,
     OutlineHashes, OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
