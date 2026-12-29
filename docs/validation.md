@@ -120,6 +120,16 @@ Named evaluators over one table model; no parameters.
 audit check registry; Fontspector check codes are checks). The check emits its
 own issues and severities; `severity` on the requirement is ignored.
 
+`strict_spec` is an opt-in check reached only through the `strict` profile (it
+is not in the default audit registry). It checks the OpenType specification
+directly: directory tag order, overlap, file bounds, required tables per
+flavor and zero padding; per-table checksums and `head.checkSumAdjustment`;
+`loca` monotonicity/bounds, composite component GIDs, `cmap` mapped GIDs,
+`hmtx` metric counts, and GSUB/GPOS/GDEF layout offsets. Malformed tables yield
+structured `strict_spec` issues rather than a fatal check failure. WOFF/WOFF2
+input is validated over the decoded tables; WOFF2's synthetic layout skips the
+sfnt directory checksum rules and WOFF1 `head.checkSumAdjustment`.
+
 ### Dropped legacy checks
 
 Three legacy `Validators` checks are vacuous and are not carried:
@@ -144,6 +154,7 @@ always exists).
 | `spec_compliance` | `opentype` | full | legacy spec profile (threshold `info`) |
 | `web` | `web_font` | full | web font readiness: requirements + `ots_compatibility`, `woff2_validation` |
 | `default` | `basic`, `audit_default` | full | the one default profile: basic model requirements + the 21 default audit checks |
+| `strict` | — | full | opt-in strict OpenType specification compliance (`strict_spec` check; threshold `warning`) |
 
 `web` is the one legacy/audit name collision; its unified definition is the
 union (web-font requirements plus the two web audit checks).

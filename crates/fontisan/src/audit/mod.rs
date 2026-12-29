@@ -46,18 +46,24 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     (layout_table::CODE, layout_table::run),
 ];
 
+/// Opt-in strict OpenType specification check. Kept out of [`REGISTRY`] so the
+/// default audit profile and its parity goldens are unchanged; reached through
+/// the `strict` validation profile (`check_by_code`).
+pub const STRICT_REGISTRY: &[(&str, CheckFn)] = &[(strict_spec::CODE, strict_spec::run)];
+
 /// Codes owned by this card's registered checks (parity compares only these).
 pub fn registered_codes() -> Vec<&'static str> {
     REGISTRY.iter().map(|(c, _)| *c).collect()
 }
 
-/// A check by its registered code: the default audit checks and the
-/// Fontspector checks share one namespace (`validation`'s `check`
-/// requirements resolve through here).
+/// A check by its registered code: the default audit checks, the Fontspector
+/// checks and the opt-in strict-spec check share one namespace (`validation`'s
+/// `check` requirements resolve through here).
 pub fn check_by_code(code: &str) -> Option<CheckFn> {
     REGISTRY
         .iter()
         .chain(fontspector::REGISTRY.iter())
+        .chain(STRICT_REGISTRY.iter())
         .find(|(c, _)| *c == code)
         .map(|(_, f)| *f)
 }

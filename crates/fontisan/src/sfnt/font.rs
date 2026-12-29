@@ -221,6 +221,9 @@ pub struct Font<'a> {
     format: Format,
     options: Options,
     pub sfnt_version: u32,
+    /// Offset of this face's table directory in `bytes` (0 for a single sfnt,
+    /// WOFF/WOFF2 decoded output or dfont face; the member offset for TTC/Otc).
+    directory_offset: usize,
     /// numTables, searchRange, entrySelector, rangeShift as the directory stores them.
     directory_fields: [u16; 4],
     entries: Vec<TableEntry>,
@@ -367,6 +370,7 @@ impl<'a> Font<'a> {
             format,
             options,
             sfnt_version,
+            directory_offset: at,
             directory_fields: [num_tables, search_range, entry_selector, range_shift],
             entries,
             first_by_tag,
@@ -449,6 +453,16 @@ impl<'a> Font<'a> {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+    /// The bytes backing this face: the source sfnt, or the decoded sfnt for
+    /// WOFF/WOFF2 input. A TTC/Otc face shares the whole collection file.
+    pub(crate) fn sfnt_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// Offset of this face's table directory in [`Self::sfnt_bytes`] (`0` for a
+    /// single sfnt, decoded WOFF/WOFF2, or dfont face).
+    pub(crate) fn directory_offset(&self) -> usize {
+        self.directory_offset
     }
     /// The mode that gates tables. Ruby's `WoffFont` accepts `mode:` but never
     /// consults it (measured: every WOFF 1 golden is identical in all four
