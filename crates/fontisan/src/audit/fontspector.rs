@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::audit::ruby::{check_error, float_to_s, need};
+use crate::audit::ruby::{check_error, float_to_s, need, nil_method};
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
 use crate::sfnt::{Cmap, FeatureTable, Font, Format, LayoutTable, Name, OutlineKind, Tag};
 
@@ -62,6 +62,15 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("cjk_not_enough_glyphs", cjk_not_enough_glyphs),
     ("unique_glyphnames", unique_glyphnames),
     ("name/repeating_characters", name_repeating_characters),
+    ("opentype/unitsperem", opentype_unitsperem),
+    ("opentype/post_table_version", opentype_post_table_version),
+    ("opentype/layout_valid_feature_tags", opentype_layout_valid_feature_tags),
+    ("opentype/layout_valid_script_tags", opentype_layout_valid_script_tags),
+    ("opentype/layout_valid_language_tags", opentype_layout_valid_language_tags),
+    ("opentype/postscript_name", opentype_postscript_name),
+    ("opentype/loca/maxp_num_glyphs", opentype_loca_maxp_num_glyphs),
+    ("opentype/maxadvancewidth", opentype_maxadvancewidth),
+    ("opentype/maxp_version", opentype_maxp_version),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -1795,4 +1804,482 @@ fn name_repeating_characters(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> 
         }
     }
     Ok(v)
+}
+
+// ── opentype/unitsperem ────────────────────────────────────────────────────
+
+const UPEM_COMMON: [u16; 13] = [
+    16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 1000, 2000,
+];
+
+fn opentype_unitsperem(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let head = need(font.head(), "units_per_em")?;
+    let upem = head.units_per_em;
+    if !(16..=16_384).contains(&upem) {
+        return Ok(vec![err(
+            "opentype/unitsperem",
+            format!(
+                "unitsPerEm value must be a value between 16 and 16384. {upem} is out of range"
+            ),
+            "head.unitsPerEm",
+        )]);
+    }
+    if UPEM_COMMON.contains(&upem) {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "opentype/unitsperem",
+        format!(
+            "In order to optimize performance on some legacy renderers, the value of unitsPerEm at the head table should ideally be a power of 2 between 16 to 16384. And values of 1000 and 2000 are also common and may be just fine as well. But we got {upem} instead."
+        ),
+        "head.unitsPerEm",
+    )])
+}
+
+// ── opentype/post_table_version ────────────────────────────────────────────
+
+fn post_major_minor(raw: i32) -> (u16, u16) {
+    let v = raw as u32;
+    (
+        ((v >> 16) & 0xFFFF) as u16,
+        ((v & 0xFFFF) >> 12) as u16,
+    )
+}
+
+fn opentype_post_table_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let version = match font.post() {
+        Ok(Some(post)) => post_major_minor(post.version_raw),
+        _ => (0, 0),
+    };
+    let is_cff = font.has_table("CFF ");
+    if is_cff {
+        if version.0 == 3 {
+            return Ok(vec![]);
+        }
+        return Ok(vec![err(
+            "opentype/post_table_version",
+            "CFF fonts must contain post format 3 table.",
+            "post.version",
+        )]);
+    }
+    if version.0 == 3 {
+        return Ok(vec![warn(
+            "opentype/post_table_version",
+            "Post table format 3 use has niche use case problems. Please review the check rationale for additional details.",
+            "post.version",
+        )]);
+    }
+    if version == (2, 5) {
+        return Ok(vec![err(
+            "opentype/post_table_version",
+            "Post format 2.5 was deprecated in OpenType 1.3 and should not be used.",
+            "post.version",
+        )]);
+    }
+    if version.0 == 4 {
+        return Ok(vec![err(
+            "opentype/post_table_version",
+            "According to Apple documentation, post format 4 tables are no longer necessary and should not be used.",
+            "post.version",
+        )]);
+    }
+    Ok(vec![])
+}
+
+// ── opentype/layout_valid_*_tags ───────────────────────────────────────────
+
+const VALID_FEATURE_TAGS: &[&str] = &[
+    "aalt", "abvf", "abvm", "abvs", "afrc", "akhn",
+    "blwf", "blwm", "blws", "c2pc", "c2sc", "calt",
+    "case", "ccmp", "cfar", "chws", "cjct", "clig",
+    "cpct", "cpsp", "cswh", "curs", "dist", "dlig",
+    "dnom", "dtls", "expt", "falt", "fin2", "fin3",
+    "fina", "flac", "frac", "fwid", "half", "haln",
+    "halt", "hist", "hkna", "hlig", "hngl", "hojo",
+    "hwid", "init", "isol", "ital", "jalt", "jp04",
+    "jp78", "jp83", "jp90", "kern", "lfbd", "liga",
+    "ljmo", "lnum", "locl", "ltra", "ltrm", "mark",
+    "med2", "medi", "mgrk", "mkmk", "mset", "nalt",
+    "nlck", "nukt", "numr", "onum", "opbd", "ordn",
+    "ornm", "palt", "pcap", "pkna", "pnum", "pref",
+    "pres", "pstf", "psts", "pwid", "qwid", "rand",
+    "rclt", "rkrf", "rlig", "rphf", "rtbd", "rtla",
+    "rtlm", "ruby", "rvrn", "salt", "sinf", "size",
+    "smcp", "smpl", "ssty", "stch", "subs", "sups",
+    "swsh", "titl", "tjmo", "tnam", "tnum", "trad",
+    "twid", "unic", "valt", "vatu", "vchw", "vert",
+    "vhal", "vjmo", "vkna", "vkrn", "vpal", "vrt2",
+    "vrtr", "zero",
+];
+const VALID_SCRIPT_TAGS: &[&str] = &[
+    "adlm", "ahom", "hluw", "arab", "armn", "avst",
+    "bali", "bamu", "bass", "batk", "beng", "bng2",
+    "berf", "bhks", "bopo", "brah", "brai", "bugi",
+    "buhd", "byzm", "cans", "cari", "aghb", "cakm",
+    "cham", "cher", "chrs", "hani", "copt", "cprt",
+    "cpmn", "cyrl", "DFLT", "dsrt", "deva", "dev2",
+    "diak", "dogr", "dupl", "egyp", "elba", "elym",
+    "ethi", "gara", "geor", "glag", "goth", "gran",
+    "grek", "gujr", "gjr2", "gong", "guru", "gur2",
+    "gukh", "hang", "jamo", "rohg", "hano", "hatr",
+    "hebr", "kana", "armi", "phli", "prti", "java",
+    "jurc", "kthi", "knda", "knd2", "kana", "kawi",
+    "kali", "khar", "kits", "khmr", "khoj", "sind",
+    "krai", "lao ", "latn", "lepc", "limb", "lina",
+    "linb", "lisu", "lyci", "lydi", "mahj", "maka",
+    "mlym", "mlm2", "mand", "mani", "marc", "gonm",
+    "math", "medf", "mtei", "mend", "merc", "mero",
+    "plrd", "modi", "mong", "mroo", "mult", "musc",
+    "mymr", "mym2", "nbat", "nagm", "nand", "newa",
+    "talu", "nko ", "nshu", "hmnp", "orya", "ory2",
+    "ogam", "olck", "onao", "ital", "hung", "narb",
+    "perm", "xpeo", "sogo", "sarb", "orkh", "ougr",
+    "osge", "osma", "hmng", "palm", "pauc", "phag",
+    "phnx", "pcun", "phlp", "rjng", "runr", "samr",
+    "saur", "seal", "shrd", "shaw", "sidd", "sidt",
+    "sgnw", "sinh", "sogd", "sora", "soyo", "xsux",
+    "sund", "sunu", "sylo", "syrc", "tglg", "tagb",
+    "tale", "lana", "tavt", "tayo", "takr", "taml",
+    "tml2", "tnsa", "tang", "telu", "tel2", "thaa",
+    "thai", "tibt", "tfng", "tirh", "todr", "tols",
+    "toto", "tutg", "ugar", "vai ", "vith", "wcho",
+    "wara", "yezi", "yi  ", "zanb",
+];
+const VALID_LANG_TAGS: &[&str] = &[
+    "AAQ ", "ABA ", "ABK ", "ACH ", "ACR ", "ACY ",
+    "ADY ", "AFK ", "AFR ", "AGW ", "AIO ", "AKA ",
+    "AKB ", "ALS ", "ALT ", "AMH ", "ANG ", "APPH",
+    "ARA ", "ARG ", "ARI ", "ARK ", "ASM ", "AST ",
+    "ATH ", "ATS ", "AVN ", "AVR ", "AWA ", "AYM ",
+    "AZB ", "AZE ", "BAD ", "BAD0", "BAG ", "BAL ",
+    "BAN ", "BAR ", "BAU ", "BBC ", "BBR ", "BCH ",
+    "BCR ", "BDC ", "BDY ", "BEL ", "BEM ", "BEN ",
+    "BGC ", "BGQ ", "BGR ", "BHI ", "BHO ", "BIK ",
+    "BIL ", "BIS ", "BJJ ", "BKF ", "BLI ", "BLK ",
+    "BLN ", "BLT ", "BMB ", "BML ", "BOS ", "BPY ",
+    "BRE ", "BRH ", "BRI ", "BRM ", "BRX ", "BSH ",
+    "BSK ", "BTD ", "BTI ", "BTK ", "BTM ", "BTS ",
+    "BTX ", "BTZ ", "BUG ", "BYV ", "CAK ", "CAT ",
+    "CAY ", "CBG ", "CBK ", "CCHN", "CEB ", "CGG ",
+    "CHA ", "CHE ", "CHG ", "CHH ", "CHI ", "CHK ",
+    "CHK0", "CHO ", "CHP ", "CHR ", "CHU ", "CHY ",
+    "CJA ", "CJM ", "CMI ", "CMR ", "COO ", "COP ",
+    "COR ", "COS ", "CPP ", "CRE ", "CRR ", "CRT ",
+    "CSB ", "CSL ", "CSY ", "CTG ", "CTO ", "CTT ",
+    "CUK ", "DAG ", "DAN ", "DAR ", "DAX ", "DCR ",
+    "DEU ", "DGO ", "DGR ", "DHG ", "DHV ", "DIQ ",
+    "DIV ", "DJR ", "DJR0", "DNG ", "DNJ ", "DNK ",
+    "DRI ", "DUJ ", "DUN ", "DZN ", "EBI ", "ECR ",
+    "EDO ", "EFI ", "ELL ", "EMK ", "EMP ", "ENG ",
+    "ERZ ", "ESP ", "ESU ", "ETI ", "EUQ ", "EVK ",
+    "EVN ", "EWE ", "FAN ", "FAN0", "FAR ", "FAT ",
+    "FIN ", "FJI ", "FLE ", "FMP ", "FNE ", "FON ",
+    "FOS ", "FRA ", "FRC ", "FRI ", "FRL ", "FRP ",
+    "FTA ", "FUL ", "FUV ", "GAD ", "GAE ", "GAG ",
+    "GAL ", "GAR ", "GAW ", "GEZ ", "GIH ", "GIL ",
+    "GIL0", "GKP ", "GLK ", "GMZ ", "GNN ", "GOG ",
+    "GON ", "GRN ", "GRO ", "GUA ", "GUC ", "GUF ",
+    "GUJ ", "GUZ ", "HAI ", "HAI0", "HAL ", "HAR ",
+    "HAU ", "HAW ", "HAY ", "HAZ ", "HBN ", "HEI ",
+    "HER ", "HIL ", "HIN ", "HMA ", "HMD ", "HMN ",
+    "HMO ", "HMZ ", "HND ", "HO  ", "HRI ", "HRV ",
+    "HUN ", "HUR ", "HYE ", "HYE0", "IBA ", "IBB ",
+    "IBO ", "IDO ", "IJO ", "ILE ", "ILO ", "INA ",
+    "IND ", "ING ", "INU ", "INUK", "IPK ", "IPPH",
+    "IRI ", "IRT ", "IRU ", "ISL ", "ISM ", "ITA ",
+    "IWR ", "JAM ", "JAN ", "JAV ", "JBO ", "JCT ",
+    "JDT ", "JII ", "JUD ", "JUL ", "KAB ", "KAB0",
+    "KAC ", "KAL ", "KAN ", "KAR ", "KAT ", "KAW ",
+    "KAZ ", "KBC ", "KDE ", "KEA ", "KEB ", "KEK ",
+    "KGE ", "KGF ", "KHA ", "KHK ", "KHM ", "KHS ",
+    "KHT ", "KHV ", "KHW ", "KIK ", "KIR ", "KIS ",
+    "KIU ", "KJD ", "KJJ ", "KJP ", "KJZ ", "KKN ",
+    "KLM ", "KMB ", "KMG ", "KMN ", "KMO ", "KMS ",
+    "KMZ ", "KNR ", "KOD ", "KOH ", "KOK ", "KOM ",
+    "KON ", "KON0", "KOP ", "KOR ", "KOS ", "KOZ ",
+    "KPL ", "KRI ", "KRK ", "KRL ", "KRM ", "KRN ",
+    "KRT ", "KSH ", "KSH0", "KSI ", "KSM ", "KSU ",
+    "KSW ", "KUA ", "KUI ", "KUL ", "KUM ", "KUR ",
+    "KUU ", "KUY ", "KVQ ", "KWK ", "KYK ", "KYU ",
+    "LAD ", "LAH ", "LAK ", "LAM ", "LAO ", "LAT ",
+    "LAZ ", "LCR ", "LDK ", "LEF ", "LEZ ", "LIJ ",
+    "LIM ", "LIN ", "LIS ", "LIV ", "LJP ", "LKI ",
+    "LMA ", "LMB ", "LMO ", "LMW ", "LOM ", "LPO ",
+    "LRC ", "LSB ", "LSM ", "LTH ", "LTZ ", "LUA ",
+    "LUB ", "LUG ", "LUH ", "LUO ", "LUT ", "LVI ",
+    "MAD ", "MAG ", "MAH ", "MAJ ", "MAK ", "MAL ",
+    "MAM ", "MAN ", "MAP ", "MAR ", "MAW ", "MBN ",
+    "MBO ", "MCH ", "MCR ", "MDE ", "MDR ", "MEN ",
+    "MER ", "MEV ", "MFA ", "MFE ", "MIN ", "MIZ ",
+    "MKD ", "MKR ", "MKW ", "MLE ", "MLG ", "MLN ",
+    "MLR ", "MLY ", "MND ", "MNG ", "MNI ", "MNK ",
+    "MNX ", "MOH ", "MOK ", "MOL ", "MON ", "MONT",
+    "MOR ", "MOS ", "MRI ", "MTH ", "MTS ", "MUN ",
+    "MUS ", "MWL ", "MWW ", "MYN ", "MZN ", "NAG ",
+    "NAH ", "NAN ", "NAP ", "NAS ", "NAU ", "NAV ",
+    "NCR ", "NDB ", "NDC ", "NDG ", "NDS ", "NEP ",
+    "NEW ", "NGA ", "NGR ", "NHC ", "NIS ", "NIU ",
+    "NKL ", "NKO ", "NLD ", "NOE ", "NOG ", "NOP ",
+    "NOR ", "NOV ", "NSM ", "NSO ", "NTA ", "NTO ",
+    "NUK ", "NYM ", "NYN ", "NZA ", "OCI ", "OCR ",
+    "OJB ", "ONE ", "ONO ", "ORI ", "ORO ", "OSS ",
+    "PAA ", "PAG ", "PAL ", "PAM ", "PAN ", "PAP ",
+    "PAP0", "PAS ", "PAU ", "PCC ", "PCD ", "PDC ",
+    "PGR ", "PHK ", "PIH ", "PIL ", "PLG ", "PLG0",
+    "PLK ", "PMS ", "PNB ", "POH ", "PON ", "PRO ",
+    "PTG ", "PWO ", "QIN ", "QUC ", "QUH ", "QUZ ",
+    "QVI ", "QWH ", "RAJ ", "RAR ", "RBU ", "RCR ",
+    "REJ ", "RIA ", "RHG ", "RIF ", "RIT ", "RKW ",
+    "RMS ", "RMY ", "ROM ", "ROY ", "RSY ", "RTM ",
+    "RUA ", "RUN ", "RUP ", "RUS ", "SAD ", "SAN ",
+    "SAS ", "SAT ", "SAY ", "SCN ", "SCO ", "SCS ",
+    "SEE ", "SEK ", "SEL ", "SFM ", "SGA ", "SGO ",
+    "SGS ", "SHI ", "SHN ", "SIB ", "SID ", "SIG ",
+    "SJA ", "SJE ", "SJU ", "SKS ", "SKY ", "SLA ",
+    "SLV ", "SML ", "SMO ", "SNA ", "SNA0", "SND ",
+    "SNH ", "SNK ", "SOG ", "SOP ", "SOT ", "SQI ",
+    "SRB ", "SRD ", "SRK ", "SRR ", "SSL ", "SSM ",
+    "STR ", "STQ ", "SUK ", "SUN ", "SUR ", "SVA ",
+    "SVE ", "SWA ", "SWK ", "SWZ ", "SXT ", "SXU ",
+    "SYL ", "SYR ", "SYRE", "SYRJ", "SYRN", "SZL ",
+    "TAB ", "TAJ ", "TAM ", "TAQ ", "TAT ", "TBV ",
+    "TCR ", "TDC ", "TDD ", "TEL ", "TET ", "TGL ",
+    "TGN ", "TGR ", "TGY ", "THA ", "THT ", "THP ",
+    "THV ", "THZ ", "TIB ", "TIV ", "TJL ", "TKM ",
+    "TLI ", "TMH ", "TLY ", "TMN ", "TNA ", "TNE ",
+    "TNG ", "TOD ", "TOD0", "TPI ", "TRK ", "TSG ",
+    "TSJ ", "TTQ ", "TUA ", "TUL ", "TUM ", "TUS ",
+    "TUV ", "TVL ", "TWI ", "TYZ ", "TZM ", "TZO ",
+    "UDI ", "UDM ", "UKR ", "UMB ", "UPPH", "URD ",
+    "USB ", "UYG ", "UZB ", "VEC ", "VEN ", "VIT ",
+    "VOL ", "VRO ", "WA  ", "WAG ", "WAR ", "WBL ",
+    "WCI ", "WCR ", "WDT ", "WEL ", "WLF ", "WLN ",
+    "WTM ", "WYN ", "XBD ", "XHS ", "XJB ", "XKF ",
+    "XOG ", "XPE ", "XUB ", "XUJ ", "YAK ", "YAO ",
+    "YAP ", "YBA ", "YCR ", "YGP ", "YIC ", "YIM ",
+    "YNA ", "YUF ", "YWQ ", "ZEA ", "ZGH ", "ZHA ",
+    "ZHH ", "ZHP ", "ZHS ", "ZHT ", "ZHTM", "ZND ",
+    "ZUL ", "ZZA ",
+];
+
+fn tag_str(tag: &Tag) -> String {
+    String::from_utf8_lossy(tag).into_owned()
+}
+
+fn layout_script_tags(font: &Font<'_>) -> Result<Vec<Tag>, CheckError> {
+    let mut tags = Vec::new();
+    if font.has_table("GSUB") {
+        if let Some(gsub) = font.gsub().map_err(check_error)? {
+            tags.extend(gsub.scripts());
+        }
+    }
+    if font.has_table("GPOS") {
+        if let Some(gpos) = font.gpos().map_err(check_error)? {
+            tags.extend(gpos.scripts());
+        }
+    }
+    Ok(tags)
+}
+
+fn stylistic_set(tag: &Tag) -> bool {
+    let starts = &tag[..2] == b"ss" || &tag[..2] == b"cv";
+    starts && tag[2..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn private_tag(tag: &Tag) -> bool {
+    tag.iter().all(|b| b.is_ascii_uppercase())
+}
+
+fn opentype_layout_valid_feature_tags(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut bad: Vec<String> = Vec::new();
+    for tag in layout_feature_tags(font)? {
+        if stylistic_set(&tag) || private_tag(&tag) {
+            continue;
+        }
+        let name = tag_str(&tag);
+        if VALID_FEATURE_TAGS.contains(&name.as_str()) {
+            continue;
+        }
+        if !bad.contains(&name) {
+            bad.push(name);
+        }
+    }
+    if bad.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/layout_valid_feature_tags",
+        format!(
+            "The following invalid feature tags were found in the font: {}",
+            bad.join(", ")
+        ),
+        "GSUB/GPOS.features",
+    )])
+}
+
+fn opentype_layout_valid_script_tags(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let mut bad: Vec<String> = Vec::new();
+    for tag in layout_script_tags(font)? {
+        let name = tag_str(&tag);
+        if VALID_SCRIPT_TAGS.contains(&name.as_str()) {
+            continue;
+        }
+        if !bad.contains(&name) {
+            bad.push(name);
+        }
+    }
+    if bad.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/layout_valid_script_tags",
+        format!(
+            "The following invalid script tags were found in the font: {}",
+            bad.join(", ")
+        ),
+        "GSUB/GPOS.scripts",
+    )])
+}
+
+fn opentype_layout_valid_language_tags(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    // Fontspector reads the GSUB ScriptList twice (its GPOS variable reads
+    // the GSUB table), so GPOS language tags are not examined here either.
+    let mut tags: Vec<Tag> = Vec::new();
+    if font.has_table("GSUB") {
+        if let Some(gsub) = font.gsub().map_err(check_error)? {
+            tags.extend(gsub.lang_sys_tags());
+        }
+    }
+    let mut bad: Vec<String> = Vec::new();
+    for tag in tags {
+        let name = tag_str(&tag);
+        if VALID_LANG_TAGS.contains(&name.as_str()) {
+            continue;
+        }
+        if !bad.contains(&name) {
+            bad.push(name);
+        }
+    }
+    if bad.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/layout_valid_language_tags",
+        format!(
+            "The following invalid language tags were found in the font: {}",
+            bad.join(", ")
+        ),
+        "GSUB.languages",
+    )])
+}
+
+// ── opentype/postscript_name ───────────────────────────────────────────────
+
+fn opentype_postscript_name(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut v = Vec::new();
+    for rec in &name.records {
+        if rec.name_id != 6 {
+            continue;
+        }
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            continue;
+        }
+        v.push(err(
+            "opentype/postscript_name",
+            format!("PostScript name '{value}' contains invalid characters"),
+            "name.nameID.6",
+        ));
+    }
+    Ok(v)
+}
+
+// ── opentype/loca/maxp_num_glyphs ──────────────────────────────────────────
+
+fn opentype_loca_maxp_num_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("loca") {
+        return Ok(vec![]);
+    }
+    let head = font.head().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let (Some(head), Some(maxp)) = (head, maxp) else {
+        return Ok(vec![]);
+    };
+    let data = font.table_data("loca").unwrap_or(&[]);
+    let entry_size = if head.index_to_loc_format == 0 { 2 } else { 4 };
+    let entries = data.len() / entry_size;
+    let loca_len = entries.saturating_sub(1);
+    if loca_len == usize::from(maxp.num_glyphs) {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/loca/maxp_num_glyphs",
+        "Corrupt \"loca\" table or wrong numGlyphs in \"maxp\" table.",
+        "loca",
+    )])
+}
+
+// ── opentype/maxadvancewidth ───────────────────────────────────────────────
+
+fn opentype_maxadvancewidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let hhea = font.hhea().map_err(check_error)?;
+    let hmtx_present = font.has_table("hmtx");
+    let maxp = font.maxp().map_err(check_error)?;
+    let hhea = hhea.ok_or_else(|| nil_method("advance_width_max"))?;
+    if !hmtx_present {
+        return Err(nil_method("parsed?"));
+    }
+    let maxp = maxp.ok_or_else(|| nil_method("num_glyphs"))?;
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let hmtx_max = hmtx
+        .h_metrics
+        .iter()
+        .map(|m| m.advance_width)
+        .max()
+        .unwrap_or(0);
+    if hmtx_max == hhea.advance_width_max {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/maxadvancewidth",
+        format!(
+            "AdvanceWidthMax mismatch: expected {hmtx_max} from hmtx; got {} for hhea",
+            hhea.advance_width_max
+        ),
+        "hhea.advanceWidthMax",
+    )])
+}
+
+// ── opentype/maxp_version ──────────────────────────────────────────────────
+
+fn opentype_maxp_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let maxp = need(font.maxp(), "version_raw")?;
+    if font.has_table("glyf") {
+        if maxp.version_raw == 0x0001_0000 {
+            return Ok(vec![]);
+        }
+        return Ok(vec![err(
+            "opentype/maxp_version",
+            "maxp table version is 1.0, but should be 0.5 for CFF outlines",
+            "maxp.version",
+        )]);
+    }
+    if maxp.version_raw == 0x0000_5000 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "opentype/maxp_version",
+        "maxp table version is 0.5, but should be 1.0 for TrueType outlines",
+        "maxp.version",
+    )])
 }
