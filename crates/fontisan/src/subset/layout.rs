@@ -2787,20 +2787,22 @@ fn subset_lig_caret_list(data: &[u8], off: usize, mapping: &Mapping) -> Option<V
             let blob = match u16be(data, cv)? {
                 1 | 2 => data.get(cv..cv + 4)?.to_vec(),
                 3 => {
-                    let mut b = data.get(cv..cv + 6)?.to_vec();
+                    let coord = data.get(cv + 2..cv + 4)?.to_vec();
                     let dv_off = usize::from(u16be(data, cv + 4)?);
-                    if dv_off != 0 {
-                        let abs_dev = cv.checked_add(dv_off)?;
-                        if is_variation_index(data, abs_dev) {
-                            b[4..6].fill(0);
-                        } else {
-                            let bytes = read_device(data, abs_dev)?;
-                            let new_off = u16::try_from(b.len()).ok()?;
-                            b[4..6].copy_from_slice(&new_off.to_be_bytes());
-                            b.extend_from_slice(&bytes);
-                        }
+                    if dv_off == 0 || is_variation_index(data, cv.checked_add(dv_off)?) {
+                        // Drop the variation device and emit CaretValue format 1.
+                        let mut b = Vec::with_capacity(4);
+                        p16(&mut b, 1);
+                        b.extend_from_slice(&coord);
+                        b
+                    } else {
+                        let mut b = data.get(cv..cv + 6)?.to_vec();
+                        let bytes = read_device(data, cv.checked_add(dv_off)?)?;
+                        let new_off = u16::try_from(b.len()).ok()?;
+                        b[4..6].copy_from_slice(&new_off.to_be_bytes());
+                        b.extend_from_slice(&bytes);
+                        b
                     }
-                    b
                 }
                 _ => return None,
             };
