@@ -14,6 +14,7 @@ mod cmap;
 mod color_bitmap;
 mod glyf;
 mod layout;
+mod variation;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -47,6 +48,7 @@ impl SubsetError {
     pub(crate) fn corrupted(message: impl Into<String>) -> Self {
         Self::new("Fontisan::CorruptedTableError", message)
     }
+    #[allow(dead_code)]
     pub(crate) fn unsupported(message: impl Into<String>) -> Self {
         Self::new(UNSUPPORTED_CLASS, message)
     }
@@ -60,19 +62,26 @@ impl fmt::Display for SubsetError {
 
 impl std::error::Error for SubsetError {}
 
-const PDF: [&str; 9] = [
-    "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "loca", "glyf",
+const PDF: [&str; 19] = [
+    "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "loca", "glyf", "CFF ", "CFF2", "fvar",
+    "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
 ];
 const MINIMAL: [&str; 8] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
 ];
-const WEB: [&str; 16] = [
+const WEB: [&str; 24] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
-    "GSUB", "GPOS", "CBDT", "CBLC",
+    "GSUB", "GPOS", "CBDT", "CBLC", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
 ];
-const WEB_LAYOUT: [&str; 17] = [
+const WEB_LAYOUT: [&str; 25] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
-    "GSUB", "GPOS", "GDEF", "CBDT", "CBLC",
+    "GSUB", "GPOS", "GDEF", "CBDT", "CBLC", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR",
+    "STAT",
+];
+const FULL: [&str; 33] = [
+    "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "cvt", "fpgm",
+    "prep", "gasp", "GSUB", "GPOS", "GDEF", "BASE", "JSTF", "CFF ", "CFF2", "VORG", "kern", "vhea",
+    "vmtx", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
 ];
 
 /// `Options#validate!` then `Profile.for_name`.
@@ -80,15 +89,16 @@ fn profile_tables(
     profile: &str,
     layout_subset: bool,
 ) -> Result<&'static [&'static str], SubsetError> {
-    if !["pdf", "web", "minimal", "custom"].contains(&profile) {
+    if !["pdf", "web", "minimal", "full", "custom"].contains(&profile) {
         return Err(SubsetError::arg(format!(
-            "Invalid profile '{profile}'. Must be one of: pdf, web, minimal, custom"
+            "Invalid profile '{profile}'. Must be one of: pdf, web, minimal, full, custom"
         )));
     }
     match profile {
         "pdf" => Ok(&PDF),
         "web" => Ok(if layout_subset { &WEB_LAYOUT } else { &WEB }),
         "minimal" => Ok(&MINIMAL),
+        "full" => Ok(&FULL),
         _ => Err(SubsetError::arg(format!(
             "Unknown profile '{profile}'. Valid profiles: full, minimal, pdf, web"
         ))),
@@ -133,10 +143,35 @@ pub fn subset_with_layout(
     profile: &str,
     layout_subset: bool,
 ) -> Result<Vec<u8>, SubsetError> {
+    subset_with_axes(input, glyph_ids, profile, layout_subset, &[])
+}
+
+/// Subset retaining only the listed variation axes (tags such as `"wght"`):
+/// `Subset::Options#axes` / `Reference.subset(axes:)`. An empty list keeps
+/// every axis of the source variable font.
+pub fn subset_with_axes(
+    input: &[u8],
+    glyph_ids: &[u32],
+    profile: &str,
+    layout_subset: bool,
+    axes: &[String],
+) -> Result<Vec<u8>, SubsetError> {
+    let axes_raw: Vec<Vec<u8>> = axes.iter().map(|a| a.as_bytes().to_vec()).collect();
+    subset_with_axes_raw(input, glyph_ids, profile, layout_subset, &axes_raw)
+}
+
+/// [`subset_with_axes`] with raw 4-byte axis tags (the C ABI's payload form).
+pub(crate) fn subset_with_axes_raw(
+    input: &[u8],
+    glyph_ids: &[u32],
+    profile: &str,
+    layout_subset: bool,
+    axes: &[Vec<u8>],
+) -> Result<Vec<u8>, SubsetError> {
     let raw = decode(input)?;
     let (_version, tables) =
         tables_of_lenient(&raw).map_err(|e| SubsetError::new(e.class, e.message))?;
-    build(&tables, glyph_ids, profile, layout_subset)
+    build(&tables, glyph_ids, profile, layout_subset, axes)
 }
 
 fn decode(input: &[u8]) -> Result<Vec<u8>, SubsetError> {
@@ -190,6 +225,7 @@ fn build(
     glyph_ids: &[u32],
     profile: &str,
     layout_subset: bool,
+    axes: &[Vec<u8>],
 ) -> Result<Vec<u8>, SubsetError> {
     let layout = layout_subset && profile == "web";
     let profile_tables = profile_tables(profile, layout)?;
@@ -245,26 +281,63 @@ fn build(
         old_ids: closure.into_iter().collect(),
     };
 
+    // `Builder#axis_selection`: resolved after closure and mapping, before the
+    // table loop (an invalid profile already failed above).
+    let requested: Vec<Vec<u8>> = axes.iter().filter(|a| !a.is_empty()).cloned().collect();
+    let axis_selection = if requested.is_empty() {
+        None
+    } else {
+        let Some(fvar_raw) = find(tables, "fvar") else {
+            return Err(SubsetError::arg(
+                "Cannot subset axes: font has no fvar table",
+            ));
+        };
+        let sel = variation::AxisSelection::from_fvar(fvar_raw, &requested)?;
+        if sel.keep_indices.is_empty() {
+            let names: Vec<String> = requested
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            return Err(SubsetError::arg(format!(
+                "None of the requested axes ({}) exist in the font",
+                names.join(", ")
+            )));
+        }
+        Some(sel)
+    };
+
     let mut st = glyf::State::default();
     let mut out: Tables = Vec::new();
-    for tag in profile_tables {
+    for &tag in profile_tables {
         let Some(data) = find(tables, tag) else {
             continue;
         };
         // `font.table(tag)` parses the table before it is subset; a body too short for
         // its header leaks BinData's EOFError (not wrapped in SubsettingError).
         parse_like_ruby(tag, data).map_err(|e| SubsetError::new(e.class.ruby_name(), e.message))?;
-        let sub =
-            strategy(tables, &mapping, &mut st, tag, data, num_glyphs, layout).map_err(|e| {
-                if e.class == UNSUPPORTED_CLASS {
-                    e
-                } else {
-                    SubsetError::new(
-                        "Fontisan::SubsettingError",
-                        format!("Failed to subset table '{tag}': {}", e.message),
-                    )
-                }
-            })?;
+        if tag == "fvar" {
+            check_fvar_header(data)?;
+        }
+        let sub = strategy(
+            tables,
+            &mapping,
+            &mut st,
+            tag,
+            data,
+            num_glyphs,
+            layout,
+            axis_selection.as_ref(),
+        )
+        .map_err(|e| {
+            if e.class == UNSUPPORTED_CLASS {
+                e
+            } else {
+                SubsetError::new(
+                    "Fontisan::SubsettingError",
+                    format!("Failed to subset table '{tag}': {}", e.message),
+                )
+            }
+        })?;
         out.push((tag_bytes(tag), sub));
     }
     let is_cff = out.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2");
@@ -284,6 +357,23 @@ fn parse_like_ruby(tag: &str, data: &[u8]) -> Result<(), sfnt::Error> {
     }
 }
 
+/// `Tables::Fvar.read`: eight sequential uint16 header fields (BinData's
+/// EOFError/IOError rule) before the strategy runs.
+fn check_fvar_header(data: &[u8]) -> Result<(), SubsetError> {
+    let mut pos = 0usize;
+    for _ in 0..8 {
+        let remaining = data.len().saturating_sub(pos);
+        if remaining == 0 {
+            return Err(SubsetError::new("EOFError", "End of file reached"));
+        }
+        if remaining < 2 {
+            return Err(SubsetError::new("IOError", "data truncated"));
+        }
+        pos += 2;
+    }
+    Ok(())
+}
+
 fn tag_bytes(tag: &str) -> [u8; 4] {
     let b = tag.as_bytes();
     let mut t = [b' '; 4];
@@ -300,6 +390,7 @@ fn strategy(
     data: &[u8],
     num_glyphs: u32,
     layout: bool,
+    axis_selection: Option<&variation::AxisSelection>,
 ) -> Result<Vec<u8>, SubsetError> {
     match tag {
         "maxp" => {
@@ -346,17 +437,118 @@ fn strategy(
                 color_bitmap::subset(find(tables, "CBDT"), find(tables, "CBLC"), mapping)?;
             Ok(if tag == "CBDT" { cbdt } else { cblc })
         }
-        "CFF2" => Err(SubsetError::unsupported(format!(
-            "subsetting the {} table is not supported",
-            tag.trim_end()
-        ))),
+        "CFF2" => {
+            if data.is_empty() {
+                Ok(data.to_vec())
+            } else {
+                let order = variation::GlyphOrder::from_mapping(mapping);
+                variation::Cff2Table::new(data)?.subset(Some(&order), axis_selection)
+            }
+        }
+        "fvar" => match axis_selection {
+            Some(sel) if !sel.identity_axes() => {
+                variation::FvarTable::new(data)?.subset_axes(&sel.keep_indices)
+            }
+            _ => Ok(data.to_vec()),
+        },
+        "avar" => match axis_selection {
+            Some(sel) if !sel.identity_axes() => {
+                variation::AvarTable::new(data)?.subset_axes(&sel.keep_indices)
+            }
+            _ => Ok(data.to_vec()),
+        },
+        "cvar" => match axis_selection {
+            Some(sel) if !sel.identity_axes() => variation::CvarTable::new(data)?.subset(sel),
+            _ => Ok(data.to_vec()),
+        },
+        "gvar" => {
+            let order = variation::GlyphOrder::from_mapping(mapping);
+            variation::GvarTable::new(data)?.subset(&order, axis_selection)
+        }
+        "HVAR" | "VVAR" => {
+            let order = variation::GlyphOrder::from_mapping(mapping);
+            variation::MetricsTable::new(tag, data)?.subset(&order, axis_selection)
+        }
+        "MVAR" => variation::MvarTable::new(data)?.subset(axis_selection),
+        "STAT" => match axis_selection {
+            Some(sel) if !sel.identity_axes() => {
+                variation::StatTable::new(data)?.prune_axes(&sel.dropped_axis_tags())
+            }
+            _ => Ok(data.to_vec()),
+        },
         "GSUB" if layout => Ok(layout::subset_gsub(data, mapping).unwrap_or_else(|| data.to_vec())),
         "GPOS" if layout => Ok(layout::subset_gpos(data, mapping).unwrap_or_else(|| data.to_vec())),
         "GDEF" if layout => Ok(layout::subset_gdef(data, mapping).unwrap_or_else(|| data.to_vec())),
         "post" if layout => Ok(layout::subset_post_v3(data)),
-        "name" if layout => Ok(layout::subset_name(data)),
+        "name" if layout => {
+            let keep = variation_name_ids(tables)?;
+            Ok(layout::subset_name_with_ids(data, &keep))
+        }
         _ => Ok(data.to_vec()),
     }
+}
+
+/// `Variation::Subsetter#simplify_regions`: merge similar variation regions
+/// in HVAR, VVAR, MVAR and CFF2 (threshold in normalized F2DOT14 units),
+/// re-encoding delta rows and CFF2 blends. Returns the rebuilt font bytes and
+/// the number of regions removed.
+pub fn simplify_variation_regions(
+    input: &[u8],
+    threshold: f64,
+) -> Result<(Vec<u8>, usize), SubsetError> {
+    let raw = decode(input)?;
+    let (_version, mut tables) =
+        tables_of_lenient(&raw).map_err(|e| SubsetError::new(e.class, e.message))?;
+    let mut dropped_total = 0usize;
+    for tag in ["HVAR", "VVAR", "MVAR", "CFF2"] {
+        let Some(pos) = tables.iter().position(|(t, _)| t == tag.as_bytes()) else {
+            continue;
+        };
+        let data = tables[pos].1.clone();
+        let (bytes, dropped) = match tag {
+            "HVAR" | "VVAR" => {
+                variation::MetricsTable::new(tag, &data)?.simplify_regions(threshold)?
+            }
+            "MVAR" => variation::MvarTable::new(&data)?.simplify_regions(threshold)?,
+            "CFF2" => {
+                match variation::Cff2Table::new(&data).and_then(|t| t.simplify_regions(threshold)) {
+                    Ok(result) => result,
+                    Err(e) if e.class == "Fontisan::SubsettingError" => (data.clone(), 0),
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => unreachable!(),
+        };
+        dropped_total += dropped;
+        if dropped > 0 {
+            tables[pos].1 = bytes;
+        }
+    }
+    let is_cff = tables.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2");
+    let version = if is_cff { 0x4F54_544F } else { 0x0001_0000 };
+    Ok((write_font(&tables, version), dropped_total))
+}
+
+/// `TableStrategy::Name.variation_name_ids`: every name ID fvar and STAT
+/// reference (axis names, instance names, STAT axis/value names).
+fn variation_name_ids(tables: &Tables) -> Result<Vec<u16>, SubsetError> {
+    let mut ids = Vec::new();
+    if let Some(fvar_raw) = find(tables, "fvar") {
+        let fvar = variation::FvarTable::new(fvar_raw)?;
+        ids.extend(fvar.axis_name_ids());
+        ids.extend(fvar.instance_name_ids());
+    }
+    if let Some(stat_raw) = find(tables, "STAT") {
+        let stat = variation::StatTable::new(stat_raw)?;
+        ids.extend(stat.name_ids()?);
+    }
+    let mut uniq = Vec::new();
+    for id in ids {
+        if !uniq.contains(&id) {
+            uniq.push(id);
+        }
+    }
+    Ok(uniq)
 }
 
 /// Glyph ids kept for a set of codepoints (the facade's `gids_for`), or the
@@ -652,6 +844,222 @@ mod tests {
             "length is clamped to the file"
         );
         subset(&f, &[0], "web").expect("a short table does not fail the subset");
+    }
+
+    #[test]
+    fn profiles_include_variation_tables_and_full_profile() {
+        let pdf = profile_tables("pdf", false).unwrap();
+        let web = profile_tables("web", true).unwrap();
+        let web_legacy = profile_tables("web", false).unwrap();
+        let full = profile_tables("full", false).unwrap();
+        let minimal = profile_tables("minimal", false).unwrap();
+        let variation = [
+            "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
+        ];
+        for tag in variation {
+            assert!(pdf.contains(&tag), "pdf missing {tag}");
+            assert!(web.contains(&tag), "web missing {tag}");
+            assert!(web_legacy.contains(&tag), "web legacy missing {tag}");
+            assert!(full.contains(&tag), "full missing {tag}");
+            assert!(!minimal.contains(&tag), "minimal has {tag}");
+        }
+        let gpos = web.iter().position(|t| *t == "GPOS").unwrap();
+        assert_eq!(web[gpos + 1], "GDEF");
+        assert!(!web_legacy.contains(&"GDEF"));
+        let cblc = web.iter().position(|t| *t == "CBLC").unwrap();
+        assert_eq!(&web[cblc + 1..], &variation);
+        assert!(full.contains(&"CFF "));
+        assert!(full.contains(&"CFF2"));
+        // Ruby's %w[cvt] quirk: a three-letter tag never matches a table.
+        assert!(full.contains(&"cvt"));
+        assert_eq!(
+            profile_tables("bogus", false).unwrap_err().message,
+            "Invalid profile 'bogus'. Must be one of: pdf, web, minimal, full, custom"
+        );
+        assert_eq!(
+            profile_tables("custom", false).unwrap_err().message,
+            "Unknown profile 'custom'. Valid profiles: full, minimal, pdf, web"
+        );
+    }
+
+    fn fvar_bytes(axes: &[(&[u8; 4], u16)]) -> Vec<u8> {
+        let mut d = Vec::new();
+        for v in [1u16, 0, 16, 0, axes.len() as u16, 20, 0u16, 0u16] {
+            d.extend_from_slice(&v.to_be_bytes());
+        }
+        for (tag, name_id) in axes {
+            d.extend_from_slice(*tag);
+            d.extend_from_slice(&[0u8; 14]);
+            d.extend_from_slice(&name_id.to_be_bytes());
+        }
+        d
+    }
+
+    fn simple_font_with_table(tag: &[u8; 4], table: Vec<u8>) -> Vec<u8> {
+        let mut hhea = vec![0; 36];
+        hhea[35] = 1;
+        let mut g = simple_glyph(4);
+        g.push(0);
+        font(&[
+            (b"head", head()),
+            (b"maxp", maxp()),
+            (b"hhea", hhea),
+            (b"hmtx", vec![0; 4]),
+            (b"glyf", g),
+            (b"loca", vec![0, 0, 0, 10]),
+            (tag, table),
+        ])
+    }
+
+    fn fvar_table_of(font: &[u8]) -> Vec<u8> {
+        let (_, tables) = tables_of(font).unwrap();
+        tables
+            .into_iter()
+            .find(|(t, _)| t == b"fvar")
+            .expect("fvar table")
+            .1
+    }
+
+    #[test]
+    fn subset_axes_semantics_match_ruby() {
+        let plain = simple_font_with_table(b"prep", vec![1, 2]);
+        let e = subset_with_axes(&plain, &[0], "web", true, &["wght".into()]).unwrap_err();
+        assert_eq!(e.class, "ArgumentError");
+        assert_eq!(e.message, "Cannot subset axes: font has no fvar table");
+
+        let fvar = fvar_bytes(&[(b"wght", 256), (b"wdth", 257)]);
+        let f = simple_font_with_table(b"fvar", fvar.clone());
+        let e = subset_with_axes(&f, &[0], "web", true, &["xxxx".into()]).unwrap_err();
+        assert_eq!(e.class, "ArgumentError");
+        assert_eq!(
+            e.message,
+            "None of the requested axes (xxxx) exist in the font"
+        );
+        // Empty axis names are ignored, like Options#axes.reject(&:empty?).
+        let empty = subset_with_axes(&f, &[0], "web", true, &["".into()]).unwrap();
+        assert_eq!(empty, subset(&f, &[0], "web").unwrap());
+
+        let out = subset_with_axes(&f, &[0], "web", true, &["wdth".into()]).unwrap();
+        let out_fvar = fvar_table_of(&out);
+        let table = variation::FvarTable::new(&out_fvar).unwrap();
+        assert_eq!(table.axis_tags(), vec![b"wdth".to_vec()]);
+        assert_eq!(table.axis_name_ids(), vec![257]);
+
+        // Requesting every axis in any order keeps fvar unchanged.
+        let out = subset_with_axes(&f, &[0], "web", true, &["wdth".into(), "wght".into()]).unwrap();
+        assert_eq!(fvar_table_of(&out), fvar);
+
+        // full profile includes the variation tables and subsets the font.
+        let full = subset(&f, &[0], "full").unwrap();
+        assert_eq!(fvar_table_of(&full), fvar);
+    }
+
+    #[test]
+    fn name_keeps_fvar_and_stat_referenced_ids() {
+        let mut fvar = fvar_bytes(&[(b"wght", 256), (b"wdth", 257)]);
+        // Append one instance record (name ID 300, postScriptNameID 301).
+        fvar.extend_from_slice(&300u16.to_be_bytes());
+        fvar.extend_from_slice(&0u16.to_be_bytes());
+        fvar.extend_from_slice(&[0u8; 8]);
+        fvar.extend_from_slice(&301u16.to_be_bytes());
+        fvar[12..14].copy_from_slice(&1u16.to_be_bytes()); // instanceCount
+        fvar[14..16].copy_from_slice(&14u16.to_be_bytes()); // instanceSize
+        let mut stat = Vec::new();
+        // STAT v1.0 header (u16 x4, u32, u16, u32)
+        stat.extend_from_slice(&1u16.to_be_bytes());
+        stat.extend_from_slice(&0u16.to_be_bytes());
+        stat.extend_from_slice(&8u16.to_be_bytes());
+        stat.extend_from_slice(&1u16.to_be_bytes());
+        stat.extend_from_slice(&18u32.to_be_bytes());
+        stat.extend_from_slice(&0u16.to_be_bytes());
+        stat.extend_from_slice(&0u32.to_be_bytes());
+        stat.extend_from_slice(b"wght");
+        stat.extend_from_slice(&258u16.to_be_bytes());
+        stat.extend_from_slice(&0u16.to_be_bytes());
+        let tables: Tables = vec![(*b"fvar", fvar.clone()), (*b"STAT", stat.clone())];
+        assert_eq!(
+            variation_name_ids(&tables).unwrap(),
+            vec![256, 257, 300, 301, 258]
+        );
+
+        // Build a name table holding IDs 1, 7, 256, 257 and subset the font:
+        // the variation-referenced IDs survive, 7 is pruned.
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&4u16.to_be_bytes());
+        name.extend_from_slice(&(6u16 + 4 * 12).to_be_bytes());
+        let strings = [b"AAAA".as_slice(), b"BBBB", b"CCCC", b"DDDD"];
+        for (i, id) in [1u16, 7, 256, 257].iter().enumerate() {
+            name.extend_from_slice(&3u16.to_be_bytes());
+            name.extend_from_slice(&1u16.to_be_bytes());
+            name.extend_from_slice(&0x0409u16.to_be_bytes());
+            name.extend_from_slice(&id.to_be_bytes());
+            name.extend_from_slice(&4u16.to_be_bytes());
+            name.extend_from_slice(&((i * 4) as u16).to_be_bytes());
+        }
+        for s in strings {
+            name.extend_from_slice(s);
+        }
+        let mut hhea = vec![0; 36];
+        hhea[35] = 1;
+        let mut g = simple_glyph(4);
+        g.push(0);
+        let f = font(&[
+            (b"head", head()),
+            (b"maxp", maxp()),
+            (b"hhea", hhea),
+            (b"hmtx", vec![0; 4]),
+            (b"glyf", g),
+            (b"loca", vec![0, 0, 0, 10]),
+            (b"name", name),
+            (b"fvar", fvar),
+            (b"STAT", stat),
+        ]);
+        let out = subset(&f, &[0], "web").unwrap();
+        let (_, tables) = tables_of(&out).unwrap();
+        let name = &tables.iter().find(|(t, _)| t == b"name").unwrap().1;
+        let count = usize::from(u16::from_be_bytes([name[2], name[3]]));
+        let ids: Vec<u16> = (0..count)
+            .map(|i| u16::from_be_bytes([name[6 + i * 12 + 6], name[6 + i * 12 + 7]]))
+            .collect();
+        assert_eq!(ids, vec![1, 256, 257]);
+    }
+
+    #[test]
+    fn simplify_variation_regions_rewrites_hvar_store() {
+        let regions = vec![vec![[0i16, 16384, 16384]], vec![[0i16, 16384, 16384]]];
+        let store = variation::ItemVariationStore::build(
+            &regions,
+            &[variation::ItemData {
+                item_count: 1,
+                word_delta_count: 2,
+                region_indices: vec![0, 1],
+                delta_rows: vec![vec![10, 20]],
+            }],
+            Some(1),
+        );
+        let mut hvar = Vec::new();
+        hvar.extend_from_slice(&1u16.to_be_bytes());
+        hvar.extend_from_slice(&0u16.to_be_bytes());
+        hvar.extend_from_slice(&20u32.to_be_bytes());
+        for _ in 0..3 {
+            hvar.extend_from_slice(&0u32.to_be_bytes());
+        }
+        hvar.extend_from_slice(&store);
+        let f = font(&[(b"HVAR", hvar)]);
+        let (out, dropped) = simplify_variation_regions(&f, 0.0).unwrap();
+        assert_eq!(dropped, 1);
+        let (_, tables) = tables_of(&out).unwrap();
+        let hvar = &tables.iter().find(|(t, _)| t == b"HVAR").unwrap().1;
+        let offset = u32::from_be_bytes([hvar[4], hvar[5], hvar[6], hvar[7]]) as usize;
+        let store = variation::ItemVariationStore::parse(&hvar[offset..]).unwrap();
+        assert_eq!(store.regions.len(), 1);
+        assert_eq!(store.item_data[0].delta_rows, vec![vec![30]]);
+        assert_eq!(store.item_data[0].region_indices, vec![0]);
+
+        let (unchanged, dropped) = simplify_variation_regions(&out, 0.0).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(unchanged, out);
     }
 
     #[test]

@@ -182,3 +182,101 @@ fn subset_matches_goldens() {
         "only {matched} cases matched; goldens missing?"
     );
 }
+
+fn sha_of(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn sfnt_table(font: &[u8], tag: &[u8; 4]) -> Option<Vec<u8>> {
+    let n = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    (0..n).find_map(|i| {
+        let e = 12 + 16 * i;
+        if &font[e..e + 4] != tag {
+            return None;
+        }
+        let off = u32::from_be_bytes(font[e + 8..e + 12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(font[e + 12..e + 16].try_into().unwrap()) as usize;
+        Some(font[off..off + len].to_vec())
+    })
+}
+
+#[test]
+fn subset_axes_matches_ruby_oracle() {
+    let Some(corpus) = corpus() else { return };
+    // Hashes of Reference.subset(..., profile: "web", axes: ...) from the
+    // Ruby tier at fontisan#545.
+    let cases = [
+        (
+            "NotoSans[wdth,wght].ttf",
+            "Hamburgefonstiv 0123",
+            &["wght"][..],
+            "3df73f81490bc72736ff6dab53729f709b4c7e062055cb4e98884ce3f46a5a00",
+        ),
+        (
+            "NotoSans[wdth,wght].ttf",
+            "Hamburgefonstiv 0123",
+            &["wdth"][..],
+            "e84731853a046ba63c1834f5480d5b8405c5d276eb9c8c02053ced02ffbae63a",
+        ),
+        (
+            "MonaSansVF[wdth,wght,opsz,ital].ttf",
+            "Hamburgefonstiv 0123",
+            &["wght"][..],
+            "b3967d46a00825e26d9ddd2feb80fdaf39726b49a635ebf6e5280aac9b4be232",
+        ),
+        (
+            "MonaSansVF[wdth,wght,opsz,ital].ttf",
+            "Hamburgefonstiv 0123",
+            &["wdth", "wght"][..],
+            "96d37ecedadde1519c49944283fb08b71ec1b8999a5710c5de2874fb92f5c7b5",
+        ),
+        (
+            "SourceSans3VF-Upright.ttf",
+            "Hamburgefonstiv 0123",
+            &["wght"][..],
+            "8631aa5f32c0bd78a74d5e14aa0a10806afbfc3bcc7b96eb42ec8e77279e5e5e",
+        ),
+        (
+            "SourceSans3VF-Upright.otf",
+            "Hamburgefonstiv 0123",
+            &["wght"][..],
+            "9034ff5e82ee7aeb5a08380d07e6dc16c8a724a652bf215690b6e2ecd8f100af",
+        ),
+    ];
+    for (file, text, axes, want) in cases {
+        let input = std::fs::read(font_path(&corpus, file)).unwrap();
+        let cps: Vec<u32> = text.chars().map(|c| c as u32).collect();
+        let gids = subset::glyph_ids_for(&input, &cps, file).unwrap();
+        let axes: Vec<String> = axes.iter().map(|a| a.to_string()).collect();
+        let out = subset::subset_with_axes(&input, &gids, "web", true, &axes).unwrap();
+        assert_eq!(sha_of(&out), want, "{file} axes {axes:?}");
+    }
+}
+
+#[test]
+fn simplify_regions_matches_ruby_oracle() {
+    let Some(corpus) = corpus() else { return };
+    let noto = std::fs::read(font_path(&corpus, "NotoSans[wdth,wght].ttf")).unwrap();
+    let (out, dropped) = subset::simplify_variation_regions(&noto, 10.0).unwrap();
+    assert_eq!(dropped, 12);
+    assert_eq!(
+        sha_of(&sfnt_table(&out, b"HVAR").unwrap()),
+        "3a66a1e1e3a65894a6d559cda940d99e47ecee035ed422556f5a13f5b98b3311"
+    );
+    assert_eq!(
+        sha_of(&sfnt_table(&out, b"MVAR").unwrap()),
+        "95c57e324ad17c1797e6b9293d2f050d97a405e01840ef7ae18db1d74fe9b9ca"
+    );
+    // No merging at the default threshold leaves every table unchanged.
+    let (same, dropped) = subset::simplify_variation_regions(&noto, 0.01).unwrap();
+    assert_eq!(dropped, 0);
+    assert_eq!(sfnt_table(&same, b"HVAR"), sfnt_table(&noto, b"HVAR"));
+    assert_eq!(sfnt_table(&same, b"MVAR"), sfnt_table(&noto, b"MVAR"));
+
+    // CFF2 region merging can conflict across shared subroutine contexts;
+    // Ruby leaves the CFF2 table untouched and keeps the other tables' work.
+    let cff2 = std::fs::read(font_path(&corpus, "SourceSans3VF-Upright.otf")).unwrap();
+    let (out, dropped) = subset::simplify_variation_regions(&cff2, 10.0).unwrap();
+    assert_eq!(dropped, 3);
+    assert_eq!(sfnt_table(&out, b"CFF2"), sfnt_table(&cff2, b"CFF2"));
+}

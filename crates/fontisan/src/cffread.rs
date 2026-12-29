@@ -126,12 +126,22 @@ fn get(d: &[(u32, Vec<i64>)], op: u32) -> Option<&Vec<i64>> {
     d.iter().find(|(o, _)| *o == op).map(|(_, v)| v)
 }
 
+/// One Font DICT's Private DICT sources for a CID-keyed CFF.
+pub(crate) struct FdPrivate<'a> {
+    pub local_subrs: Option<Vec<&'a [u8]>>,
+}
+
 pub(crate) struct Cff<'a> {
     pub charstrings: Vec<&'a [u8]>,
     pub global_subrs: Vec<&'a [u8]>,
     /// None when Ruby's `charstring_for_glyph` returns nil (no Private DICT).
     pub local_subrs: Option<Vec<&'a [u8]>>,
     pub has_private: bool,
+    /// CID-keyed fonts (top DICT ROS) resolve Private DICT and Local Subrs
+    /// per Font DICT through FDArray/FDSelect, as Ruby does since #531.
+    pub is_cid: bool,
+    pub fd_select: Option<Vec<u16>>,
+    pub fd_privates: Vec<Option<FdPrivate<'a>>>,
     /// The Private DICT's own operands (BlueValues 6, StdHW 10, StdVW 11,
     /// defaultWidthX 20, nominalWidthX 21) - the Type 1 reverse conversion
     /// carries them into the PFB's Private dictionary.
@@ -167,6 +177,9 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         global_subrs: gsubrs.items,
         local_subrs: None,
         has_private: false,
+        is_cid: false,
+        fd_select: None,
+        fd_privates: vec![],
         private_ops: vec![],
         charset_names: None,
         strings: strings.items,
@@ -194,6 +207,24 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
             .collect();
         cff.charset_names = Some(names);
     }
+    // CID-keyed fonts (ROS in the Top DICT) keep their Private DICTs and
+    // Local Subr INDEXes in the FDArray, selected per glyph by FDSelect.
+    if get(&top, 1230).is_some() {
+        cff.is_cid = true;
+        if let Some(fda) = get(&top, 1236).and_then(|v| v.first().copied()) {
+            let off = usize::try_from(fda).map_err(|_| "negative seek".to_string())?;
+            let fds = index(data, off)?;
+            for fd in fds.items {
+                let fd_dict = dict(fd)?;
+                cff.fd_privates.push(fd_private(data, &fd_dict)?);
+            }
+        }
+        if let Some(fds) = get(&top, 1237).and_then(|v| v.first().copied()) {
+            let off = usize::try_from(fds).map_err(|_| "negative seek".to_string())?;
+            cff.fd_select = Some(fd_select(data, off, cff.charstrings.len())?);
+        }
+        return Ok(cff);
+    }
     // private_dict: [size, offset]; size <= 0 / offset past the end -> nil.
     let Some(p) = get(&top, 18) else {
         return Ok(cff);
@@ -219,6 +250,132 @@ pub(crate) fn parse(data: &[u8]) -> R<Cff<'_>> {
         cff.local_subrs = Some(index(data, abs)?.items);
     }
     Ok(cff)
+}
+
+/// One FDArray Font DICT's Private DICT and Local Subr INDEX
+/// (`Tables::Cff#private_sources`): missing or zero-sized entries yield None.
+fn fd_private<'a>(data: &'a [u8], fd_dict: &[(u32, Vec<i64>)]) -> R<Option<FdPrivate<'a>>> {
+    let Some(p) = get(fd_dict, 18) else {
+        return Ok(None);
+    };
+    if p.len() != 2 {
+        return Err("undefined method 'negative?' for nil".into());
+    }
+    let (size, poff) = (p[0], p[1]);
+    if size <= 0 || poff < 0 || poff as usize > data.len() {
+        return Ok(None);
+    }
+    let poff = poff as usize;
+    let pend = (poff + size as usize).min(data.len());
+    let pd = dict(&data[poff..pend])?;
+    let local_subrs = if let Some(s) = get(&pd, 19) {
+        if s.len() != 1 {
+            return Err("Failed to parse Local Subr INDEX".into());
+        }
+        let abs = poff as i64 + s[0];
+        let abs = usize::try_from(abs).map_err(|_| "negative seek".to_string())?;
+        Some(index(data, abs)?.items)
+    } else {
+        None
+    };
+    Ok(Some(FdPrivate { local_subrs }))
+}
+
+/// `Tables::Cff::FdSelect.read`: one FD index per glyph (formats 0, 3, 4).
+fn fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> R<Vec<u16>> {
+    let eof = || "Unexpected end of FDSelect".to_string();
+    let read_u8 = |pos: &mut usize| -> R<u8> {
+        let b = *data.get(*pos).ok_or_else(eof)?;
+        *pos += 1;
+        Ok(b)
+    };
+    let read_u16 = |pos: &mut usize| -> R<u16> {
+        let b = data.get(*pos..*pos + 2).ok_or_else(eof)?;
+        *pos += 2;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |pos: &mut usize| -> R<u32> {
+        let b = data.get(*pos..*pos + 4).ok_or_else(eof)?;
+        *pos += 4;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut pos = offset;
+    let format = read_u8(&mut pos)?;
+    let read_ranges = |pos: &mut usize, count: usize, wide: bool| -> R<(Vec<(u32, u16)>, u32)> {
+        if wide {
+            let mut ranges = Vec::with_capacity(count.min(data.len() / 6 + 1));
+            for _ in 0..count {
+                let first = read_u32(pos)?;
+                let fd = read_u16(pos)?;
+                ranges.push((first, fd));
+            }
+            Ok((ranges, read_u32(pos)?))
+        } else {
+            let mut ranges = Vec::with_capacity(count.min(data.len() / 3 + 1));
+            for _ in 0..count {
+                let first = u32::from(read_u16(pos)?);
+                let fd = u16::from(read_u8(pos)?);
+                ranges.push((first, fd));
+            }
+            Ok((ranges, u32::from(read_u16(pos)?)))
+        }
+    };
+    let (ranges, sentinel) = match format {
+        0 => {
+            if num_glyphs == 0 {
+                return Ok(Vec::new());
+            }
+            let bytes = data.get(pos..pos + num_glyphs).ok_or_else(eof)?;
+            return Ok(bytes.iter().map(|&b| u16::from(b)).collect());
+        }
+        3 => {
+            let count = usize::from(read_u16(&mut pos)?);
+            read_ranges(&mut pos, count, false)?
+        }
+        4 => {
+            let count = read_u32(&mut pos)? as usize;
+            read_ranges(&mut pos, count, true)?
+        }
+        other => return Err(format!("Invalid FDSelect format: {other}")),
+    };
+    let mut result = vec![0u16; num_glyphs];
+    for (index, &(first, fd)) in ranges.iter().enumerate() {
+        let first = first as usize;
+        if first >= num_glyphs {
+            continue;
+        }
+        let limit = ranges.get(index + 1).map_or(sentinel, |r| r.0) as usize;
+        let stop = limit.min(num_glyphs);
+        if stop > first {
+            result[first..stop].fill(fd);
+        }
+    }
+    Ok(result)
+}
+
+/// `Tables::Cff#charstring_for_glyph` sources for one glyph: `None` when Ruby's
+/// `charstring_for_glyph` returns nil (no Private DICT for the glyph's Font
+/// DICT), `Some(local_subrs)` otherwise. CID-keyed fonts resolve the Private
+/// DICT through FDSelect; other fonts use the Top DICT Private entry.
+impl<'a> Cff<'a> {
+    pub fn local_subrs_for(&self, gid: usize) -> Option<Option<&[&'a [u8]]>> {
+        if self.is_cid {
+            let fd = self
+                .fd_select
+                .as_ref()
+                .and_then(|s| s.get(gid))
+                .copied()
+                .unwrap_or(0);
+            match self.fd_privates.get(fd as usize).and_then(|p| p.as_ref()) {
+                Some(p) => Some(p.local_subrs.as_deref()),
+                None => None,
+            }
+        } else if self.has_private {
+            Some(self.local_subrs.as_deref())
+        } else {
+            None
+        }
+    }
 }
 
 /// Ruby's `string_for_sid` + `sid_to_glyph_name`: the standard string for
@@ -584,3 +741,43 @@ const EXPERT_SUBSET: [&str; 94] = [
     "Igravesmall",
     "Iacutesmall",
 ];
+
+#[cfg(test)]
+mod cid_tests {
+    use super::*;
+
+    #[test]
+    fn fd_select_reads_formats_zero_three_and_four() {
+        assert_eq!(fd_select(&[0, 1, 0, 1, 0], 0, 4).unwrap(), vec![1, 0, 1, 0]);
+        let format3 = [3, 0, 2, 0, 0, 1, 0, 2, 0, 0, 4];
+        assert_eq!(fd_select(&format3, 0, 4).unwrap(), vec![1, 1, 0, 0]);
+        let mut format4 = vec![4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 7, 0, 0, 0, 3];
+        assert_eq!(fd_select(&format4, 0, 4).unwrap(), vec![0, 7, 7, 0]);
+        // Ranges starting past the glyph count are ignored.
+        format4[5..9].copy_from_slice(&9u32.to_be_bytes());
+        assert_eq!(fd_select(&format4, 0, 4).unwrap(), vec![0, 0, 0, 0]);
+        assert_eq!(
+            fd_select(&[1], 0, 1).unwrap_err(),
+            "Invalid FDSelect format: 1"
+        );
+        assert_eq!(
+            fd_select(&[0, 1], 0, 2).unwrap_err(),
+            "Unexpected end of FDSelect"
+        );
+    }
+
+    #[test]
+    fn fd_private_reads_private_dict_and_local_subrs() {
+        // Private DICT bytes: "6 Subrs" (141 19 at offset 0..2), padding,
+        // then a one-entry Local Subr INDEX at relative offset 6.
+        let data = [145u8, 19, 0, 0, 0, 0, 0, 1, 1, 1, 2, 14];
+        let sources = fd_private(&data, &[(18, vec![2, 0])]).unwrap().unwrap();
+        assert_eq!(sources.local_subrs.unwrap(), vec![&[14u8][..]]);
+        let no_subrs = fd_private(&[139, 11], &[(18, vec![2, 0])])
+            .unwrap()
+            .unwrap();
+        assert!(no_subrs.local_subrs.is_none());
+        assert!(fd_private(&data, &[(18, vec![0, 0])]).unwrap().is_none());
+        assert!(fd_private(&data, &[]).unwrap().is_none());
+    }
+}

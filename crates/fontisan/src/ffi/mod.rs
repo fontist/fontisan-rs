@@ -133,8 +133,9 @@ pub const WOFF2_FLAG_TIMESTAMP: u32 = 1;
 /// static sfnt, exactly as `Variable::Instancer#instance`.
 pub const OP_INSTANCE: u32 = 7;
 /// Subset by glyph id list (card 1i-subset). `input` = 16-byte prefix (u32 BE
-/// profile: 0 pdf, 1 web, 2 minimal; u32 BE glyph count N; 8 reserved bytes),
-/// N u32 BE glyph ids, then the font bytes. Payload: the subset font. Failure
+/// profile: 0 pdf, 1 web, 2 minimal, 3 full; u32 BE glyph count N; u32 BE
+/// retained-axis count A; 4 reserved bytes), N u32 BE glyph ids, A 4-byte axis
+/// tags (A=0 is the legacy shape), then the font bytes. Payload: the subset font. Failure
 /// status `ConvertFailed`, message `<ruby class>: <message>`. The web profile
 /// is layout-aware by default: GSUB/GPOS/GDEF are rewritten to the retained
 /// glyphs and `post`/`name` are pruned. `flags` bit 1 ([`SUBSET_FLAG_LEGACY`])
@@ -391,9 +392,9 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
             } else {
                 unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
             };
-            let (profile, gids, font) = params::subset_params(input)?;
+            let (profile, gids, axes, font) = params::subset_params(input)?;
             let layout = req.flags & SUBSET_FLAG_LEGACY == 0;
-            crate::subset::subset_with_layout(font, &gids, profile, layout).map_err(|e| {
+            crate::subset::subset_with_axes_raw(font, &gids, profile, layout, &axes).map_err(|e| {
                 FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
             })
         }

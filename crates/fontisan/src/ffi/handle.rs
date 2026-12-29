@@ -340,18 +340,23 @@ impl HandleInner {
                 )
             }
             super::OP_SUBSET => {
-                let (profile, gids, rest) = params::subset_params(input)?;
+                let (profile, gids, axes, rest) = params::subset_params(input)?;
                 if !rest.is_empty() {
                     return Err(params::bad(
                         "handle subset input has unexpected trailing bytes",
                     ));
                 }
                 let layout = req.flags & super::SUBSET_FLAG_LEGACY == 0;
-                crate::subset::subset_with_layout(self.source.as_ref(), &gids, profile, layout)
-                    .map_err(|e| {
-                        FfiError::new(FontisanStatus::ConvertFailed, e.to_string())
-                            .with_kind(e.kind())
-                    })
+                crate::subset::subset_with_axes_raw(
+                    self.source.as_ref(),
+                    &gids,
+                    profile,
+                    layout,
+                    &axes,
+                )
+                .map_err(|e| {
+                    FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
+                })
             }
             super::OP_INSTANCE => {
                 let (coords, rest) = params::instance_params(input)?;

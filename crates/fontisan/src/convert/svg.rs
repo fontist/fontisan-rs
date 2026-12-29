@@ -303,16 +303,16 @@ fn component_matrix(c: &Component) -> (f64, f64, f64, f64, f64, f64) {
 /// per-glyph interpretation failures are rescued to nil.
 fn cff_contours(gid: usize, cff: &Option<cffread::Cff>) -> Extracted {
     let Some(cff) = cff else { return Err(()) }; // the table parsed in Ruby; a parse failure is per-glyph
-    if !cff.has_private {
+    let Some(local_subrs) = cff.local_subrs_for(gid) else {
         return Ok(None);
-    }
+    };
     let Some(cs) = cff.charstrings.get(gid) else {
         return Ok(None); // Ruby: `charstring_at` nil for a missing INDEX entry
     };
     if cs.is_empty() {
         return Ok(None); // empty CharString → empty path → outline nil
     }
-    let mut it = Interp::new(&cff.global_subrs, cff.local_subrs.as_deref());
+    let mut it = Interp::new(&cff.global_subrs, local_subrs);
     if it.run_main(cs).is_err() {
         return Err(()); // the interpreter raise → glyph skipped
     }

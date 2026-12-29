@@ -74,9 +74,10 @@ enum {
  * payload = the static instance (gvar fonts only), as Ruby Variable::Instancer#instance.
  * Failure message is "<ruby class>: <message>" with FONTISAN_E_CONVERT_FAILED. */
 #define FONTISAN_OP_INSTANCE 7u
-/* input = 16-byte prefix (u32 BE profile 0 pdf/1 web/2 minimal, u32 BE glyph
- * count N, 8 reserved) + N u32 BE glyph ids + font bytes; payload = the subset
- * font. Failure message is "<ruby class>: <message>" with status
+/* input = 16-byte prefix (u32 BE profile 0 pdf/1 web/2 minimal/3 full, u32 BE
+ * glyph count N, u32 BE retained axis count A, 4 reserved) + N u32 BE glyph
+ * ids + A 4-byte axis tags (A=0 is the legacy shape) + font bytes; payload =
+ * the subset font. Failure message is "<ruby class>: <message>" with status
  * FONTISAN_E_CONVERT_FAILED. */
 #define FONTISAN_OP_SUBSET 6u
 /* Glyph ids kept for a set of codepoints (#192 gap 1). input = u32 BE basename length L, L UTF-8
