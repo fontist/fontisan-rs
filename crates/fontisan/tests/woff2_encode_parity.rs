@@ -206,3 +206,73 @@ fn rejects_non_fonts_and_missing_tables() {
     let e = encode_woff2(&empty, Some(0)).unwrap_err();
     assert!(e.to_string().contains("missing required table"), "{e}");
 }
+
+/// Encoder guards found by the semantic fuzz properties (issue #52): a WOFF2
+/// must contain glyf and loca together, and composite instruction flags are
+/// treated the way the decoder treats them (any component setting the flag).
+#[test]
+fn rejects_unpaired_glyf_loca_tables() {
+    let base = |extra: Vec<([u8; 4], Vec<u8>)>| {
+        let mut head = vec![0u8; 54];
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        let mut t: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"head", head),
+            (*b"hhea", vec![0u8; 36]),
+            (*b"maxp", maxp),
+        ];
+        t.extend(extra);
+        t
+    };
+    let e = fontisan::convert::woff2::encode_woff2_tables(
+        base(vec![(*b"glyf", vec![0u8; 12])]),
+        Some(0),
+    )
+    .expect_err("glyf without loca");
+    assert!(e.to_string().contains("glyf and loca"), "{e}");
+    let e = fontisan::convert::woff2::encode_woff2_tables(
+        base(vec![(*b"CFF ", vec![0u8; 4]), (*b"loca", vec![0u8; 4])]),
+        Some(0),
+    )
+    .expect_err("loca without glyf");
+    assert!(e.to_string().contains("glyf and loca"), "{e}");
+}
+
+#[test]
+fn composite_instruction_flag_on_non_last_component_round_trips() {
+    // Composite glyph: two components; WE_HAVE_INSTRUCTIONS (0x0100) is set on
+    // the first, not the last, and 2 instruction bytes follow.
+    let mut glyph = Vec::new();
+    glyph.extend_from_slice(&(-1i16).to_be_bytes());
+    glyph.extend_from_slice(&[0u8; 8]); // bbox
+    glyph.extend_from_slice(&0x0123u16.to_be_bytes()); // words|xy|more|instructions
+    glyph.extend_from_slice(&0u16.to_be_bytes()); // component glyph 0
+    glyph.extend_from_slice(&[0u8; 4]); // args
+    glyph.extend_from_slice(&0x0003u16.to_be_bytes()); // words|xy, last
+    glyph.extend_from_slice(&0u16.to_be_bytes());
+    glyph.extend_from_slice(&[0u8; 4]); // args
+    glyph.extend_from_slice(&2u16.to_be_bytes()); // instruction length
+    glyph.extend_from_slice(&[0x00, 0x01]);
+    assert_eq!(glyph.len(), 30);
+
+    let mut head = vec![0u8; 54];
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    // indexToLocFormat = 0 (short), already zero
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let tables = vec![
+        (*b"head", head),
+        (*b"hhea", vec![0u8; 36]),
+        (*b"maxp", maxp),
+        (
+            *b"loca",
+            [0u16.to_be_bytes(), ((glyph.len() / 2) as u16).to_be_bytes()].concat(),
+        ),
+        (*b"glyf", glyph),
+    ];
+    let w2 = fontisan::convert::woff2::encode_woff2_tables(tables, Some(0))
+        .expect("encoder accepts the composite");
+    fontisan::woff::decode_woff2(&w2).expect("encoded WOFF2 must decode");
+}

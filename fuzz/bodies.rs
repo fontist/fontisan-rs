@@ -4,11 +4,35 @@
 //!
 //! Contract of every body: any `&[u8]` returns normally (errors are fine, a panic
 //! or hang is the finding).
+//!
+//! Beyond no-panic, the bodies also assert semantic properties whenever an
+//! operation returns `Ok` (issue #52):
+//!
+//! * subset output reparses, keeps the requested glyphs/codepoints, has
+//!   consistent table bounds and glyph counts, and never lets an unsupported
+//!   table (CFF2) pass through;
+//! * WOFF/WOFF2 output decodes to equivalent tables and survives a
+//!   re-encode/decode round trip;
+//! * static instancing output has no variable tables, no leftover or dangling
+//!   variation-store references, consistent glyph tables, and passes strict
+//!   structural validation where applicable;
+//! * repeated runs and the C ABI path produce the same output (determinism
+//!   across runs and engines).
+//!
+//! Properties are only asserted on `Ok` results and only deep-check artifacts
+//! within [`MAX_CHECK_BYTES`] / [`MAX_REENCODE_BYTES`], so hostile input cannot
+//! blow the fuzz time or memory budget. The check functions return `Result` so
+//! the mutation test can seed deliberately broken artifacts and see them fail.
 #![allow(dead_code)]
 
+use fontisan::audit;
+use fontisan::audit::Severity;
+use fontisan::convert::woff2::encode_woff2_with_quality;
+use fontisan::convert::{self as convert_mod, SourceType, Target};
 use fontisan::ffi::{self, FontisanHeader, FontisanRequest, FontisanResult, FontisanStatus};
-use fontisan::sfnt::{Font, LoadingMode, Options, face_count};
-use fontisan::{audit, woff};
+use fontisan::sfnt::{Font, Format, LoadingMode, Options, detect_format, face_count};
+use fontisan::{instance, subset, validation, woff};
+use std::collections::BTreeMap;
 
 /// Faces tried per input; a collection header can claim thousands.
 const MAX_FACES: usize = 4;
@@ -121,25 +145,114 @@ fn load_decoded(decoded: &[u8]) {
     font_load(decoded);
 }
 
-/// WOFF 1 decode.
+/// WOFF 1 decode, with structural and round-trip properties on success.
 pub fn woff1(data: &[u8]) {
     if let Ok(sfnt) = woff::decode_woff(data) {
+        if let Err(e) = parse_directory(&sfnt) {
+            panic!("woff1 decode produced an inconsistent sfnt: {e}");
+        }
+        if data.len() <= MAX_REENCODE_BYTES && sfnt.len() <= MAX_REENCODE_BYTES {
+            if let Ok(entries) = parse_directory(&sfnt) {
+                let variable = has_tag(&entries, b"fvar")
+                    && (has_tag(&entries, b"gvar") || has_tag(&entries, b"CFF2"));
+                if !variable && matches!(detect_format(&sfnt), Some(Format::Ttf | Format::Otf)) {
+                    match convert_mod::convert(
+                        &sfnt,
+                        Target::Woff,
+                        SourceType::Ttc,
+                        ROUNDTRIP_TIMESTAMP,
+                    ) {
+                        Ok(re) => {
+                            if let Err(e) = check_woff1_roundtrip(&sfnt, &re) {
+                                panic!("{e} (input {} bytes, decoded {})", data.len(), sfnt.len());
+                            }
+                            match convert_mod::convert(
+                                &sfnt,
+                                Target::Woff,
+                                SourceType::Ttc,
+                                ROUNDTRIP_TIMESTAMP,
+                            ) {
+                                Ok(re2) => {
+                                    assert_eq!(re, re2, "WOFF1 encode is not deterministic");
+                                }
+                                Err(e) => panic!("second WOFF1 re-encode failed: {e}"),
+                            }
+                        }
+                        Err(e) => panic!("decoded WOFF1 re-encode failed: {e}"),
+                    }
+                }
+            }
+        }
         load_decoded(&sfnt);
     }
 }
 
-/// WOFF2 (single font) decode, both padding flavours.
+/// WOFF2 (single font) decode, both padding flavours, with semantic properties.
 pub fn woff2(data: &[u8]) {
     if let Ok(sfnt) = woff::decode_woff2(data) {
+        if let Err(e) = parse_directory(&sfnt) {
+            panic!("woff2 decode produced an inconsistent sfnt: {e}");
+        }
+        if data.len() <= MAX_REENCODE_BYTES && sfnt.len() <= MAX_REENCODE_BYTES {
+            if let Ok(entries) = parse_directory(&sfnt) {
+                let encodable = has_tag(&entries, b"head")
+                    && has_tag(&entries, b"hhea")
+                    && has_tag(&entries, b"maxp")
+                    && (has_tag(&entries, b"glyf")
+                        || has_tag(&entries, b"CFF ")
+                        || has_tag(&entries, b"CFF2"));
+                if encodable {
+                    if let Ok(w2) = encode_woff2_with_quality(
+                        &sfnt,
+                        Some(ROUNDTRIP_TIMESTAMP),
+                        ROUNDTRIP_QUALITY,
+                    ) {
+                        if let Err(e) = check_woff2_roundtrip(&sfnt, &w2, Some(ROUNDTRIP_TIMESTAMP))
+                        {
+                            panic!("{e} (input {} bytes, decoded {})", data.len(), sfnt.len());
+                        }
+                        if let Ok(w2b) = encode_woff2_with_quality(
+                            &sfnt,
+                            Some(ROUNDTRIP_TIMESTAMP),
+                            ROUNDTRIP_QUALITY,
+                        ) {
+                            assert_eq!(w2, w2b, "WOFF2 encode is not deterministic");
+                        }
+                    }
+                }
+            }
+        }
         load_decoded(&sfnt);
     }
-    let _ = woff::decode_woff2_ruby_padding(data);
+    if let Ok(sfnt) = woff::decode_woff2_ruby_padding(data) {
+        if let Err(e) = parse_directory(&sfnt) {
+            panic!("woff2 ruby-padding decode produced an inconsistent sfnt: {e}");
+        }
+    }
 }
 
-/// WOFF2 collection decode.
+/// WOFF2 collection decode: structurally valid ttcf, and (within budget) a
+/// re-encode/decode round trip that preserves every member's tables.
 pub fn woff2_collection(data: &[u8]) {
     let _ = woff::is_woff2_collection(data);
     if let Ok(ttc) = woff::decode_woff2_collection(data) {
+        if let Err(e) = ttc_members(&ttc) {
+            panic!("woff2 collection decode produced an inconsistent ttcf: {e}");
+        }
+        if data.len() <= MAX_REENCODE_BYTES && ttc.len() <= MAX_REENCODE_BYTES {
+            if let Ok(re) =
+                convert_mod::convert(&ttc, Target::Woff2, SourceType::Ttc, ROUNDTRIP_TIMESTAMP)
+            {
+                if let Err(e) = check_woff2_collection_roundtrip(&ttc, &re) {
+                    panic!("{e} (input {} bytes, decoded {})", data.len(), ttc.len());
+                }
+                if let Ok(re2) =
+                    convert_mod::convert(&ttc, Target::Woff2, SourceType::Ttc, ROUNDTRIP_TIMESTAMP)
+                {
+                    assert_eq!(re, re2, "WOFF2 collection encode is not deterministic");
+                }
+            }
+        }
         load_decoded(&ttc);
     }
 }
@@ -158,9 +271,10 @@ pub fn audit_loaded(data: &[u8]) {
 // (and every broken result invariant) back into a panic: that is the finding.
 // ---------------------------------------------------------------------------
 
-/// Call `fontisan_call`, check the result block, free it, return the status.
+/// Call `fontisan_call`, check the result block, free it, return the status and
+/// (when `capture` is set and the call succeeded) a copy of the payload.
 /// `req` may be null and `out` may be null; both are part of the contract.
-fn call_raw(req: *const FontisanRequest, with_out: bool) -> i32 {
+fn call_raw_full(req: *const FontisanRequest, with_out: bool, capture: bool) -> (i32, Vec<u8>) {
     let mut out: *mut FontisanResult = std::ptr::null_mut();
     let out_ptr = if with_out {
         &mut out as *mut *mut FontisanResult
@@ -171,7 +285,7 @@ fn call_raw(req: *const FontisanRequest, with_out: bool) -> i32 {
     let status = unsafe { ffi::fontisan_call(req, out_ptr) };
     if !with_out {
         assert_eq!(status, FontisanStatus::NullPointer as i32, "null out");
-        return status;
+        return (status, Vec::new());
     }
     assert!(!out.is_null(), "result block missing (status {status})");
     // SAFETY: `out` is a live block returned by `fontisan_call`, freed once below.
@@ -207,22 +321,30 @@ fn call_raw(req: *const FontisanRequest, with_out: bool) -> i32 {
         );
     }
     assert_eq!(r.reserved, 0, "reserved field");
+    let mut payload = Vec::new();
     if status == 0 {
         assert!(message.is_empty(), "error text on success: {text}");
         if r.payload_len > 0 {
             // Touch the whole payload: an out-of-bounds length shows up here (and under ASan).
             let p = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) };
+            if capture {
+                payload = p.to_vec();
+            }
             std::hint::black_box(p.iter().fold(0u8, |a, b| a ^ b));
         }
     } else {
         assert_eq!(r.payload_len, 0, "payload on failure");
     }
     unsafe { ffi::fontisan_result_free(out) };
-    status
+    (status, payload)
 }
 
-/// A well-formed request (current header) for `op`.
-fn call_op(op: u32, flags: u32, input: &[u8]) {
+fn call_raw(req: *const FontisanRequest, with_out: bool) -> i32 {
+    call_raw_full(req, with_out, false).0
+}
+
+/// A well-formed request (current header) for `op`; `Ok` carries the payload.
+fn call_op_payload(op: u32, flags: u32, input: &[u8], capture: bool) -> Option<Vec<u8>> {
     let req = FontisanRequest {
         header: FontisanHeader::current::<FontisanRequest>(),
         op,
@@ -230,11 +352,18 @@ fn call_op(op: u32, flags: u32, input: &[u8]) {
         input: input.as_ptr(),
         input_len: input.len(),
     };
-    let status = call_raw(&req, true);
+    let (status, payload) = call_raw_full(&req, true, capture);
     if status == 0 {
         OK_BY_OP[(op as usize).min(OK_BY_OP.len() - 1)]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(payload)
+    } else {
+        None
     }
+}
+
+fn call_op(op: u32, flags: u32, input: &[u8]) {
+    let _ = call_op_payload(op, flags, input, false);
 }
 
 /// Successful calls per op (index = op value; the last slot takes anything larger).
@@ -270,23 +399,1455 @@ fn sel(s: [u8; 16], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Semantic and differential properties (issue #52).
+// ---------------------------------------------------------------------------
+
+/// Inputs/outputs above this size only get cheap directory-bounds checks: deep
+/// checks (checksums, re-parsing, glyph retention, variation-reference scans)
+/// are skipped so hostile input cannot blow the fuzz time or memory budget.
+const MAX_CHECK_BYTES: usize = 256 * 1024;
+/// Re-encode/differential round trips run only on small fonts.
+const MAX_REENCODE_BYTES: usize = 32 * 1024;
+/// Fixed timestamp for deterministic WOFF/WOFF2 round trips.
+const ROUNDTRIP_TIMESTAMP: i64 = 1_735_689_600;
+/// Fast but real Brotli quality for property round trips.
+const ROUNDTRIP_QUALITY: u8 = 4;
+/// `0xB1B0AFBA`: the whole-file checksum a correctly adjusted sfnt balances to.
+const CHECKSUM_MAGIC: u32 = 0xB1B0_AFBA;
+
+type VariationCoords = Vec<([u8; 4], f64)>;
+type TtcMember = (usize, BTreeMap<[u8; 4], Vec<u8>>);
+
+#[derive(Clone, Copy)]
+struct DirEntry<'a> {
+    tag: [u8; 4],
+    checksum: u32,
+    offset: usize,
+    data: &'a [u8],
+}
+
+fn tag_name(tag: &[u8; 4]) -> String {
+    String::from_utf8_lossy(tag).into_owned()
+}
+
+fn be_u16(d: &[u8], at: usize) -> Option<u16> {
+    d.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn be_u32(d: &[u8], at: usize) -> Option<u32> {
+    d.get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        let mut w = [0u8; 4];
+        w[..rest.len()].copy_from_slice(rest);
+        sum = sum.wrapping_add(u32::from_be_bytes(w));
+    }
+    sum
+}
+
+/// Table checksum with `head`'s checkSumAdjustment (bytes 8..12) zeroed.
+fn head_checksum(data: &[u8]) -> u32 {
+    if data.len() < 12 {
+        return sfnt_checksum(data);
+    }
+    let mut sum = 0u32;
+    for (i, c) in data.chunks(4).enumerate() {
+        let mut w = [0u8; 4];
+        w[..c.len()].copy_from_slice(c);
+        if i == 2 {
+            w = [0; 4];
+        }
+        sum = sum.wrapping_add(u32::from_be_bytes(w));
+    }
+    sum
+}
+
+/// Parse a single-font sfnt table directory and check that every table lies
+/// inside the file, outside the directory, with unique tags and no overlap.
+fn parse_directory(sfnt: &[u8]) -> Result<Vec<DirEntry<'_>>, String> {
+    if sfnt.len() < 12 {
+        return Err(format!(
+            "sfnt is {} bytes, shorter than the 12-byte header",
+            sfnt.len()
+        ));
+    }
+    let n = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+    let dir_end = 12usize
+        .checked_add(n.checked_mul(16).ok_or("numTables overflows")?)
+        .ok_or("numTables overflows")?;
+    if dir_end > sfnt.len() {
+        return Err(format!(
+            "table directory ({n} entries, {dir_end} bytes) exceeds file ({} bytes)",
+            sfnt.len()
+        ));
+    }
+    let mut out: Vec<DirEntry<'_>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = &sfnt[12 + 16 * i..28 + 16 * i];
+        let tag = [e[0], e[1], e[2], e[3]];
+        if out.iter().any(|x| x.tag == tag) {
+            return Err(format!("duplicate table tag '{}'", tag_name(&tag)));
+        }
+        let checksum = u32::from_be_bytes([e[4], e[5], e[6], e[7]]);
+        let offset = u32::from_be_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let len = u32::from_be_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        if offset < dir_end {
+            return Err(format!(
+                "table '{}' offset {offset} overlaps the table directory (ends at {dir_end})",
+                tag_name(&tag)
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| format!("table '{}' offset+length overflows", tag_name(&tag)))?;
+        if end > sfnt.len() {
+            return Err(format!(
+                "table '{}' range {offset}..{end} exceeds file ({} bytes)",
+                tag_name(&tag),
+                sfnt.len()
+            ));
+        }
+        out.push(DirEntry {
+            tag,
+            checksum,
+            offset,
+            data: &sfnt[offset..end],
+        });
+    }
+    let mut ranges: Vec<(usize, usize, [u8; 4])> = out
+        .iter()
+        .filter(|e| !e.data.is_empty())
+        .map(|e| (e.offset, e.offset + e.data.len(), e.tag))
+        .collect();
+    ranges.sort_by_key(|r| r.0);
+    for w in ranges.windows(2) {
+        if w[1].0 < w[0].1 {
+            return Err(format!(
+                "tables '{}' and '{}' overlap",
+                tag_name(&w[0].2),
+                tag_name(&w[1].2)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn table_data<'a>(entries: &[DirEntry<'a>], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    entries.iter().find(|e| &e.tag == tag).map(|e| e.data)
+}
+
+fn has_tag(entries: &[DirEntry<'_>], tag: &[u8; 4]) -> bool {
+    entries.iter().any(|e| &e.tag == tag)
+}
+
+/// Structural container check for engine-written sfnt outputs: directory bounds
+/// always; for outputs within [`MAX_CHECK_BYTES`], table/whole-file checksums
+/// and a clean `Font::load` reparse.
+fn check_engine_container<'a>(
+    label: &str,
+    sfnt: &'a [u8],
+) -> Result<(Vec<DirEntry<'a>>, Option<Font<'a>>), String> {
+    let entries = parse_directory(sfnt).map_err(|e| format!("{label}: {e}"))?;
+    if sfnt.len() > MAX_CHECK_BYTES {
+        return Ok((entries, None));
+    }
+    for e in &entries {
+        let want = if &e.tag == b"head" {
+            head_checksum(e.data)
+        } else {
+            sfnt_checksum(e.data)
+        };
+        if want != e.checksum {
+            return Err(format!(
+                "{label}: table '{}' checksum {want:#010x} != directory {:#010x}",
+                tag_name(&e.tag),
+                e.checksum
+            ));
+        }
+    }
+    let total = sfnt_checksum(sfnt);
+    if total != CHECKSUM_MAGIC {
+        return Err(format!(
+            "{label}: whole-file checksum is {total:#010x}, expected {CHECKSUM_MAGIC:#010x}"
+        ));
+    }
+    let font = Font::load(
+        sfnt,
+        0,
+        Options {
+            mode: LoadingMode::Full,
+            lazy: false,
+        },
+    )
+    .map_err(|e| {
+        format!(
+            "{label}: does not reparse: {}: {}",
+            e.class.ruby_name(),
+            e.message
+        )
+    })?;
+    if !matches!(font.format(), Format::Ttf | Format::Otf) {
+        return Err(format!(
+            "{label}: output is not a single sfnt ({:?})",
+            font.format()
+        ));
+    }
+    Ok((entries, Some(font)))
+}
+
+fn has_core_tables(entries: &[DirEntry<'_>]) -> bool {
+    let has = |t: &str| entries.iter().any(|e| e.tag.as_slice() == t.as_bytes());
+    [
+        "head", "hhea", "maxp", "hmtx", "name", "post", "cmap", "OS/2",
+    ]
+    .iter()
+    .all(|t| has(t))
+        && (has("glyf") || has("CFF ") || has("CFF2"))
+}
+
+/// Run the `structural` validation profile when the font carries the complete
+/// core table set the profile's `opentype_conformance` check requires.
+fn check_structural_profile(
+    label: &str,
+    font: &Font<'_>,
+    entries: &[DirEntry<'_>],
+) -> Result<(), String> {
+    if !has_core_tables(entries) {
+        return Ok(());
+    }
+    let issues = validation::validate(font, "structural")
+        .map_err(|e| format!("{label}: structural validation profile failed: {e}"))?;
+    let bad: Vec<String> = issues
+        .into_iter()
+        .filter(|i| matches!(i.severity, Severity::Error | Severity::Fatal))
+        .map(|i| format!("{}: {}", i.category, i.message))
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: structural validation failed: {}",
+            bad.join("; ")
+        ))
+    }
+}
+
+/// Composite component glyphs must stay inside `num_glyphs`.
+fn check_glyph_component_refs(
+    label: &str,
+    gid: usize,
+    g: &[u8],
+    num_glyphs: usize,
+) -> Result<(), String> {
+    if g.is_empty() {
+        return Ok(());
+    }
+    if g.len() < 10 {
+        return Err(format!(
+            "{label}: glyph {gid} is {} bytes, shorter than the 10-byte header",
+            g.len()
+        ));
+    }
+    let contours = i16::from_be_bytes([g[0], g[1]]);
+    if contours == -1 {
+        let mut p = 10usize;
+        loop {
+            let h = g.get(p..p + 4).ok_or_else(|| {
+                format!("{label}: composite glyph {gid} component header runs past its data")
+            })?;
+            let flags = u16::from_be_bytes([h[0], h[1]]);
+            let comp = usize::from(u16::from_be_bytes([h[2], h[3]]));
+            if comp >= num_glyphs {
+                return Err(format!(
+                    "{label}: composite glyph {gid} references glyph {comp} >= numGlyphs {num_glyphs}"
+                ));
+            }
+            p += 4;
+            p += if flags & 0x0001 != 0 { 4 } else { 2 };
+            p += if flags & 0x0080 != 0 {
+                8
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0008 != 0 {
+                2
+            } else {
+                0
+            };
+            if p > g.len() {
+                return Err(format!(
+                    "{label}: composite glyph {gid} component record runs past its data"
+                ));
+            }
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    } else if contours < -1 {
+        return Err(format!(
+            "{label}: glyph {gid} has invalid numberOfContours {contours}"
+        ));
+    }
+    Ok(())
+}
+
+/// `loca` must index `glyf` for `num_glyphs` glyphs: exact entry count, monotonic
+/// offsets, the table packed to its end, and composite references in range.
+fn check_glyf_loca(
+    label: &str,
+    glyf: &[u8],
+    loca: &[u8],
+    long: bool,
+    num_glyphs: usize,
+) -> Result<(), String> {
+    let entry = if long { 4 } else { 2 };
+    let expected = num_glyphs
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(entry))
+        .ok_or_else(|| format!("{label}: glyph count overflows loca size"))?;
+    if loca.len() != expected {
+        return Err(format!(
+            "{label}: loca is {} bytes for {num_glyphs} glyphs ({} format), expected {expected}",
+            loca.len(),
+            if long { "long" } else { "short" }
+        ));
+    }
+    let mut offsets = Vec::with_capacity(num_glyphs + 1);
+    for i in 0..=num_glyphs {
+        let v = if long {
+            be_u32(loca, 4 * i).map(|x| x as usize)
+        } else {
+            be_u16(loca, 2 * i).map(|x| usize::from(x) * 2)
+        };
+        offsets.push(v.ok_or_else(|| format!("{label}: loca offset {i} is cut short"))?);
+    }
+    if offsets[0] != 0 {
+        return Err(format!("{label}: loca[0] is {} instead of 0", offsets[0]));
+    }
+    if offsets.windows(2).any(|w| w[1] < w[0]) {
+        return Err(format!("{label}: loca offsets are not monotonic"));
+    }
+    let last = offsets.last().copied().unwrap_or(0);
+    if last > glyf.len() {
+        return Err(format!(
+            "{label}: loca ends at {last}, past glyf ({} bytes)",
+            glyf.len()
+        ));
+    }
+    if last != glyf.len() {
+        return Err(format!(
+            "{label}: loca ends at {last} but glyf is {} bytes",
+            glyf.len()
+        ));
+    }
+    for gid in 0..num_glyphs {
+        let g = &glyf[offsets[gid]..offsets[gid + 1]];
+        check_glyph_component_refs(label, gid, g, num_glyphs)?;
+    }
+    Ok(())
+}
+
+/// Subset output glyph counts/tables: `maxp`, `hhea`, `hmtx`, `loca`/`glyf` and
+/// `cmap` must all agree on the glyph count.
+fn check_subset_glyph_tables(
+    label: &str,
+    entries: &[DirEntry<'_>],
+    font: &Font<'_>,
+) -> Result<u16, String> {
+    let maxp = table_data(entries, b"maxp").ok_or_else(|| format!("{label}: maxp missing"))?;
+    let num_glyphs =
+        be_u16(maxp, 4).ok_or_else(|| format!("{label}: maxp is too short for numGlyphs"))?;
+    if num_glyphs == 0 {
+        return Err(format!("{label}: maxp.numGlyphs is 0"));
+    }
+    let head = table_data(entries, b"head").ok_or_else(|| format!("{label}: head missing"))?;
+    let hhea = table_data(entries, b"hhea").ok_or_else(|| format!("{label}: hhea missing"))?;
+    let nhm = be_u16(hhea, 34)
+        .ok_or_else(|| format!("{label}: hhea is too short for numberOfHMetrics"))?;
+    if nhm == 0 || nhm > num_glyphs {
+        return Err(format!(
+            "{label}: hhea.numberOfHMetrics {nhm} out of range 1..={num_glyphs}"
+        ));
+    }
+    if let Some(hmtx) = table_data(entries, b"hmtx") {
+        let need = 4 * usize::from(nhm) + 2 * usize::from(num_glyphs - nhm);
+        if hmtx.len() < need {
+            return Err(format!(
+                "{label}: hmtx is {} bytes; {num_glyphs} glyphs with {nhm} metrics need at least {need}",
+                hmtx.len()
+            ));
+        }
+    }
+    match (table_data(entries, b"glyf"), table_data(entries, b"loca")) {
+        (Some(glyf), Some(loca)) => {
+            let fmt = be_u16(head, 50)
+                .ok_or_else(|| format!("{label}: head is too short for indexToLocFormat"))?;
+            let long = match fmt {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(format!(
+                        "{label}: head.indexToLocFormat is {other}, expected 0 or 1"
+                    ));
+                }
+            };
+            check_glyf_loca(label, glyf, loca, long, usize::from(num_glyphs))?;
+        }
+        (Some(_), None) => return Err(format!("{label}: glyf is present without loca")),
+        (None, Some(_)) => return Err(format!("{label}: loca is present without glyf")),
+        (None, None) => {}
+    }
+    if let Ok(Some(cmap)) = font.cmap() {
+        for (cp, gid) in cmap.mappings() {
+            if gid >= u32::from(num_glyphs) {
+                return Err(format!(
+                    "{label}: cmap maps U+{cp:04X} to glyph {gid} >= numGlyphs {num_glyphs}"
+                ));
+            }
+        }
+    }
+    Ok(num_glyphs)
+}
+
+/// The core tables the subsetter parses before writing must parse on output.
+fn check_subset_core_tables(label: &str, font: &Font<'_>) -> Result<(), String> {
+    let perr = |name: &str, e: fontisan::sfnt::Error| {
+        format!(
+            "{label}: {name} does not parse: {}: {}",
+            e.class.ruby_name(),
+            e.message
+        )
+    };
+    font.head().map(|_| ()).map_err(|e| perr("head", e))?;
+    font.hhea().map(|_| ()).map_err(|e| perr("hhea", e))?;
+    font.maxp().map(|_| ()).map_err(|e| perr("maxp", e))?;
+    font.os2().map(|_| ()).map_err(|e| perr("OS/2", e))?;
+    font.post().map(|_| ()).map_err(|e| perr("post", e))?;
+    font.name().map(|_| ()).map_err(|e| perr("name", e))?;
+    font.cmap().map(|_| ()).map_err(|e| perr("cmap", e))?;
+    Ok(())
+}
+
+fn decoded_input_sfnt(input: &[u8]) -> Option<Vec<u8>> {
+    match detect_format(input)? {
+        Format::Ttf | Format::Otf => Some(input.to_vec()),
+        Format::Woff => woff::decode_woff(input).ok(),
+        Format::Woff2 => woff::decode_woff2(input)
+            .ok()
+            .or_else(|| woff::decode_woff2_ruby_padding(input).ok()),
+        _ => None,
+    }
+}
+
+fn font_hmtx(font: &Font<'_>) -> Option<fontisan::sfnt::Hmtx> {
+    let hhea = font.hhea().ok().flatten()?;
+    let maxp = font.maxp().ok().flatten()?;
+    font.hmtx(hhea.number_of_h_metrics, maxp.num_glyphs).ok()
+}
+
+/// Requested glyphs/codepoints must survive into the subset: same cmap mapping,
+/// same decoded outline and same advance width, or (for glyphs no codepoint
+/// maps to) the same outline under some output glyph.
+fn check_subset_retention(
+    label: &str,
+    in_font: &Font<'_>,
+    out_font: &Font<'_>,
+    requested: &[u32],
+    out_k: usize,
+) -> Result<(), String> {
+    let in_cmap = match in_font.cmap() {
+        Ok(Some(c)) => c.mappings(),
+        _ => return Ok(()),
+    };
+    let out_cmap: BTreeMap<u32, u32> = match out_font.cmap() {
+        Ok(Some(c)) => c.mappings().into_iter().collect(),
+        Ok(None) => {
+            if !in_cmap.is_empty() {
+                return Err(format!(
+                    "{label}: cmap mapped {} codepoints in the input but is missing from the output",
+                    in_cmap.len()
+                ));
+            }
+            BTreeMap::new()
+        }
+        Err(e) => {
+            if !in_cmap.is_empty() {
+                return Err(format!(
+                    "{label}: output cmap does not parse: {}",
+                    e.message
+                ));
+            }
+            BTreeMap::new()
+        }
+    };
+    let mut first_cp: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(cp, gid) in &in_cmap {
+        first_cp.entry(gid).or_insert(cp);
+    }
+    let in_outlines = in_font.outlines().ok().flatten();
+    let out_outlines = out_font.outlines().ok().flatten();
+    let in_metrics = font_hmtx(in_font);
+    let out_metrics = font_hmtx(out_font);
+    let mut budget = 4096usize;
+    for &g in requested.iter().take(64) {
+        let in_outline = in_outlines
+            .as_ref()
+            .and_then(|o| o.decode_points(g as usize).ok());
+        if let Some(&cp) = first_cp.get(&g) {
+            let Some(&new_gid) = out_cmap.get(&cp) else {
+                return Err(format!(
+                    "{label}: requested codepoint U+{cp:04X} (glyph {g}) was lost from the cmap"
+                ));
+            };
+            let new_gid = new_gid as usize;
+            if new_gid >= out_k {
+                return Err(format!(
+                    "{label}: cmap maps U+{cp:04X} to glyph {new_gid} >= numGlyphs {out_k}"
+                ));
+            }
+            if let (Some(a), Some(o)) = (&in_outline, &out_outlines) {
+                let b = o.decode_points(new_gid).map_err(|e| {
+                    format!(
+                        "{label}: output glyph {new_gid} does not decode: {}",
+                        e.message
+                    )
+                })?;
+                if b.as_ref() != a.as_ref() {
+                    return Err(format!(
+                        "{label}: requested glyph {g} (U+{cp:04X}) has a different outline in output glyph {new_gid}"
+                    ));
+                }
+            }
+            if let (Some(a), Some(b)) = (&in_metrics, &out_metrics) {
+                let (wa, wb) = (a.advance_width(g), b.advance_width(new_gid as u32));
+                if let (Some(wa), Some(wb)) = (wa, wb) {
+                    if wa != wb {
+                        return Err(format!(
+                            "{label}: advance of requested glyph {g} (U+{cp:04X}) changed from {wa} to {wb}"
+                        ));
+                    }
+                }
+            }
+        } else if let (Some(Some(a)), Some(o)) = (&in_outline, &out_outlines) {
+            let mut found = false;
+            let mut exhausted = false;
+            for ng in 0..out_k {
+                if budget == 0 {
+                    exhausted = true;
+                    break;
+                }
+                budget -= 1;
+                if o.decode_points(ng).ok().flatten().as_ref() == Some(a) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found && !exhausted {
+                return Err(format!(
+                    "{label}: requested glyph {g} was lost (no output glyph carries its outline)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Subset output property checks (issue #52 item 1). `Ok` means the output
+/// reparses, keeps the requested glyphs/codepoints and glyph closure, has
+/// consistent table bounds/glyph counts, and never passes through a CFF2 table
+/// that the subsetter must reject.
+pub fn check_subset_output(
+    input: &[u8],
+    glyph_ids: &[u32],
+    profile: &str,
+    out: &[u8],
+) -> Result<(), String> {
+    const L: &str = "subset output";
+    let (entries, font) = check_engine_container(L, out)?;
+    if has_tag(&entries, b"CFF2") {
+        return Err(format!("{L}: retains the unsupported CFF2 table"));
+    }
+    let Some(font) = font else {
+        return Ok(());
+    };
+    if input.len() > MAX_CHECK_BYTES {
+        return Ok(());
+    }
+    check_subset_core_tables(L, &font)?;
+    let num_glyphs = check_subset_glyph_tables(L, &entries, &font)?;
+    check_structural_profile(L, &font, &entries)?;
+
+    let Some(decoded) = decoded_input_sfnt(input) else {
+        return Ok(());
+    };
+    if decoded.len() > MAX_CHECK_BYTES {
+        return Ok(());
+    }
+    let Ok(in_entries) = parse_directory(&decoded) else {
+        return Ok(());
+    };
+    if profile == "web" && has_tag(&in_entries, b"CFF2") {
+        return Err(format!(
+            "{L}: subset succeeded on a CFF2 input the web profile must reject as unsupported"
+        ));
+    }
+    let Ok(in_font) = Font::load(
+        &decoded,
+        0,
+        Options {
+            mode: LoadingMode::Full,
+            lazy: false,
+        },
+    ) else {
+        return Ok(());
+    };
+    let Ok(Some(in_maxp)) = in_font.maxp() else {
+        return Ok(());
+    };
+    let mut requested: Vec<u32> = glyph_ids.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    for &g in &requested {
+        if g >= u32::from(in_maxp.num_glyphs) {
+            return Err(format!(
+                "{L}: subset accepted out-of-range glyph {g} (input numGlyphs {})",
+                in_maxp.num_glyphs
+            ));
+        }
+    }
+    let mut minimal: Vec<u32> = requested.clone();
+    minimal.push(0);
+    minimal.sort_unstable();
+    minimal.dedup();
+    if usize::from(num_glyphs) < minimal.len() {
+        return Err(format!(
+            "{L}: output has {num_glyphs} glyphs, fewer than the {} required (requested + .notdef)",
+            minimal.len()
+        ));
+    }
+    if num_glyphs > in_maxp.num_glyphs {
+        return Err(format!(
+            "{L}: numGlyphs {num_glyphs} exceeds input numGlyphs {}",
+            in_maxp.num_glyphs
+        ));
+    }
+    check_subset_retention(L, &in_font, &font, &requested, usize::from(num_glyphs))?;
+    Ok(())
+}
+
+/// Minimal parse check for an ItemVariationStore at `off` inside `table`.
+fn item_variation_store_check(table: &[u8], off: usize) -> Result<(), String> {
+    let s = table
+        .get(off..)
+        .ok_or_else(|| format!("offset {off} is out of bounds (dangling)"))?;
+    if s.len() < 8 {
+        return Err(format!(
+            "offset {off} points at a truncated ItemVariationStore (dangling)"
+        ));
+    }
+    let format = u16::from_be_bytes([s[0], s[1]]);
+    if format != 1 {
+        return Err(format!(
+            "offset {off} points at format {format}, not an ItemVariationStore (dangling)"
+        ));
+    }
+    let region_off = u32::from_be_bytes([s[2], s[3], s[4], s[5]]) as usize;
+    let count = usize::from(u16::from_be_bytes([s[6], s[7]]));
+    let offsets_end = 8usize
+        .checked_add(
+            count
+                .checked_mul(2)
+                .ok_or("ItemVariationData count overflows")?,
+        )
+        .ok_or("ItemVariationData count overflows")?;
+    if offsets_end > s.len() {
+        return Err("ItemVariationDataOffsets run past the store (dangling)".into());
+    }
+    let region = s
+        .get(region_off..)
+        .ok_or("variationRegionListOffset is out of bounds (dangling)")?;
+    if region.len() < 4 {
+        return Err("variationRegionList is truncated (dangling)".into());
+    }
+    let axes = usize::from(u16::from_be_bytes([region[0], region[1]]));
+    let regions = usize::from(u16::from_be_bytes([region[2], region[3]]));
+    let region_bytes = axes
+        .checked_mul(regions)
+        .and_then(|n| n.checked_mul(6))
+        .ok_or("variation region list size overflows")?;
+    if 4usize
+        .checked_add(region_bytes)
+        .is_none_or(|need| need > region.len())
+    {
+        return Err("variationRegionList runs past the table (dangling)".into());
+    }
+    for i in 0..count {
+        let o =
+            u32::from_be_bytes([s[8 + 2 * i], s[9 + 2 * i], s[10 + 2 * i], s[11 + 2 * i]]) as usize;
+        match s.get(o..) {
+            Some(d) if d.len() >= 8 => {}
+            _ => {
+                return Err(format!(
+                    "ItemVariationData[{i}] offset {o} is out of bounds (dangling)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Leftover variable tables and variation-store references in a static output.
+fn variation_reference_problems(entries: &[DirEntry<'_>]) -> Vec<String> {
+    const VARIABLE: [&[u8; 4]; 9] = [
+        b"fvar", b"gvar", b"avar", b"HVAR", b"VVAR", b"MVAR", b"STAT", b"cvar", b"CFF2",
+    ];
+    let mut problems = Vec::new();
+    for tag in VARIABLE {
+        if has_tag(entries, tag) {
+            problems.push(format!("leftover variable table '{}'", tag_name(tag)));
+        }
+    }
+    if let Some(d) = table_data(entries, b"GDEF") {
+        if d.len() >= 4 {
+            let major = u16::from_be_bytes([d[0], d[1]]);
+            let minor = u16::from_be_bytes([d[2], d[3]]);
+            if major == 1 && minor >= 3 {
+                if d.len() < 18 {
+                    problems.push(
+                        "GDEF v1.3 header is truncated: dangling ItemVariationStore reference"
+                            .to_string(),
+                    );
+                } else {
+                    let off = u32::from_be_bytes([d[14], d[15], d[16], d[17]]) as usize;
+                    if off != 0 {
+                        match item_variation_store_check(d, off) {
+                            Ok(()) => problems.push(
+                                "leftover GDEF ItemVariationStore in static output".to_string(),
+                            ),
+                            Err(e) => problems.push(format!("GDEF ItemVariationStore: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for tag in [b"GSUB", b"GPOS"] {
+        if let Some(d) = table_data(entries, tag) {
+            if d.len() >= 4 {
+                let major = u16::from_be_bytes([d[0], d[1]]);
+                let minor = u16::from_be_bytes([d[2], d[3]]);
+                if major == 1 && minor >= 1 {
+                    if d.len() < 14 {
+                        problems.push(format!(
+                            "{} v1.1 header is truncated: dangling FeatureVariations reference",
+                            tag_name(tag)
+                        ));
+                    } else {
+                        let off = u32::from_be_bytes([d[10], d[11], d[12], d[13]]) as usize;
+                        if off != 0 {
+                            if off + 4 > d.len() {
+                                problems.push(format!(
+                                    "{} FeatureVariations offset {off} is out of bounds (dangling)",
+                                    tag_name(tag)
+                                ));
+                            } else {
+                                problems.push(format!(
+                                    "leftover {} FeatureVariations in static output",
+                                    tag_name(tag)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Static-instancing output property checks (issue #52 item 3): clean reparse,
+/// no variable tables, no leftover/dangling variation-store references,
+/// consistent glyph tables, and strict structural validation where applicable.
+pub fn check_instance_output(out: &[u8]) -> Result<(), String> {
+    const L: &str = "instanced output";
+    let (entries, font) = check_engine_container(L, out)?;
+    let variation = variation_reference_problems(&entries);
+    if !variation.is_empty() {
+        return Err(format!("{L}: {}", variation.join("; ")));
+    }
+    let Some(font) = font else {
+        return Ok(());
+    };
+    let maxp = table_data(&entries, b"maxp").ok_or_else(|| format!("{L}: maxp missing"))?;
+    let num_glyphs =
+        be_u16(maxp, 4).ok_or_else(|| format!("{L}: maxp is too short for numGlyphs"))?;
+    if num_glyphs == 0 {
+        return Err(format!("{L}: maxp.numGlyphs is 0"));
+    }
+    let head = table_data(&entries, b"head").ok_or_else(|| format!("{L}: head missing"))?;
+    let loc_fmt =
+        be_u16(head, 50).ok_or_else(|| format!("{L}: head is too short for indexToLocFormat"))?;
+    if loc_fmt != 1 {
+        return Err(format!(
+            "{L}: head.indexToLocFormat is {loc_fmt}; static instancing writes a long loca"
+        ));
+    }
+    let hhea = table_data(&entries, b"hhea").ok_or_else(|| format!("{L}: hhea missing"))?;
+    let nhm =
+        be_u16(hhea, 34).ok_or_else(|| format!("{L}: hhea is too short for numberOfHMetrics"))?;
+    if nhm == 0 || nhm > num_glyphs {
+        return Err(format!(
+            "{L}: hhea.numberOfHMetrics {nhm} out of range 1..={num_glyphs}"
+        ));
+    }
+    let hmtx = table_data(&entries, b"hmtx").ok_or_else(|| format!("{L}: hmtx missing"))?;
+    let need = 4 * usize::from(nhm) + 2 * usize::from(num_glyphs - nhm);
+    if hmtx.len() < need {
+        return Err(format!(
+            "{L}: hmtx is {} bytes; {num_glyphs} glyphs with {nhm} metrics need at least {need}",
+            hmtx.len()
+        ));
+    }
+    let glyf = table_data(&entries, b"glyf").ok_or_else(|| format!("{L}: glyf missing"))?;
+    let loca = table_data(&entries, b"loca").ok_or_else(|| format!("{L}: loca missing"))?;
+    check_glyf_loca(L, glyf, loca, true, usize::from(num_glyphs))?;
+    check_structural_profile(L, &font, &entries)?;
+    Ok(())
+}
+
+fn sfnt_table_map(sfnt: &[u8], label: &str) -> Result<BTreeMap<[u8; 4], Vec<u8>>, String> {
+    let entries = parse_directory(sfnt).map_err(|e| format!("{label}: {e}"))?;
+    Ok(entries
+        .into_iter()
+        .map(|e| (e.tag, e.data.to_vec()))
+        .collect())
+}
+
+/// Head bytes of a WOFF2 re-encode may change only in the fields the encoder
+/// rewrites: checkSumAdjustment, flags, modified and indexToLocFormat.
+fn compare_woff2_head(
+    label: &str,
+    src: &[u8],
+    dst: &[u8],
+    expected_modified: Option<i64>,
+) -> Result<(), String> {
+    if src.len() != dst.len() {
+        return Err(format!(
+            "{label}: head length changed from {} to {}",
+            src.len(),
+            dst.len()
+        ));
+    }
+    if src.len() < 54 {
+        return Err(format!("{label}: head is {} bytes", src.len()));
+    }
+    for i in 0..src.len() {
+        let allowed = (8..12).contains(&i)
+            || (16..18).contains(&i)
+            || (28..36).contains(&i)
+            || (50..52).contains(&i);
+        if !allowed && src[i] != dst[i] {
+            return Err(format!(
+                "{label}: head byte {i} changed from {:#04x} to {:#04x}",
+                src[i], dst[i]
+            ));
+        }
+    }
+    let src_flags = be_u16(src, 16).unwrap_or(0);
+    let dst_flags = be_u16(dst, 16).unwrap_or(0);
+    if dst_flags != (src_flags | 0x0800) {
+        return Err(format!(
+            "{label}: head.flags is {dst_flags:#06x}, expected {:#06x}",
+            src_flags | 0x0800
+        ));
+    }
+    if let Some(ts) = expected_modified {
+        let want = (ts + 2_082_844_800) as u64;
+        let got = dst
+            .get(28..36)
+            .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        if got != want {
+            return Err(format!("{label}: head.modified is {got}, expected {want}"));
+        }
+    }
+    let loc = be_u16(dst, 50).unwrap_or(2);
+    if loc > 1 {
+        return Err(format!(
+            "{label}: head.indexToLocFormat is {loc}, expected 0 or 1"
+        ));
+    }
+    Ok(())
+}
+
+/// Build a minimal sfnt over `map` (no checksums; only for `Font::load`).
+fn build_sfnt_from_tables(map: &BTreeMap<[u8; 4], Vec<u8>>, flavor: u32) -> Vec<u8> {
+    let n = map.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(&flavor.to_be_bytes());
+    out.extend_from_slice(&(n as u16).to_be_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+    let mut off = 12 + 16 * n;
+    let mut body = Vec::new();
+    for (tag, data) in map {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+        let pad = (4 - data.len() % 4) % 4;
+        body.resize(body.len() + pad, 0);
+        off += data.len() + pad;
+    }
+    out.extend(body);
+    out
+}
+
+/// WOFF2 encodes glyf/loca through the semantic glyph transform, so the
+/// decoded glyph bytes are not necessarily the source's bytes: the glyphs must
+/// carry the same decoded outline points. The decoded loca must also be the
+/// canonical 4-byte-aligned layout (K+1 entries, monotonic, packed to glyf).
+fn compare_woff2_glyf(
+    label: &str,
+    src: &BTreeMap<[u8; 4], Vec<u8>>,
+    dst: &BTreeMap<[u8; 4], Vec<u8>>,
+) -> Result<(), String> {
+    // The encoder drops empty tables before transforming, so treat an empty
+    // glyf/loca as absent here.
+    let present =
+        |m: &BTreeMap<[u8; 4], Vec<u8>>, tag: &[u8]| m.get(tag).is_some_and(|d| !d.is_empty());
+    let src_has = (
+        present(src, b"glyf".as_slice()),
+        present(src, b"loca".as_slice()),
+    );
+    let dst_has = (
+        present(dst, b"glyf".as_slice()),
+        present(dst, b"loca".as_slice()),
+    );
+    let (dst_glyf, dst_loca) = match (src_has, dst_has) {
+        ((true, true), (true, true)) => (
+            dst.get(b"glyf".as_slice()).unwrap(),
+            dst.get(b"loca".as_slice()).unwrap(),
+        ),
+        ((false, false), (false, false)) => return Ok(()),
+        _ => {
+            return Err(format!(
+                "{label}: glyf/loca presence changed across the round trip (src glyf={}, loca={}; dst glyf={}, loca={})",
+                src_has.0, src_has.1, dst_has.0, dst_has.1
+            ));
+        }
+    };
+    let maxp = src
+        .get(b"maxp".as_slice())
+        .ok_or_else(|| format!("{label}: maxp missing"))?;
+    let k = usize::from(
+        be_u16(maxp, 4).ok_or_else(|| format!("{label}: maxp too short for numGlyphs"))?,
+    );
+    let dst_long = be_u16(
+        dst.get(b"head".as_slice())
+            .ok_or_else(|| format!("{label}: head missing from decoded tables"))?,
+        50,
+    )
+    .ok_or_else(|| format!("{label}: decoded head too short for indexToLocFormat"))?
+        == 1;
+    let entry = if dst_long { 4 } else { 2 };
+    if dst_loca.len() != (k + 1) * entry {
+        return Err(format!(
+            "{label}: decoded loca is {} bytes for {k} glyphs, expected {}",
+            dst_loca.len(),
+            (k + 1) * entry
+        ));
+    }
+    let mut offsets = Vec::with_capacity(k + 1);
+    for i in 0..=k {
+        let v = if dst_long {
+            be_u32(dst_loca, 4 * i).map(|v| v as usize)
+        } else {
+            be_u16(dst_loca, 2 * i).map(|v| usize::from(v) * 2)
+        };
+        offsets.push(v.ok_or_else(|| format!("{label}: decoded loca offset {i} is cut short"))?);
+    }
+    if offsets[0] != 0 {
+        return Err(format!("{label}: decoded loca[0] is {} not 0", offsets[0]));
+    }
+    if offsets.windows(2).any(|w| w[1] < w[0]) {
+        return Err(format!("{label}: decoded loca is not monotonic"));
+    }
+    if offsets[k] != dst_glyf.len() {
+        return Err(format!(
+            "{label}: decoded loca ends at {} but glyf is {} bytes",
+            offsets[k],
+            dst_glyf.len()
+        ));
+    }
+    for (i, &off) in offsets.iter().enumerate() {
+        if off % 4 != 0 {
+            return Err(format!(
+                "{label}: decoded loca[{i}] = {off} is not 4-byte aligned"
+            ));
+        }
+    }
+    let src_sfnt = build_sfnt_from_tables(src, 0x0001_0000);
+    let dst_sfnt = build_sfnt_from_tables(dst, 0x0001_0000);
+    let opts = Options {
+        mode: LoadingMode::Full,
+        lazy: false,
+    };
+    let src_font = Font::load(&src_sfnt, 0, opts)
+        .map_err(|e| format!("{label}: source font does not load: {}", e.message))?;
+    let dst_font = Font::load(&dst_sfnt, 0, opts)
+        .map_err(|e| format!("{label}: decoded font does not load: {}", e.message))?;
+    let dst_out = dst_font
+        .outlines()
+        .map_err(|e| format!("{label}: decoded outlines: {}", e.message))?
+        .ok_or_else(|| format!("{label}: decoded font has no outlines"))?;
+    if dst_out.count() != k {
+        return Err(format!(
+            "{label}: decoded outlines count {} != numGlyphs {k}",
+            dst_out.count()
+        ));
+    }
+    // A malformed source (unreadable loca, inconsistent glyph count) is not
+    // "applicable valid input": the decoded layout is checked above, but there
+    // is no clean source outline to compare against.
+    let Ok(Some(src_out)) = src_font.outlines() else {
+        return Ok(());
+    };
+    if src_out.count() != k {
+        return Ok(());
+    }
+    for gid in 0..k {
+        let want = match src_out.decode_points(gid) {
+            Ok(v) => v,
+            Err(_) => continue, // malformed source glyph: nothing to compare
+        };
+        let got = dst_out.decode_points(gid).map_err(|e| {
+            format!(
+                "{label}: decoded glyph {gid} does not decode: {}",
+                e.message
+            )
+        })?;
+        // An empty glyph and a zero-contour glyph with no drawn points are the
+        // same outline; the transform may canonicalise one into the other.
+        let empty = |o: &Option<fontisan::sfnt::GlyphOutline>| {
+            o.as_ref().is_none_or(|g| g.contours.is_empty())
+        };
+        if !(empty(&want) && empty(&got)) && got != want {
+            return Err(format!(
+                "{label}: decoded glyph {gid} has a different outline than the source"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compare the tables a WOFF2 encoder would round-trip: DSIG and empty tables
+/// are dropped; head changes only in encoder-owned fields; glyf/loca are
+/// compared glyph by glyph; every other table must be byte-identical.
+fn compare_woff2_tables(
+    label: &str,
+    src: &BTreeMap<[u8; 4], Vec<u8>>,
+    dst: &BTreeMap<[u8; 4], Vec<u8>>,
+    expected_modified: Option<i64>,
+) -> Result<(), String> {
+    let mut want: BTreeMap<[u8; 4], &Vec<u8>> = BTreeMap::new();
+    for (tag, data) in src {
+        if tag == b"DSIG" || data.is_empty() {
+            continue;
+        }
+        want.insert(*tag, data);
+    }
+    for (tag, data) in &want {
+        let got = dst
+            .get(tag)
+            .ok_or_else(|| format!("{label}: table '{}' was lost", tag_name(tag)))?;
+        if tag == b"head" {
+            compare_woff2_head(label, data, got, expected_modified)?;
+        } else if tag != b"glyf" && tag != b"loca" && *got != **data {
+            return Err(format!(
+                "{label}: table '{}' changed across the round trip",
+                tag_name(tag)
+            ));
+        }
+    }
+    for tag in dst.keys() {
+        if !want.contains_key(tag) {
+            return Err(format!(
+                "{label}: unexpected table '{}' after the round trip",
+                tag_name(tag)
+            ));
+        }
+    }
+    compare_woff2_glyf(label, src, dst)
+}
+
+/// WOFF1 round-trip property: decoding a re-encoded WOFF1 must yield exactly
+/// the tables of the first decode (WOFF1 stores table bytes verbatim).
+pub fn check_woff1_roundtrip(decoded: &[u8], reencoded: &[u8]) -> Result<(), String> {
+    const L: &str = "woff1 roundtrip";
+    if !reencoded.starts_with(b"wOFF") {
+        return Err(format!("{L}: re-encoded output is not a WOFF1 file"));
+    }
+    let redecode = woff::decode_woff(reencoded)
+        .map_err(|e| format!("{L}: re-encoded WOFF1 does not decode: {e}"))?;
+    let a = sfnt_table_map(decoded, L)?;
+    let b = sfnt_table_map(&redecode, &format!("{L} re-decoded"))?;
+    if a != b {
+        let lost: Vec<String> = a
+            .keys()
+            .filter(|t| !b.contains_key(*t))
+            .map(tag_name)
+            .collect();
+        let extra: Vec<String> = b
+            .keys()
+            .filter(|t| !a.contains_key(*t))
+            .map(tag_name)
+            .collect();
+        let changed: Vec<String> = a
+            .iter()
+            .filter(|(t, d)| b.get(*t).is_some_and(|o| o != *d))
+            .map(|(t, _)| tag_name(t))
+            .collect();
+        return Err(format!(
+            "{L}: tables differ after re-encode (lost {lost:?}, extra {extra:?}, changed {changed:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// WOFF2 round-trip property: `woff2` must decode to the tables of `source`
+/// under the WOFF2 encoder's canonicalising rules.
+pub fn check_woff2_roundtrip(
+    source: &[u8],
+    woff2: &[u8],
+    expected_modified: Option<i64>,
+) -> Result<(), String> {
+    const L: &str = "woff2 roundtrip";
+    if !woff2.starts_with(b"wOF2") {
+        return Err(format!("{L}: output is not a WOFF2 file"));
+    }
+    if woff2.len() > source.len().saturating_mul(2).saturating_add(65_536) {
+        return Err(format!(
+            "{L}: re-encoded size {} exceeds the budget for a {} byte source",
+            woff2.len(),
+            source.len()
+        ));
+    }
+    let decoded = woff::decode_woff2(woff2)
+        .map_err(|e| format!("{L}: re-encoded WOFF2 does not decode: {e}"))?;
+    // Same permissive table read the encoder does (duplicate tags: last wins).
+    let src_tables = fontisan::convert::woff2::sfnt_tables(source)
+        .map_err(|e| format!("{L}: source tables: {}", e.message()))?;
+    let src_map = map_of_tables(src_tables);
+    let dst_map = sfnt_table_map(&decoded, &format!("{L} decoded"))?;
+    compare_woff2_tables(L, &src_map, &dst_map, expected_modified)
+}
+
+fn map_of_tables(pairs: Vec<([u8; 4], Vec<u8>)>) -> BTreeMap<[u8; 4], Vec<u8>> {
+    let mut map = BTreeMap::new();
+    for (tag, data) in pairs {
+        map.insert(tag, data);
+    }
+    map
+}
+
+fn tables_are_variable(map: &BTreeMap<[u8; 4], Vec<u8>>) -> bool {
+    map.contains_key(b"fvar".as_slice())
+        && (map.contains_key(b"gvar".as_slice()) || map.contains_key(b"CFF2".as_slice()))
+}
+
+fn require_same_tables(
+    label: &str,
+    expected: &BTreeMap<[u8; 4], Vec<u8>>,
+    actual: &BTreeMap<[u8; 4], Vec<u8>>,
+) -> Result<(), String> {
+    if expected == actual {
+        return Ok(());
+    }
+    let lost: Vec<String> = expected
+        .keys()
+        .filter(|t| !actual.contains_key(*t))
+        .map(tag_name)
+        .collect();
+    let extra: Vec<String> = actual
+        .keys()
+        .filter(|t| !expected.contains_key(*t))
+        .map(tag_name)
+        .collect();
+    let changed: Vec<String> = expected
+        .iter()
+        .filter(|(t, d)| actual.get(*t).is_some_and(|o| o != *d))
+        .map(|(t, _)| tag_name(t))
+        .collect();
+    Err(format!(
+        "{label}: tables differ after the round trip (lost {lost:?}, extra {extra:?}, changed {changed:?})"
+    ))
+}
+
+/// Members of a `ttcf` collection as `(header_offset, table_map)`.
+fn ttc_members(ttc: &[u8]) -> Result<Vec<TtcMember>, String> {
+    if ttc.len() < 12 || &ttc[0..4] != b"ttcf" {
+        return Err("not a ttcf collection".into());
+    }
+    let version = be_u32(ttc, 4).ok_or("ttcf header truncated")?;
+    if version != 0x0001_0000 && version != 0x0002_0000 {
+        return Err(format!("ttcf version {version:#010x} is not 1.0 or 2.0"));
+    }
+    let count = be_u32(ttc, 8).ok_or("ttcf header truncated")? as usize;
+    if count == 0 || count > 4096 {
+        return Err(format!("ttcf numFonts {count} out of range"));
+    }
+    let offs_end = 12usize
+        .checked_add(count.checked_mul(4).ok_or("ttcf font count overflows")?)
+        .ok_or("ttcf font count overflows")?;
+    if offs_end > ttc.len() {
+        return Err(format!(
+            "ttcf offset array ({offs_end} bytes) exceeds file ({})",
+            ttc.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = be_u32(ttc, 12 + 4 * i).ok_or("ttcf offset truncated")? as usize;
+        if off < 12 || off + 12 > ttc.len() {
+            return Err(format!("ttcf member {i} offset {off} is out of bounds"));
+        }
+        let n = usize::from(u16::from_be_bytes([ttc[off + 4], ttc[off + 5]]));
+        let dir_end = off
+            .checked_add(12)
+            .and_then(|x| n.checked_mul(16).and_then(|d| x.checked_add(d)))
+            .ok_or("ttcf member directory overflows")?;
+        if dir_end > ttc.len() {
+            return Err(format!(
+                "ttcf member {i} directory ({n} tables) runs past the file"
+            ));
+        }
+        let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        for t in 0..n {
+            let e = &ttc[off + 12 + 16 * t..off + 28 + 16 * t];
+            let tag = [e[0], e[1], e[2], e[3]];
+            if tables.contains_key(&tag) {
+                return Err(format!(
+                    "ttcf member {i} has duplicate table tag '{}'",
+                    tag_name(&tag)
+                ));
+            }
+            let toff = u32::from_be_bytes([e[8], e[9], e[10], e[11]]) as usize;
+            let tlen = u32::from_be_bytes([e[12], e[13], e[14], e[15]]) as usize;
+            if toff < 12 {
+                return Err(format!(
+                    "ttcf member {i} table '{}' offset {toff} overlaps the collection header",
+                    tag_name(&tag)
+                ));
+            }
+            let end = toff
+                .checked_add(tlen)
+                .ok_or_else(|| format!("ttcf member {i} table '{}' overflows", tag_name(&tag)))?;
+            if end > ttc.len() {
+                return Err(format!(
+                    "ttcf member {i} table '{}' range {toff}..{end} exceeds file ({})",
+                    tag_name(&tag),
+                    ttc.len()
+                ));
+            }
+            tables.insert(tag, ttc[toff..end].to_vec());
+        }
+        out.push((off, tables));
+    }
+    Ok(out)
+}
+
+/// WOFF2 collection round-trip property: the decoded `ttc` must be structurally
+/// valid and re-encoding it to WOFF2 and decoding again must preserve every
+/// member's tables.
+pub fn check_woff2_collection_roundtrip(
+    decoded_ttc: &[u8],
+    reencoded: &[u8],
+) -> Result<(), String> {
+    const L: &str = "woff2 collection roundtrip";
+    let before = ttc_members(decoded_ttc).map_err(|e| format!("{L}: decoded collection: {e}"))?;
+    if !woff::is_woff2_collection(reencoded) {
+        return Err(format!("{L}: re-encoded output is not a WOFF2 collection"));
+    }
+    let again = woff::decode_woff2_collection(reencoded)
+        .map_err(|e| format!("{L}: re-encoded collection does not decode: {e}"))?;
+    let after = ttc_members(&again).map_err(|e| format!("{L}: re-decoded collection: {e}"))?;
+    if before.len() != after.len() {
+        return Err(format!(
+            "{L}: member count changed from {} to {}",
+            before.len(),
+            after.len()
+        ));
+    }
+    for (i, ((_, a), (_, b))) in before.iter().zip(after.iter()).enumerate() {
+        compare_woff2_tables(&format!("{L} member {i}"), a, b, Some(ROUNDTRIP_TIMESTAMP))?;
+    }
+    Ok(())
+}
+
 pub fn ffi_echo(data: &[u8]) {
     let (_, s, rest) = split(data, 4);
     let flags = u32::from_be_bytes([sel(s, 0), sel(s, 1), sel(s, 2), sel(s, 3)]);
     call_op(ffi::OP_ECHO, flags, rest);
 }
 
+/// Semantic checks for a WOFF/WOFF2 conversion output (issue #52 item 2): the
+/// payload must decode, and static sources must round-trip table-for-table.
+fn woff_convert_properties(font: &[u8], target: Target, payload: &[u8], ts: i64) {
+    let fmt = detect_format(font);
+    match target {
+        Target::Woff => {
+            let decoded = match woff::decode_woff(payload) {
+                Ok(d) => d,
+                Err(e) => panic!("convert to WOFF produced an undecodable file: {e}"),
+            };
+            if let Err(e) = parse_directory(&decoded) {
+                panic!("convert to WOFF produced an inconsistent sfnt: {e}");
+            }
+            if font.len() > MAX_REENCODE_BYTES
+                || payload.len() > MAX_REENCODE_BYTES
+                || decoded.len() > MAX_REENCODE_BYTES
+            {
+                return;
+            }
+            let expected: Option<BTreeMap<[u8; 4], Vec<u8>>> = match fmt {
+                Some(Format::Ttf | Format::Otf) => fontisan::convert::woff2::sfnt_tables(font)
+                    .ok()
+                    .map(map_of_tables),
+                Some(Format::Woff) => woff::decode_woff(font)
+                    .ok()
+                    .and_then(|d| sfnt_table_map(&d, "source woff").ok()),
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                if tables_are_variable(&expected) {
+                    return;
+                }
+                let actual = match sfnt_table_map(&decoded, "converted WOFF") {
+                    Ok(m) => m,
+                    Err(e) => panic!("{e}"),
+                };
+                if let Err(e) = require_same_tables("convert to WOFF", &expected, &actual) {
+                    panic!("{e}");
+                }
+            }
+        }
+        Target::Woff2 => {
+            let collection = payload.starts_with(b"wOF2") && payload.get(4..8) == Some(b"ttcf");
+            if collection {
+                // A WOFF2 collection source with target WOFF2 is a byte copy
+                // (Ruby's same-source-and-target rule), not a re-encode.
+                if fmt == Some(Format::Woff2Collection) {
+                    return;
+                }
+                match woff::decode_woff2_collection(payload) {
+                    Ok(ttc) => {
+                        if let Err(e) = ttc_members(&ttc) {
+                            panic!(
+                                "converted WOFF2 collection decodes to an inconsistent ttcf: {e}"
+                            );
+                        }
+                    }
+                    Err(e) => panic!("converted WOFF2 collection does not decode: {e}"),
+                }
+                return;
+            }
+            if !payload.starts_with(b"wOF2") {
+                panic!("convert to WOFF2 output does not have the wOF2 signature");
+            }
+            if font.len() > MAX_REENCODE_BYTES || payload.len() > MAX_REENCODE_BYTES {
+                return;
+            }
+            let src: Option<Vec<u8>> = match fmt {
+                Some(Format::Ttf | Format::Otf) => Some(font.to_vec()),
+                Some(Format::Woff) => woff::decode_woff(font).ok(),
+                Some(Format::Woff2) => fontisan::sfnt::woff2_to_sfnt(font).ok(),
+                _ => None,
+            };
+            let Some(src) = src else { return };
+            let src_map = match fontisan::convert::woff2::sfnt_tables(&src) {
+                Ok(t) => map_of_tables(t),
+                Err(_) => return,
+            };
+            // A variable source is instanced before encoding: differential only.
+            if tables_are_variable(&src_map) {
+                return;
+            }
+            if let Err(e) = check_woff2_roundtrip(&src, payload, Some(ts)) {
+                panic!("{e}");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn convert_property_call(
+    flags: u32,
+    input: &[u8],
+    target_code: u32,
+    source_hint: u32,
+    ts: i64,
+    font: &[u8],
+) {
+    let Some(target) = Target::from_code(target_code) else {
+        return call_op(ffi::OP_CONVERT, flags, input);
+    };
+    if let Some(payload) = call_op_payload(ffi::OP_CONVERT, flags, input, true) {
+        if matches!(target, Target::Woff | Target::Woff2) {
+            woff_convert_properties(font, target, &payload, ts);
+        }
+        // Differential + determinism: the direct engine must give the same bytes.
+        if font.len() <= MAX_REENCODE_BYTES
+            && input.len() <= MAX_REENCODE_BYTES
+            && payload.len() <= MAX_CHECK_BYTES
+        {
+            match convert_mod::convert(font, target, SourceType::from_hint(source_hint), ts) {
+                Ok(direct) => assert_eq!(
+                    direct, payload,
+                    "convert C ABI output differs from the direct engine"
+                ),
+                Err(e) => panic!("convert C ABI returned Ok but the direct call failed: {e}"),
+            }
+        }
+    }
+}
+
 pub fn ffi_convert(data: &[u8]) {
     let (raw, s, rest) = split(data, 3);
     if let Some(raw) = raw {
+        if raw.len() >= 16 {
+            let target_code = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let source_hint = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let mut ts = [0u8; 8];
+            ts.copy_from_slice(&raw[8..16]);
+            return convert_property_call(
+                0,
+                raw,
+                target_code,
+                source_hint,
+                i64::from_be_bytes(ts),
+                &raw[16..],
+            );
+        }
         return call_op(ffi::OP_CONVERT, 0, raw);
     }
+    let target_code = u32::from(sel(s, 0) % 8); // targets 0..=5 plus invalid 6, 7
+    let ts = i64::from(sel(s, 1));
     let mut input = Vec::new();
-    input.extend(be32(u32::from(sel(s, 0) % 8))); // targets 0..=5 plus invalid 6, 7
+    input.extend(be32(target_code));
     input.extend(be32(0));
-    input.extend(i64::from(sel(s, 1)).to_be_bytes());
+    input.extend(ts.to_be_bytes());
     input.extend_from_slice(rest);
-    call_op(ffi::OP_CONVERT, 0, &input);
+    convert_property_call(0, &input, target_code, 0, ts, rest);
 }
 
 pub fn ffi_extract(data: &[u8]) {
@@ -305,40 +1866,211 @@ pub fn ffi_extract(data: &[u8]) {
     call_op(ffi::OP_EXTRACT, 0, &input);
 }
 
+fn woff2_encode_property_call(flags: u32, input: &[u8], font: &[u8]) {
+    let Some(payload) = call_op_payload(ffi::OP_WOFF2_ENCODE, flags, input, true) else {
+        return;
+    };
+    if input.len() < 8 {
+        panic!(
+            "woff2 encode returned Ok for a {}-byte input without the timestamp prefix",
+            input.len()
+        );
+    }
+    let ts = (flags & ffi::WOFF2_FLAG_TIMESTAMP != 0).then(|| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&input[..8]);
+        i64::from_le_bytes(b)
+    });
+    if let Err(e) = check_woff2_roundtrip(font, &payload, ts) {
+        panic!(
+            "{e} (input {} bytes, payload {})",
+            input.len(),
+            payload.len()
+        );
+    }
+    // A fixed timestamp pins the bytes across engines and repeated runs.
+    if let Some(ts) = ts {
+        if font.len() <= MAX_REENCODE_BYTES {
+            let q = match (flags >> 8) & 0xFF {
+                0 => fontisan::convert::woff2::DEFAULT_BROTLI_QUALITY,
+                n => (n - 1) as u8,
+            };
+            match encode_woff2_with_quality(font, Some(ts), q) {
+                Ok(direct) => assert_eq!(
+                    direct, payload,
+                    "WOFF2 encode C ABI output differs from the direct engine"
+                ),
+                Err(e) => panic!("WOFF2 encode C ABI returned Ok but the direct call failed: {e}"),
+            }
+        }
+    }
+}
+
 pub fn ffi_woff2_encode(data: &[u8]) {
     let (raw, s, rest) = split(data, 3);
     if let Some(raw) = raw {
         // Raw: flags straight from the data (any Brotli quality byte), prefix and font verbatim.
         let flags = u32::from(sel(s, 0)) | (u32::from(sel(s, 1)) << 8);
-        return call_op(ffi::OP_WOFF2_ENCODE, flags, raw);
+        if raw.len() < 8 {
+            return call_op(ffi::OP_WOFF2_ENCODE, flags, raw);
+        }
+        return woff2_encode_property_call(flags, raw, &raw[8..]);
     }
     // Structured: quality 1..=6 keeps one input fast.
     let flags = u32::from(sel(s, 0) & 1) | ((u32::from(sel(s, 1) % 6) + 1) << 8);
     let mut input = i64::from(sel(s, 2)).to_le_bytes().to_vec();
     input.extend_from_slice(rest);
-    call_op(ffi::OP_WOFF2_ENCODE, flags, &input);
+    woff2_encode_property_call(flags, &input, rest);
+}
+
+fn subset_property_call(flags: u32, input: &[u8], profile: &str, gids: &[u32], font: &[u8]) {
+    let Some(payload) = call_op_payload(ffi::OP_SUBSET, flags, input, true) else {
+        return;
+    };
+    let layout = flags & ffi::SUBSET_FLAG_LEGACY == 0;
+    if let Err(e) = check_subset_output(font, gids, profile, &payload) {
+        panic!(
+            "{e} (input {} bytes, output {} bytes)",
+            font.len(),
+            payload.len()
+        );
+    }
+    // Differential + determinism: the direct engine must give the same bytes.
+    if font.len() <= MAX_CHECK_BYTES {
+        match subset::subset_with_layout(font, gids, profile, layout) {
+            Ok(direct) => assert_eq!(
+                direct, payload,
+                "subset C ABI output differs from the direct engine"
+            ),
+            Err(e) => panic!("subset C ABI returned Ok but the direct call failed: {e}"),
+        }
+    }
 }
 
 pub fn ffi_subset(data: &[u8]) {
     let (raw, s, rest) = split(data, 10);
     if let Some(raw) = raw {
+        if raw.len() >= 16 {
+            let profile_code = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let count = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+            let profile = match profile_code {
+                0 => Some("pdf"),
+                1 => Some("web"),
+                2 => Some("minimal"),
+                _ => None,
+            };
+            let ids_end = count
+                .checked_mul(4)
+                .and_then(|b| b.checked_add(16))
+                .filter(|e| *e <= raw.len());
+            if let (Some(profile), Some(end)) = (profile, ids_end) {
+                let gids: Vec<u32> = raw[16..end]
+                    .chunks_exact(4)
+                    .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                return subset_property_call(0, raw, profile, &gids, &raw[end..]);
+            }
+        }
         return call_op(ffi::OP_SUBSET, 0, raw);
     }
+    let profile_code = u32::from(sel(s, 0) % 4); // profiles 0..=2 plus invalid 3
     let n = 1 + usize::from(sel(s, 1) % 8);
     let mut input = Vec::new();
-    input.extend(be32(u32::from(sel(s, 0) % 4))); // profiles 0..=2 plus invalid 3
+    input.extend(be32(profile_code));
     input.extend(be32(n as u32));
     input.extend([0u8; 8]);
+    let mut gids = Vec::with_capacity(n);
     for i in 0..n {
-        input.extend(be32(u32::from(sel(s, 2 + i) % 48))); // small ids, some past numGlyphs
+        let g = u32::from(sel(s, 2 + i) % 48); // small ids, some past numGlyphs
+        gids.push(g);
+        input.extend(be32(g));
     }
     input.extend_from_slice(rest);
-    call_op(ffi::OP_SUBSET, 0, &input);
+    let profile = match profile_code {
+        0 => "pdf",
+        1 => "web",
+        2 => "minimal",
+        _ => return call_op(ffi::OP_SUBSET, 0, &input),
+    };
+    subset_property_call(0, &input, profile, &gids, rest);
+}
+
+fn glyph_ids_property_call(input: &[u8], requested: &[u32], font: &[u8]) {
+    let Some(payload) = call_op_payload(ffi::OP_GLYPH_IDS, 0, input, true) else {
+        return;
+    };
+    if payload.len() % 4 != 0 {
+        panic!(
+            "glyph_ids payload length {} is not a multiple of 4",
+            payload.len()
+        );
+    }
+    let gids: Vec<u32> = payload
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if gids.windows(2).any(|w| w[1] <= w[0]) {
+        panic!("glyph_ids payload is not sorted unique: {gids:?}");
+    }
+    if font.len() > MAX_REENCODE_BYTES {
+        return;
+    }
+    let Ok(f) = Font::load(
+        font,
+        0,
+        Options {
+            mode: LoadingMode::Full,
+            lazy: false,
+        },
+    ) else {
+        return;
+    };
+    // The payload must be exactly the cmap lookup of the requested codepoints
+    // (a malformed font may map a codepoint to a gid past numGlyphs; the API
+    // reports the cmap, it does not clamp).
+    if let Ok(Some(cmap)) = f.cmap() {
+        let map: BTreeMap<u32, u32> = cmap.mappings().into_iter().collect();
+        let mut expected: Vec<u32> = requested
+            .iter()
+            .filter_map(|cp| map.get(cp).copied())
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(
+            gids, expected,
+            "glyph_ids payload does not match the font cmap for the requested codepoints"
+        );
+    }
+}
+
+fn parse_glyph_ids_request(input: &[u8]) -> Option<(Vec<u32>, &[u8])> {
+    if input.len() < 8 {
+        return None;
+    }
+    let name_len = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as usize;
+    let at = 4usize.checked_add(name_len)?;
+    if at.checked_add(4)? > input.len() {
+        return None;
+    }
+    let n = u32::from_be_bytes([input[at], input[at + 1], input[at + 2], input[at + 3]]) as usize;
+    let cps_start = at + 4;
+    let cps_end = cps_start.checked_add(n.checked_mul(4)?)?;
+    if cps_end > input.len() {
+        return None;
+    }
+    let cps: Vec<u32> = input[cps_start..cps_end]
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Some((cps, &input[cps_end..]))
 }
 
 pub fn ffi_glyph_ids(data: &[u8]) {
     let (raw, s, rest) = split(data, 10);
     if let Some(raw) = raw {
+        if let Some((cps, font)) = parse_glyph_ids_request(raw) {
+            return glyph_ids_property_call(raw, &cps, font);
+        }
         return call_op(ffi::OP_GLYPH_IDS, 0, raw);
     }
     let n = 1 + usize::from(sel(s, 1) % 8);
@@ -347,6 +2079,7 @@ pub fn ffi_glyph_ids(data: &[u8]) {
     input.extend(be32(name_len as u32));
     input.extend_from_slice(&rest[..name_len.min(rest.len())]);
     input.extend(be32(n as u32));
+    let mut cps = Vec::with_capacity(n);
     for i in 0..n {
         // Mostly ASCII (present in the corpus cmaps) plus the occasional
         // codepoint past Unicode, so the op both succeeds and fails on the
@@ -356,10 +2089,11 @@ pub fn ffi_glyph_ids(data: &[u8]) {
         } else {
             u32::from(sel(s, 2 + i)) % 128
         };
+        cps.push(cp);
         input.extend(be32(cp));
     }
     input.extend_from_slice(rest);
-    call_op(ffi::OP_GLYPH_IDS, 0, &input);
+    glyph_ids_property_call(&input, &cps, rest);
 }
 
 pub fn ffi_outline_hashes(data: &[u8]) {
@@ -373,21 +2107,64 @@ pub fn ffi_outline_hashes(data: &[u8]) {
     call_op(ffi::OP_OUTLINE_HASHES, 0, &input);
 }
 
+fn instance_property_call(input: &[u8], coords: &[([u8; 4], f64)], font: &[u8]) {
+    let Some(payload) = call_op_payload(ffi::OP_INSTANCE, 0, input, true) else {
+        return;
+    };
+    if let Err(e) = check_instance_output(&payload) {
+        panic!("{e}");
+    }
+    // Differential + determinism: the direct engine must give the same bytes.
+    if font.len() <= MAX_CHECK_BYTES {
+        match instance::instance(font, coords) {
+            Ok(direct) => assert_eq!(
+                direct, payload,
+                "instance C ABI output differs from the direct engine"
+            ),
+            Err(e) => panic!("instance C ABI returned Ok but the direct call failed: {e}"),
+        }
+    }
+}
+
+fn parse_instance_request(input: &[u8]) -> Option<(VariationCoords, &[u8])> {
+    let n = be_u32(input, 0)? as usize;
+    let list_end = n.checked_mul(8)?.checked_add(4)?;
+    if list_end > input.len() {
+        return None;
+    }
+    let coords = input[4..list_end]
+        .chunks_exact(8)
+        .map(|c| {
+            let tag = [c[0], c[1], c[2], c[3]];
+            let raw = i32::from_be_bytes([c[4], c[5], c[6], c[7]]);
+            (tag, f64::from(raw) / 65536.0)
+        })
+        .collect();
+    Some((coords, &input[list_end..]))
+}
+
 pub fn ffi_instance(data: &[u8]) {
     const TAGS: [&[u8; 4]; 5] = [b"wght", b"wdth", b"opsz", b"ital", b"slnt"];
     let (raw, s, rest) = split(data, 1 + 3 * 3);
     if let Some(raw) = raw {
+        if let Some((coords, font)) = parse_instance_request(raw) {
+            return instance_property_call(raw, &coords, font);
+        }
         return call_op(ffi::OP_INSTANCE, 0, raw);
     }
     let axes = usize::from(sel(s, 0) % 4);
     let mut input = be32(axes as u32).to_vec();
+    let mut coords = Vec::with_capacity(axes);
     for a in 0..axes {
-        input.extend(TAGS[usize::from(sel(s, 1 + 3 * a)) % TAGS.len()]);
+        let tag = TAGS[usize::from(sel(s, 1 + 3 * a)) % TAGS.len()];
         let user = i32::from(i16::from_be_bytes([sel(s, 2 + 3 * a), sel(s, 3 + 3 * a)]));
-        input.extend((user * 16).to_be_bytes()); // 16.16, about +-32768
+        let rawv = user * 16;
+        input.extend(tag);
+        input.extend(rawv.to_be_bytes()); // 16.16, about +-32768
+        coords.push((*tag, f64::from(rawv) / 65536.0));
     }
     input.extend_from_slice(rest);
-    call_op(ffi::OP_INSTANCE, 0, &input);
+    instance_property_call(&input, &coords, rest);
 }
 
 pub fn ffi_read(data: &[u8]) {

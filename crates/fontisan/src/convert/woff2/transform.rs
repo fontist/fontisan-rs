@@ -369,7 +369,7 @@ fn composite(s: &mut Streams, bytes: &[u8], bbox: [i16; 4], id: usize) -> Result
         b: bytes,
         pos: SIMPLE_HEADER_SIZE,
     };
-    let mut have_instructions;
+    let mut have_instructions = false;
     loop {
         let flags = c.u16()?;
         c.take(2)?; // glyphIndex
@@ -387,7 +387,9 @@ fn composite(s: &mut Streams, bytes: &[u8], bbox: [i16; 4], id: usize) -> Result
         } else {
             0
         })?;
-        have_instructions = flags & WE_HAVE_INSTRUCTIONS != 0;
+        // The decoder (and OpenType) treats the glyph as having instructions if
+        // any component sets the flag; OR rather than trusting only the last.
+        have_instructions |= flags & WE_HAVE_INSTRUCTIONS != 0;
         if flags & MORE_COMPONENTS == 0 {
             break;
         }
