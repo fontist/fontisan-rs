@@ -53,6 +53,14 @@ required-features = ["ffi"]
 name = "ffi_abi"
 required-features = ["ffi"]
 
+[[test]]
+name = "ffi_batch"
+required-features = ["ffi"]
+
+[[test]]
+name = "ffi_handle"
+required-features = ["ffi"]
+
 [lints]
 workspace = true
 

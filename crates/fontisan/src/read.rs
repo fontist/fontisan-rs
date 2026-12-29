@@ -22,7 +22,7 @@ fn sha_hex(bytes: &[u8]) -> String {
 
 /// Digest of the whole file. Hashing the file is the costly step of `read` on a
 /// large collection, so it runs once per file, never once per face.
-fn file_digest(bytes: &[u8]) -> String {
+pub(crate) fn file_digest(bytes: &[u8]) -> String {
     #[cfg(test)]
     FILE_HASHES.with(|c| c.set(c.get() + 1));
     sha_hex(bytes)
@@ -271,12 +271,13 @@ fn hmtx_metrics(font: &Font) -> Json {
 
 /// One face of `bytes` as the facade's read entry, or the first error `read` raises.
 pub fn read_face(bytes: &[u8], font: &Font, index: usize) -> Result<Json, Error> {
-    read_face_hashed(
-        &file_digest(bytes),
-        &mut TableDigests::default(),
-        font,
-        index,
-    )
+    read_face_digested(&file_digest(bytes), font, index)
+}
+
+/// [`read_face`] with the whole-file digest already computed by the caller
+/// (the handle caches it alongside its parsed font).
+pub fn read_face_digested(file_sha256: &str, font: &Font, index: usize) -> Result<Json, Error> {
+    read_face_hashed(file_sha256, &mut TableDigests::default(), font, index)
 }
 
 /// [`read_face`] with the whole-file digest supplied, so a collection hashes the

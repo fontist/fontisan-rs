@@ -41,7 +41,8 @@ pub use layout::{
 };
 pub use outlines::{
     CffState, Contour, GlyfComponent, GlyfComposite, GlyfHeader, GlyphDigests, GlyphOutline,
-    OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
+    OutlineHashes, OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
+    outline_hashes_for,
 };
 pub use prep::Prep;
 pub use stat::Stat;

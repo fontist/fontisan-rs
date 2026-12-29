@@ -227,6 +227,153 @@ int main(int argc, char **argv) {
   CHECK(contains(res->payload, res->payload_len, "\"status\":\"unsupported\""));
   CHECK(contains(res->payload, res->payload_len, "\"status\":\"ok\",\"reports\":["));
   fontisan_result_free(res);
+
+  /* handles: source copied at open, read/outline/audit equal the stateless
+   * payloads byte-for-byte, close frees, NULL/empty edge cases are safe. */
+  {
+    uint8_t *copy = malloc(n);
+    CHECK(copy != NULL);
+    memcpy(copy, ttf, n);
+    fontisan_handle_options hopts;
+    memset(&hopts, 0, sizeof hopts);
+    hopts.header.magic = FONTISAN_MAGIC;
+    hopts.header.abi_version = FONTISAN_ABI_VERSION;
+    hopts.header.struct_size = (uint32_t)sizeof hopts;
+    hopts.source = copy;
+    hopts.source_len = n;
+    hopts.face_index = 0;
+    hopts.flags = 0;
+    fontisan_handle *h = NULL;
+    fontisan_result *hres = NULL;
+    CHECK(fontisan_handle_open(&hopts, &h, &hres) == FONTISAN_OK);
+    CHECK(h != NULL && hres != NULL && hres->status == FONTISAN_OK);
+    fontisan_result_free(hres);
+    memset(copy, 0, n);
+    free(copy);
+
+    res = run(FONTISAN_OP_READ, 0, ttf, n, &st);
+    CHECK(st == FONTISAN_OK);
+    fontisan_request hreq = make(FONTISAN_OP_READ, NULL, 0);
+    hres = NULL;
+    CHECK(fontisan_handle_call(h, &hreq, &hres) == FONTISAN_OK);
+    CHECK(hres->payload_len == res->payload_len &&
+          memcmp(hres->payload, res->payload, res->payload_len) == 0);
+    fontisan_result_free(hres);
+    fontisan_result_free(res);
+
+    size_t olen = 16 + n;
+    uint8_t *oin = malloc(olen);
+    CHECK(oin != NULL);
+    memset(oin, 0, 16);
+    memcpy(oin + 16, ttf, n);
+    res = run(FONTISAN_OP_OUTLINE_HASHES, 0, oin, olen, &st);
+    CHECK(st == FONTISAN_OK);
+    hreq = make(FONTISAN_OP_OUTLINE_HASHES, NULL, 0);
+    hres = NULL;
+    CHECK(fontisan_handle_call(h, &hreq, &hres) == FONTISAN_OK);
+    CHECK(hres->payload_len == res->payload_len &&
+          memcmp(hres->payload, res->payload, res->payload_len) == 0);
+    fontisan_result_free(hres);
+    fontisan_result_free(res);
+    free(oin);
+
+    size_t han;
+    uint8_t *hain = audit_input("TestTTF.ttf", ttf, 0, &han);
+    ain = audit_input("TestTTF.ttf", ttf, n, &an);
+    res = run(FONTISAN_OP_AUDIT, FONTISAN_AUDIT_VALIDATE, ain, an, &st);
+    CHECK(st == FONTISAN_OK);
+    hreq = make(FONTISAN_OP_AUDIT, hain, han);
+    hreq.flags = FONTISAN_AUDIT_VALIDATE;
+    hres = NULL;
+    CHECK(fontisan_handle_call(h, &hreq, &hres) == FONTISAN_OK);
+    CHECK(hres->payload_len == res->payload_len &&
+          memcmp(hres->payload, res->payload, res->payload_len) == 0);
+    fontisan_result_free(hres);
+    fontisan_result_free(res);
+    free(hain);
+    free(ain);
+
+    /* mismatched read flags and unknown handle ops are errors */
+    hreq = make(FONTISAN_OP_READ, NULL, 0);
+    hreq.flags = FONTISAN_READ_METADATA;
+    hres = NULL;
+    CHECK(fontisan_handle_call(h, &hreq, &hres) == FONTISAN_E_INVALID_ARG);
+    CHECK(hres != NULL && hres->error.message_len > 0);
+    fontisan_result_free(hres);
+    hreq = make(FONTISAN_OP_ECHO, NULL, 0);
+    hres = NULL;
+    CHECK(fontisan_handle_call(h, &hreq, &hres) == FONTISAN_E_UNKNOWN_OP);
+    fontisan_result_free(hres);
+    fontisan_handle_close(h);
+    fontisan_handle_close(NULL);
+
+    hres = NULL;
+    CHECK(fontisan_handle_call(NULL, &hreq, &hres) == FONTISAN_E_NULL);
+    fontisan_result_free(hres);
+    hres = NULL;
+    CHECK(fontisan_handle_open(NULL, NULL, &hres) == FONTISAN_E_NULL);
+    fontisan_result_free(hres);
+    h = NULL;
+    hopts.source = ttf;
+    hopts.source_len = n;
+    hopts.face_index = 9;
+    hres = NULL;
+    CHECK(fontisan_handle_open(&hopts, &h, &hres) != FONTISAN_OK);
+    CHECK(h == NULL && hres != NULL && hres->error.message_len > 0);
+    fontisan_result_free(hres);
+  }
+
+  /* bounded parallel batch: byte-identical payloads to the sequential ops for
+   * every worker count, including clipped/auto worker requests. */
+  {
+    const uint32_t worker_counts[] = {0u, 1u, 2u, 8u, 100000u};
+    const size_t path_len = strlen(g_mixed);
+    res = run(FONTISAN_OP_SCAN, 0, (const uint8_t *)g_mixed, path_len, &st);
+    CHECK(st == FONTISAN_OK);
+    for (size_t i = 0; i < sizeof worker_counts / sizeof worker_counts[0]; i++) {
+      fontisan_batch_options bopts;
+      memset(&bopts, 0, sizeof bopts);
+      bopts.header.magic = FONTISAN_MAGIC;
+      bopts.header.abi_version = FONTISAN_ABI_VERSION;
+      bopts.header.struct_size = (uint32_t)sizeof bopts;
+      bopts.op = FONTISAN_OP_SCAN;
+      bopts.workers = worker_counts[i];
+      bopts.input = (const uint8_t *)g_mixed;
+      bopts.input_len = path_len;
+      fontisan_result *bres = NULL;
+      CHECK(fontisan_batch(&bopts, &bres) == FONTISAN_OK);
+      CHECK(bres->payload_len == res->payload_len &&
+            memcmp(bres->payload, res->payload, res->payload_len) == 0);
+      fontisan_result_free(bres);
+    }
+    fontisan_result_free(res);
+    res = run(FONTISAN_OP_AUDIT_DIR, FONTISAN_AUDIT_VALIDATE, (const uint8_t *)g_mixed, path_len, &st);
+    CHECK(st == FONTISAN_OK);
+    fontisan_batch_options bopts;
+    memset(&bopts, 0, sizeof bopts);
+    bopts.header.magic = FONTISAN_MAGIC;
+    bopts.header.abi_version = FONTISAN_ABI_VERSION;
+    bopts.header.struct_size = (uint32_t)sizeof bopts;
+    bopts.op = FONTISAN_OP_AUDIT_DIR;
+    bopts.flags = FONTISAN_AUDIT_VALIDATE;
+    bopts.workers = 4;
+    bopts.input = (const uint8_t *)g_mixed;
+    bopts.input_len = path_len;
+    fontisan_result *bres = NULL;
+    CHECK(fontisan_batch(&bopts, &bres) == FONTISAN_OK);
+    CHECK(bres->payload_len == res->payload_len &&
+          memcmp(bres->payload, res->payload, res->payload_len) == 0);
+    fontisan_result_free(bres);
+    fontisan_result_free(res);
+    bopts.op = FONTISAN_OP_READ;
+    bres = NULL;
+    CHECK(fontisan_batch(&bopts, &bres) == FONTISAN_E_UNKNOWN_OP);
+    fontisan_result_free(bres);
+    bres = NULL;
+    CHECK(fontisan_batch(&bopts, NULL) == FONTISAN_E_NULL);
+    CHECK(fontisan_batch(NULL, &bres) == FONTISAN_E_NULL);
+    fontisan_result_free(bres);
+  }
   free(ttf);
 
   /* threads: concurrent callers get byte-identical payloads */

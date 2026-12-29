@@ -34,9 +34,15 @@ fn layout_matches_header_file() {
     if cfg!(target_pointer_width = "64") {
         assert_eq!(size_of::<FontisanRequest>(), 40);
         assert_eq!(size_of::<FontisanResult>(), 72);
+        assert_eq!(size_of::<FontisanHandleOptions>(), 40);
+        assert_eq!(size_of::<FontisanBatchOptions>(), 48);
     }
     assert_eq!(MAGIC, 0x4E41_5346);
     assert_eq!(fontisan_abi_version(), ABI_VERSION);
+    // Additive handle/batch declarations did not change the ABI version.
+    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(MAX_BATCH_WORKERS, 64);
+    assert_eq!(DEFAULT_BATCH_WORKERS, 8);
 }
 
 #[test]

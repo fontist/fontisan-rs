@@ -37,11 +37,73 @@ fn call(req: &FontisanRequest) -> (i32, *mut FontisanResult) {
     (status, out)
 }
 
+/// A minimal valid sfnt: one empty face, enough to open and read a handle.
+fn empty_sfnt() -> Vec<u8> {
+    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn handle_round_trip(bytes: &[u8]) {
+    let opts = FontisanHandleOptions {
+        header: FontisanHeader::current::<FontisanHandleOptions>(),
+        source: bytes.as_ptr(),
+        source_len: bytes.len(),
+        face_index: 0,
+        flags: 0,
+    };
+    let mut handle = ptr::null_mut();
+    let mut out = ptr::null_mut();
+    assert_eq!(
+        unsafe { fontisan_handle_open(&opts, &mut handle, &mut out) },
+        0
+    );
+    assert!(!handle.is_null());
+    unsafe { fontisan_result_free(out) };
+    let call = |op: u32, flags: u32, input: &[u8]| {
+        let req = FontisanRequest {
+            header: FontisanHeader::current::<FontisanRequest>(),
+            op,
+            flags,
+            input: input.as_ptr(),
+            input_len: input.len(),
+        };
+        let mut out = ptr::null_mut();
+        let _ = unsafe { fontisan_handle_call(handle, &req, &mut out) };
+        unsafe { fontisan_result_free(out) };
+    };
+    call(OP_READ, 0, &[]);
+    call(OP_READ, 0, &[]);
+    call(OP_OUTLINE_HASHES, 0, &[]);
+    let audit = {
+        let name = b"x.ttf";
+        let mut v = (name.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(name);
+        v
+    };
+    call(OP_AUDIT, AUDIT_FLAG_VALIDATE, &audit);
+    unsafe { fontisan_handle_close(handle) };
+}
+
 #[test]
 fn memory_model_is_leak_free() {
-    // Warm up lazily-initialised std state, then require zero net allocations.
+    // Warm up lazily-initialised std/engine state, then require zero net allocations.
     let (_, out) = call(&request(OP_ECHO, b"warm"));
     unsafe { fontisan_result_free(out) };
+    let font = empty_sfnt();
+    handle_round_trip(&font);
+    let path = b"/nonexistent/fontisan/leak/none.ttf";
+    let mut batch_out = ptr::null_mut();
+    let batch_opts = FontisanBatchOptions {
+        header: FontisanHeader::current::<FontisanBatchOptions>(),
+        op: OP_SCAN,
+        flags: 0,
+        workers: 1,
+        reserved: 0,
+        input: path.as_ptr(),
+        input_len: path.len(),
+    };
+    assert_eq!(unsafe { fontisan_batch(&batch_opts, &mut batch_out) }, 0);
+    unsafe { fontisan_result_free(batch_out) };
+
     let before = LIVE.load(Ordering::SeqCst);
     for i in 0..1000u32 {
         let data = vec![i as u8; (i % 97) as usize];
@@ -52,6 +114,28 @@ fn memory_model_is_leak_free() {
         let (_, out) = call(&req);
         unsafe { fontisan_result_free(out) };
     }
+    // Handle open/use/close and batch calls balance every allocation.
+    for _ in 0..100 {
+        handle_round_trip(&font);
+    }
+    let mut batch_out = ptr::null_mut();
+    assert_eq!(unsafe { fontisan_batch(&batch_opts, &mut batch_out) }, 0);
+    unsafe { fontisan_result_free(batch_out) };
+    // Error opens allocate a result row that the caller frees.
+    let opts = FontisanHandleOptions {
+        header: FontisanHeader::current::<FontisanHandleOptions>(),
+        source: font.as_ptr(),
+        source_len: font.len(),
+        face_index: 9,
+        flags: 0,
+    };
+    let mut handle = ptr::null_mut();
+    let mut out = ptr::null_mut();
+    let status = unsafe { fontisan_handle_open(&opts, &mut handle, &mut out) };
+    assert_ne!(status, 0);
+    assert!(handle.is_null());
+    unsafe { fontisan_result_free(out) };
+
     let after = LIVE.load(Ordering::SeqCst);
     // `data` above is freed by the loop; only engine blocks could remain.
     assert_eq!(

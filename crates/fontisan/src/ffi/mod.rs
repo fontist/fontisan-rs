@@ -8,12 +8,20 @@
 //!   This relies on `panic = "unwind"` in the release profile.
 #![allow(unsafe_code)]
 
+mod batch;
+mod handle;
+mod params;
 mod read_ops;
 mod result;
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+pub use batch::{DEFAULT_BATCH_WORKERS, FontisanBatchOptions, MAX_BATCH_WORKERS, fontisan_batch};
+pub use handle::{
+    FontisanHandle, FontisanHandleOptions, HANDLE_FLAG_LAZY, HANDLE_FLAG_METADATA,
+    fontisan_handle_call, fontisan_handle_close, fontisan_handle_open,
+};
 pub use read_ops::{
     AUDIT_FLAG_FONTSPECTOR, AUDIT_FLAG_PROFILE, AUDIT_FLAG_VALIDATE, READ_FLAG_LAZY,
     READ_FLAG_METADATA,
@@ -44,6 +52,8 @@ pub enum FontisanStatus {
     ReadFailed = 9,
     /// dfont / Type 1: not read natively; the caller serves the file itself.
     Unsupported = 10,
+    /// A non-null handle pointer does not carry the live-handle magic.
+    InvalidHandle = 11,
 }
 
 /// Leads every ABI struct.
@@ -175,7 +185,7 @@ pub struct FontisanRequest {
 }
 
 /// Error row source inside the engine.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FfiError {
     pub status: FontisanStatus,
     pub kind: crate::ErrorKind,
@@ -211,16 +221,24 @@ pub fn guard<F>(f: F) -> Result<Vec<u8>, FfiError>
 where
     F: FnOnce() -> Result<Vec<u8>, FfiError>,
 {
+    guard_value(f).and_then(|result| result)
+}
+
+/// [`guard`] for entry points that return a value other than the payload.
+pub(super) fn guard_value<F, T>(f: F) -> Result<T, FfiError>
+where
+    F: FnOnce() -> T,
+{
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(r) => r,
+        Ok(value) => Ok(value),
         Err(payload) => Err(FfiError::new(
             FontisanStatus::Panic,
-            format!("engine panic: {}", panic_text(&payload)),
+            format!("engine panic: {}", panic_text(payload.as_ref())),
         )),
     }
 }
 
-fn panic_text(payload: &Box<dyn Any + Send>) -> String {
+pub(super) fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -230,20 +248,51 @@ fn panic_text(payload: &Box<dyn Any + Send>) -> String {
     }
 }
 
+/// Reads and validates a request header before the full struct, so a stale
+/// caller's smaller struct is never read past.
+///
 /// # Safety
 /// `req` must be null or point to at least `size_of::<FontisanHeader>()`
 /// readable bytes; if the header validates, to a full `FontisanRequest`.
-unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
+pub(super) unsafe fn request_from_ptr(
+    req: *const FontisanRequest,
+) -> Result<FontisanRequest, FfiError> {
     if req.is_null() {
         return Err(FfiError::new(
             FontisanStatus::NullPointer,
             "request is null",
         ));
     }
-    // Read only the header first: a stale caller's struct may be smaller.
     let header = unsafe { req.cast::<FontisanHeader>().read() };
     header.check::<FontisanRequest>()?;
-    let req = unsafe { req.read() };
+    Ok(unsafe { req.read() })
+}
+
+/// Turns an entry point's outcome into the status code and, when `out` is
+/// writable, its result block (error row filled on failure).
+pub(super) fn finish_result(
+    out: *mut *mut FontisanResult,
+    outcome: Result<Vec<u8>, FfiError>,
+) -> i32 {
+    let (status, kind, message, payload) = match outcome {
+        Ok(payload) => (
+            FontisanStatus::Ok,
+            crate::ErrorKind::None,
+            String::new(),
+            payload,
+        ),
+        Err(e) => (e.status, e.kind, e.message, Vec::new()),
+    };
+    if !out.is_null() {
+        unsafe { *out = result::into_raw(status, kind, &message, payload) };
+    }
+    status as i32
+}
+
+/// # Safety
+/// `req` per [`request_from_ptr`]; `req.input` per the selected op.
+unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
+    let req = unsafe { request_from_ptr(req) }?;
     match req.op {
         OP_ECHO => {
             if req.input.is_null() && req.input_len != 0 {
@@ -275,13 +324,7 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                     "input is shorter than the 16-byte parameter prefix",
                 ));
             }
-            let param = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
-            let source = crate::convert::SourceType::from_hint(u32::from_be_bytes([
-                input[4], input[5], input[6], input[7],
-            ]));
-            let mut ts = [0u8; 8];
-            ts.copy_from_slice(&input[8..16]);
-            let font = &input[16..];
+            let (param, source, ts, font) = params::convert_prefix(input)?;
             let failed = |e: crate::convert::ConvertError| {
                 FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
             };
@@ -292,8 +335,7 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                         format!("unknown target {param}"),
                     )
                 })?;
-                crate::convert::convert(font, target, source, i64::from_be_bytes(ts))
-                    .map_err(failed)
+                crate::convert::convert(font, target, source, ts).map_err(failed)
             } else {
                 let x = crate::convert::extract(font, param as usize, source).map_err(failed)?;
                 let mut out = Vec::with_capacity(4 + x.basename.len() + x.data.len());
@@ -332,27 +374,8 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
             } else {
                 unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
             };
-            let short = || {
-                FfiError::new(
-                    FontisanStatus::InvalidArgument,
-                    "input is shorter than its axis list",
-                )
-            };
-            let n = input.get(..4).ok_or_else(short)?;
-            let n = u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize;
-            let list_end = n
-                .checked_mul(8)
-                .and_then(|l| l.checked_add(4))
-                .filter(|&e| e <= input.len())
-                .ok_or_else(short)?;
-            let coords: Vec<([u8; 4], f64)> = input[4..list_end]
-                .chunks_exact(8)
-                .map(|c| {
-                    let raw = i32::from_be_bytes([c[4], c[5], c[6], c[7]]);
-                    ([c[0], c[1], c[2], c[3]], f64::from(raw) / 65536.0)
-                })
-                .collect();
-            crate::instance::instance(&input[list_end..], &coords).map_err(|e| {
+            let (coords, font) = params::instance_params(input)?;
+            crate::instance::instance(font, &coords).map_err(|e| {
                 FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
             })
         }
@@ -368,40 +391,11 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
             } else {
                 unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
             };
-            let invalid = |m: &str| FfiError::new(FontisanStatus::InvalidArgument, m);
-            if input.len() < 16 {
-                return Err(invalid(
-                    "input is shorter than the 16-byte parameter prefix",
-                ));
-            }
-            let be = |at: usize| {
-                u32::from_be_bytes([input[at], input[at + 1], input[at + 2], input[at + 3]])
-            };
-            let profile = match be(0) {
-                0 => "pdf",
-                1 => "web",
-                2 => "minimal",
-                p => {
-                    return Err(FfiError::new(
-                        FontisanStatus::InvalidArgument,
-                        format!("unknown profile {p}"),
-                    ));
-                }
-            };
-            let n = be(4) as usize;
-            let ids_end = n
-                .checked_mul(4)
-                .and_then(|b| b.checked_add(16))
-                .filter(|e| *e <= input.len())
-                .ok_or_else(|| invalid("glyph id list is longer than the input"))?;
-            let gids: Vec<u32> = input[16..ids_end]
-                .chunks_exact(4)
-                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let (profile, gids, font) = params::subset_params(input)?;
             let layout = req.flags & SUBSET_FLAG_LEGACY == 0;
-            crate::subset::subset_with_layout(&input[ids_end..], &gids, profile, layout).map_err(
-                |e| FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind()),
-            )
+            crate::subset::subset_with_layout(font, &gids, profile, layout).map_err(|e| {
+                FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
+            })
         }
         OP_GLYPH_IDS => {
             if req.input.is_null() && req.input_len != 0 {
@@ -415,32 +409,8 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
             } else {
                 unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
             };
-            let invalid = |m: &str| FfiError::new(FontisanStatus::InvalidArgument, m);
-            if input.len() < 8 {
-                return Err(invalid("input is shorter than the 8-byte header"));
-            }
-            let be = |at: usize| {
-                u32::from_be_bytes([input[at], input[at + 1], input[at + 2], input[at + 3]])
-            };
-            let name_len = be(0) as usize;
-            let mut at = 4 + name_len;
-            if at + 4 > input.len() {
-                return Err(invalid("input is shorter than the basename header"));
-            }
-            let name = String::from_utf8(input[4..at].to_vec())
-                .map_err(|_| invalid("basename is not UTF-8"))?;
-            let n = be(at) as usize;
-            at += 4;
-            let cps_end = n
-                .checked_mul(4)
-                .and_then(|b| b.checked_add(at))
-                .filter(|e| *e <= input.len())
-                .ok_or_else(|| invalid("codepoint list is longer than the input"))?;
-            let codepoints: Vec<u32> = input[at..cps_end]
-                .chunks_exact(4)
-                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            crate::subset::glyph_ids_for(&input[cps_end..], &codepoints, &name)
+            let (name, codepoints, font) = params::glyph_ids_params(input)?;
+            crate::subset::glyph_ids_for(font, &codepoints, &name)
                 .map(|gids| {
                     let mut payload = Vec::with_capacity(gids.len() * 4);
                     for gid in gids {
@@ -524,17 +494,7 @@ pub unsafe extern "C" fn fontisan_call(
         return FontisanStatus::NullPointer as i32;
     }
     let outcome = guard(|| unsafe { dispatch(req) });
-    let (status, kind, message, payload) = match outcome {
-        Ok(payload) => (
-            FontisanStatus::Ok,
-            crate::ErrorKind::None,
-            String::new(),
-            payload,
-        ),
-        Err(e) => (e.status, e.kind, e.message, Vec::new()),
-    };
-    unsafe { *out = result::into_raw(status, kind, &message, payload) };
-    status as i32
+    finish_result(out, outcome)
 }
 
 /// Frees a result block and everything it points to. Null is a no-op.
