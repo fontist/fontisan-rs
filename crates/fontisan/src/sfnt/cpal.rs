@@ -1,12 +1,12 @@
 //! `CPAL`, mirroring the Ruby `Fontisan::Tables::Cpal` parser (versions 0/1):
 //!
 //! * the header reads with `StringIO#read(n).unpack1` (a read past the end is
-//!   Ruby's `NoMethodError` on `unpack1`); version 1 adds its three optional
-//!   array offsets after the v0 header;
+//!   Ruby's `NoMethodError` on `unpack1`); palette indices follow the 12-byte
+//!   v0 header and version 1 adds its three optional array offsets after that
+//!   palette indices array;
 //! * `validate_header!` accepts versions 0 and 1 and requires
 //!   `numColorRecords >= numPalettes * numPaletteEntries`;
-//! * palette indices follow the header; colour records are BGRA bytes at
-//!   `colorRecordsArrayOffset`;
+//! * colour records are BGRA bytes at `colorRecordsArrayOffset`;
 //! * version 1 metadata arrays (`paletteTypes`, `paletteLabels`,
 //!   `paletteEntryLabels`) are nil when their offset is 0 or the bytes do not
 //!   fit, like Ruby's `walk_*` helpers.
@@ -133,14 +133,6 @@ impl Cpal {
         let num_palettes = io.u16()?;
         let num_color_records = io.u16()?;
         let color_records_array_offset = io.u32()?;
-        let mut palette_types_array_offset = None;
-        let mut palette_labels_array_offset = None;
-        let mut palette_entry_labels_array_offset = None;
-        if version == Some(1) {
-            palette_types_array_offset = io.u32()?;
-            palette_labels_array_offset = io.u32()?;
-            palette_entry_labels_array_offset = io.u32()?;
-        }
         let missing = |m: &str| failed(format!("undefined method '{m}' for nil"));
         let version = match version {
             Some(v @ (0 | 1)) => v,
@@ -165,6 +157,15 @@ impl Cpal {
         let mut palette_indices = Vec::with_capacity(usize::from(num_palettes));
         for _ in 0..num_palettes {
             palette_indices.push(io.u16()?.unwrap_or(0));
+        }
+        // Version 1 adds its three array offsets after the palette indices.
+        let mut palette_types_array_offset = None;
+        let mut palette_labels_array_offset = None;
+        let mut palette_entry_labels_array_offset = None;
+        if version == 1 {
+            palette_types_array_offset = io.u32()?;
+            palette_labels_array_offset = io.u32()?;
+            palette_entry_labels_array_offset = io.u32()?;
         }
         io.pos = usize::try_from(color_records_array_offset).unwrap_or(usize::MAX);
         let mut color_records = Vec::with_capacity(usize::from(num_color_records));
@@ -257,6 +258,37 @@ impl Cpal {
             .map(CpalColor::to_hex)
     }
 
+    /// Typed color record at `(palette_index, entry_index)`.
+    pub fn color_record_at(&self, palette_index: usize, entry_index: usize) -> Option<CpalColor> {
+        if palette_index >= usize::from(self.num_palettes)
+            || entry_index >= usize::from(self.num_palette_entries)
+        {
+            return None;
+        }
+        let start = usize::from(*self.palette_indices.get(palette_index)?);
+        self.color_records
+            .get(start.checked_add(entry_index)?)
+            .copied()
+    }
+
+    /// Typed colors for `palette_index` (the record counterpart of [`palette`]).
+    pub fn palette_colors(&self, palette_index: usize) -> Option<Vec<CpalColor>> {
+        if palette_index >= usize::from(self.num_palettes) {
+            return None;
+        }
+        let start = usize::from(*self.palette_indices.get(palette_index)?);
+        let colors = (0..usize::from(self.num_palette_entries))
+            .filter_map(|i| self.color_records.get(start.checked_add(i)?).copied())
+            .collect();
+        Some(colors)
+    }
+
+    /// Raw CPAL v1 palette type flags for `palette_index` (the bit-flag
+    /// counterpart of [`light_on_dark`] / [`dark_on_light`]).
+    pub fn palette_type(&self, palette_index: usize) -> Option<u32> {
+        self.palette_types.as_ref()?.get(palette_index).copied()
+    }
+
     /// `palette_label(palette_index)`: the name ID for a palette's label.
     pub fn palette_label(&self, palette_index: usize) -> Option<u16> {
         self.palette_labels.as_ref()?.get(palette_index).copied()
@@ -344,11 +376,11 @@ mod tests {
     fn parses_v1_metadata_arrays() {
         let mut d = Vec::new();
         d.extend([0, 1, 0, 1, 0, 1, 0, 1]);
-        d.extend(24u32.to_be_bytes()); // header is 24 bytes
-        d.extend(30u32.to_be_bytes()); // palette types at 30
+        d.extend(26u32.to_be_bytes()); // color records after v1 header + palette index
+        d.extend([0, 0]); // palette index 0
+        d.extend(30u32.to_be_bytes()); // palette types after the palette indices
         d.extend(34u32.to_be_bytes()); // palette labels at 34
         d.extend(36u32.to_be_bytes()); // entry labels at 36
-        d.extend([0, 0]); // palette index 0
         d.extend([1, 2, 3, 4]); // color record
         d.extend([0, 0, 0, 1]); // palette type: light on dark
         d.extend([0, 7]); // palette label name id 7
@@ -362,5 +394,74 @@ mod tests {
         assert!(!c.dark_on_light(0));
         assert_eq!(c.palette_label(0), Some(7));
         assert_eq!(c.palette_entry_label(0), Some(9));
+        assert_eq!(c.palette_type(0), Some(1));
+        assert_eq!(c.palette_type(1), None);
+        let expected = CpalColor {
+            red: 3,
+            green: 2,
+            blue: 1,
+            alpha: 4,
+        };
+        assert_eq!(c.color_record_at(0, 0), Some(expected));
+        assert_eq!(c.palette_colors(0), Some(vec![expected]));
+        assert_eq!(c.color_record_at(0, 1), None);
+        assert_eq!(c.color_record_at(1, 0), None);
+        assert_eq!(c.palette_colors(1), None);
+    }
+
+    #[test]
+    fn v0_has_no_v1_metadata_helpers() {
+        let mut d = vec![0, 0, 0, 2, 0, 2, 0, 4];
+        d.extend(16u32.to_be_bytes());
+        d.extend([0, 0, 0, 2]); // palette indices: palettes start at 0 and 2
+        d.extend([1, 2, 3, 4]); // 4 color records (BGRA)
+        d.extend([5, 6, 7, 8]);
+        d.extend([9, 10, 11, 12]);
+        d.extend([13, 14, 15, 16]);
+        let c = Cpal::parse(&d).unwrap();
+        assert_eq!(c.palette_type(0), None);
+        let palette0 = c.palette_colors(0).unwrap();
+        assert_eq!(palette0.len(), 2);
+        assert_eq!(palette0[0].to_hex(), "#03020104");
+        assert_eq!(palette0[1].to_hex(), "#07060508");
+        let palette1 = c.palette_colors(1).unwrap();
+        assert_eq!(palette1[0].to_hex(), "#0B0A090C");
+        assert_eq!(
+            c.color_record_at(1, 1),
+            Some(CpalColor {
+                red: 15,
+                green: 14,
+                blue: 13,
+                alpha: 16,
+            })
+        );
+        assert_eq!(c.palette_colors(2), None);
+        assert_eq!(c.color_record_at(0, 2), None);
+    }
+
+    #[test]
+    fn v1_palette_indices_precede_the_v1_offsets() {
+        let mut d = Vec::new();
+        d.extend([0, 1, 0, 2, 0, 3, 0, 6]); // v1, 2 entries, 3 palettes, 6 records
+        d.extend(30u32.to_be_bytes()); // color records follow the v1 offsets
+        d.extend([0, 0, 0, 2, 0, 4]); // palette indices: 0, 2, 4
+        d.extend(54u32.to_be_bytes()); // palette types follow the color records
+        d.extend(0u32.to_be_bytes()); // no palette labels
+        d.extend(0u32.to_be_bytes()); // no entry labels
+        for i in 0..6u8 {
+            d.extend([i, i + 1, i + 2, 255]); // BGRA
+        }
+        d.extend([0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]); // types [0, 2, 1]
+        let c = Cpal::parse(&d).unwrap();
+        assert_eq!(c.palette_indices, vec![0, 2, 4]);
+        assert_eq!(c.palette_types, Some(vec![0, 2, 1]));
+        assert_eq!(c.palette_labels, None);
+        assert_eq!(c.palette_entry_labels, None);
+        assert_eq!(c.palette_type(1), Some(2));
+        assert_eq!(c.palette_colors(0).unwrap()[0].to_hex(), "#020100FF");
+        assert_eq!(c.palette_colors(1).unwrap()[0].to_hex(), "#040302FF");
+        assert_eq!(c.palette_colors(2).unwrap()[0].to_hex(), "#060504FF");
+        assert!(c.dark_on_light(1));
+        assert!(c.light_on_dark(2));
     }
 }
