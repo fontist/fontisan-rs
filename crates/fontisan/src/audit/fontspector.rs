@@ -3,6 +3,7 @@
 //! same check ids, severities, messages and locations.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use crate::audit::ruby::{check_error, float_to_s, need, nil_method};
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
@@ -144,6 +145,43 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ("file_size", universal_file_size),
     ("field_values", universal_field_values),
     ("fontdata_namecheck", universal_fontdata_namecheck),
+    (
+        "googlefonts/name/familyname_first_char",
+        googlefonts_name_familyname_first_char,
+    ),
+    (
+        "googlefonts/name/description_max_length",
+        googlefonts_name_description_max_length,
+    ),
+    (
+        "googlefonts/name/version_format",
+        googlefonts_name_version_format,
+    ),
+    ("googlefonts/name/line_breaks", googlefonts_name_line_breaks),
+    ("googlefonts/name/rfn", googlefonts_name_rfn),
+    (
+        "googlefonts/name/illegal_particles",
+        googlefonts_name_illegal_particles,
+    ),
+    ("googlefonts/separator_glyphs", googlefonts_separator_glyphs),
+    ("googlefonts/varfont/has_HVAR", googlefonts_varfont_has_hvar),
+    (
+        "googlefonts/varfont/slnt_needs_italic",
+        googlefonts_varfont_slnt_needs_italic,
+    ),
+    ("googlefonts/fstype", googlefonts_fstype),
+    ("googlefonts/unitsperem", googlefonts_unitsperem),
+    ("googlefonts/use_typo_metrics", googlefonts_use_typo_metrics),
+    ("googlefonts/no_oblique_bit", googlefonts_no_oblique_bit),
+    ("googlefonts/color_fonts", googlefonts_color_fonts),
+    (
+        "googlefonts/has_ttfautohint_params",
+        googlefonts_has_ttfautohint_params,
+    ),
+    (
+        "googlefonts/parametric_axes_hidden",
+        googlefonts_parametric_axes_hidden,
+    ),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -3833,4 +3871,499 @@ fn universal_field_values(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
 
 fn universal_fontdata_namecheck(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     Ok(vec![])
+}
+
+// ── googlefonts/name/familyname_first_char ─────────────────────────────────
+
+fn googlefonts_name_familyname_first_char(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for value in name_strings(Some(&name), 1) {
+        if value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            issues.push(err(
+                "googlefonts/name/familyname_first_char",
+                format!("Font family name '{value}' begins with a digit!"),
+                "name.nameID.1",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/name/description_max_length ────────────────────────────────
+
+fn googlefonts_name_description_max_length(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    if !name_strings(Some(&name), 10)
+        .iter()
+        .any(|s| s.len() > 200)
+    {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "googlefonts/name/description_max_length",
+        "A few name table entries with ID=10 (NameID.DESCRIPTION) are longer than 200 characters. Please check whether those entries are copyright notices mistakenly stored in the description string entries by a bug in an old FontLab version. If that's the case, then such copyright notices must be removed from these entries.",
+        "name.nameID.10",
+    )])
+}
+
+// ── googlefonts/name/version_format ────────────────────────────────────────
+
+static VALID_VERSION_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"Version\s0*[1-9][0-9]*\.\d+").unwrap());
+
+fn googlefonts_name_version_format(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for value in name_strings(Some(&name), 5) {
+        if VALID_VERSION_RE.is_match(&value) {
+            continue;
+        }
+        issues.push(err(
+            "googlefonts/name/version_format",
+            format!(
+                "The NameID.VERSION_STRING (nameID=5) value must follow the pattern \"Version X.Y\" with X.Y greater than or equal to 1.000.\n\nThe \"Version\" prefix is a recommendation given by the OpenType spec.\n\nCurrent version string is: \"{value}\""
+            ),
+            "name.nameID.5",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/name/line_breaks ───────────────────────────────────────────
+
+fn googlefonts_name_line_breaks(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for rec in &name.records {
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if value.contains('\n') {
+            issues.push(err(
+                "googlefonts/name/line_breaks",
+                format!(
+                    "Name entry {} on platform {} contains a line-break.",
+                    rec.name_id, rec.platform_id
+                ),
+                &format!(
+                    "name.{}/{}/{}/{}",
+                    rec.platform_id, rec.encoding_id, rec.language_id, rec.name_id
+                ),
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/name/rfn ───────────────────────────────────────────────────
+
+static RFN_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"with [Rr]eserved [Ff]ont [Nn]ame (.*?)\.").unwrap());
+
+const OFL_FAQ_TEXT: &str = "This license is copied below, and is also available with a FAQ";
+
+fn googlefonts_name_rfn(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let Some(family) = best_name(&name, 1) else {
+        return Err(CheckError::new("RuntimeError", "No name ID 1"));
+    };
+    let mut issues = Vec::new();
+    for rec in &name.records {
+        let Some(value) = name.decode(rec) else {
+            continue;
+        };
+        if value.contains(OFL_FAQ_TEXT) {
+            continue;
+        }
+        let Some(caps) = RFN_RE.captures(&value) else {
+            continue;
+        };
+        let rfn_string = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if family.contains(rfn_string) {
+            issues.push(err(
+                "googlefonts/name/rfn",
+                format!(
+                    "Name table entry contains \"Reserved Font Name\":\n\t\"{value}\"\n\nThis is bad except in a few specific rare cases."
+                ),
+                "name",
+            ));
+        } else {
+            issues.push(warn(
+                "googlefonts/name/rfn",
+                format!(
+                    "Name table entry contains \"Reserved Font Name\" for a family name ({rfn_string}) that differs from the currently used family name ({family}), which is fine."
+                ),
+                "name",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/name/illegal_particles ─────────────────────────────────────
+
+fn illegal_particle_version_number(word: &str) -> bool {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some('v') | Some('V') => {}
+        _ => return false,
+    }
+    let rest: Vec<char> = chars.collect();
+    if rest.is_empty() {
+        return false;
+    }
+    rest[0].is_ascii_digit()
+        && rest
+            .iter()
+            .all(|c| c.is_ascii_digit() || *c == '.')
+}
+
+fn googlefonts_name_illegal_particles(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for (name_id, label) in [(1u16, "FAMILY_NAME"), (16, "TYPOGRAPHIC_FAMILY_NAME")] {
+        for value in name_strings(Some(&name), name_id) {
+            let words: Vec<&str> = value.split_whitespace().collect();
+            let is_illegal =
+                |w: &&str| *w == "VF" || illegal_particle_version_number(w);
+            let particles: Vec<&str> = words.iter().copied().filter(is_illegal).collect();
+            if particles.is_empty() {
+                continue;
+            }
+            let cleaned: Vec<&str> = words.iter().copied().filter(|w| !is_illegal(w)).collect();
+            issues.push(err(
+                "googlefonts/name/illegal_particles",
+                format!(
+                    "Family name '{value}' (nameID {label}) contains illegal particle(s): {}. Should be '{}'.",
+                    particles.join(", "),
+                    cleaned.join(" ")
+                ),
+                "name",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/separator_glyphs ───────────────────────────────────────────
+
+fn googlefonts_separator_glyphs(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let map = cmap_map(&cmap);
+    let mut issues = Vec::new();
+    for codepoint in [0x2028u32, 0x2029] {
+        if !map.contains_key(&codepoint) {
+            issues.push(warn(
+                "googlefonts/separator_glyphs",
+                format!("Missing separator glyph U+{codepoint:X}"),
+                "cmap",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/varfont/has_HVAR ───────────────────────────────────────────
+
+fn googlefonts_varfont_has_hvar(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") || font.has_table("HVAR") {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "googlefonts/varfont/has_HVAR",
+        "All variable fonts on the Google Fonts collection must have a properly set HVAR table in order to avoid costly text-layout operations on certain platforms.",
+        "HVAR",
+    )])
+}
+
+// ── googlefonts/varfont/slnt_needs_italic ──────────────────────────────────
+
+fn googlefonts_varfont_slnt_needs_italic(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let tags: Vec<&str> = fvar.axes.iter().map(|a| a.tag.as_str()).collect();
+    if !tags.contains(&"slnt") || tags.contains(&"ital") {
+        return Ok(vec![]);
+    }
+    Ok(vec![warn(
+        "googlefonts/varfont/slnt_needs_italic",
+        "This variable font has a 'slnt' (Slant) axis but no 'ital' axis. Google Workspace apps (Docs, Sheets, Slides) do not support the Slant axis for selecting italic styles. Please ensure this font family also includes a separate Italic file so that italic styles are accessible in Workspace applications.",
+        "fvar.axes",
+    )])
+}
+
+// ── googlefonts/fstype ─────────────────────────────────────────────────────
+
+const FSTYPE_RESTRICTIONS: [(u32, &str); 5] = [
+    (0x0002, "* The font must not be modified, embedded or exchanged in any manner without first obtaining permission of the legal owner."),
+    (0x0004, "* The font may be embedded, and temporarily loaded on the remote system, but documents that use it must not be editable."),
+    (0x0008, "* The font may be embedded but must only be installed temporarily on other systems."),
+    (0x0100, "* The font may not be subsetted prior to embedding."),
+    (0x0200, "* Only bitmaps contained in the font may be embedded. No outline data may be embedded."),
+];
+
+fn googlefonts_fstype(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(os2) = font.os2().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let value = u32::from(os2.fs_type);
+    if value == 0 {
+        return Ok(vec![]);
+    }
+    let mut restrictions: Vec<&str> = FSTYPE_RESTRICTIONS
+        .iter()
+        .filter(|(bit, _)| value & bit != 0)
+        .map(|(_, text)| *text)
+        .collect();
+    if value & 0b1111_1100_1111_0001 != 0 {
+        restrictions.push("* There are reserved bits set, which indicates an invalid setting.");
+    }
+    Ok(vec![err(
+        "googlefonts/fstype",
+        format!(
+            "In this font fsType is set to {value} meaning that:\n{}\n\nNo such DRM restrictions can be enabled on the Google Fonts collection, so the fsType field must be set to zero (Installable Embedding) instead.",
+            restrictions.join("\n")
+        ),
+        "OS/2.fsType",
+    )])
+}
+
+// ── googlefonts/unitsperem ─────────────────────────────────────────────────
+
+fn googlefonts_unitsperem(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let head = need(font.head(), "units_per_em")?;
+    let upm = head.units_per_em;
+    if upm > 4000 {
+        return Ok(vec![err(
+            "googlefonts/unitsperem",
+            format!(
+                "Font em size (unitsPerEm) is {upm} which may be too large (causing filesize bloat), unless you are sure that the detail level in this font requires that much precision."
+            ),
+            "head.unitsPerEm",
+        )]);
+    }
+    if upm < 16 {
+        return Ok(vec![err(
+            "googlefonts/unitsperem",
+            format!(
+                "Font em size (unitsPerEm) is {upm}. If possible, please consider using 1000. Good values for unitsPerEm, though, are typically these: [16, 32, 64, 128, 256, 500, 512, 1000, 1024, 2000, 2048]."
+            ),
+            "head.unitsPerEm",
+        )]);
+    }
+    Ok(vec![])
+}
+
+// ── googlefonts/use_typo_metrics ───────────────────────────────────────────
+
+fn googlefonts_use_typo_metrics(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if cjk_font(font) {
+        return Ok(vec![]);
+    }
+    let os2 = font.os2().map_err(check_error)?;
+    let set = os2
+        .map(|o| o.fs_selection & 0x0080 != 0)
+        .unwrap_or(false);
+    if set {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "googlefonts/use_typo_metrics",
+        "OS/2.fsSelection bit 7 (USE_TYPO_METRICS) was NOT set.",
+        "OS/2.fsSelection",
+    )])
+}
+
+// ── googlefonts/no_oblique_bit ─────────────────────────────────────────────
+
+fn googlefonts_no_oblique_bit(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(os2) = font.os2().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    if os2.fs_selection & 0x0200 == 0 {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "googlefonts/no_oblique_bit",
+        "The OS/2 fsSelection OBLIQUE bit (bit 9) is set. Google Fonts does not want this bit enabled. Oblique styles should use the Italic bit instead.",
+        "OS/2.fsSelection",
+    )])
+}
+
+// ── googlefonts/color_fonts ────────────────────────────────────────────────
+
+const NANOEMOJI_ADVICE: &str = "You can do it by using the maximum_color tool provided by the nanoemoji project:\nhttps://github.com/googlefonts/nanoemoji";
+
+fn googlefonts_color_fonts(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let colr_version = font.table_data("COLR").and_then(|d| {
+        if d.len() < 2 {
+            None
+        } else {
+            Some(u16::from_be_bytes([d[0], d[1]]))
+        }
+    });
+    let has_colr = colr_version.is_some();
+    let has_svg = font.has_table("SVG ");
+    let variable = font.has_table("fvar");
+    let mut issues = Vec::new();
+    if let Some(version) = colr_version {
+        if version == 0 && has_svg {
+            issues.push(err(
+                "googlefonts/color_fonts",
+                "Font has a COLR v0 table, which is already widely supported, so the SVG table isn't needed.",
+                "COLR",
+            ));
+        } else if version == 1 && !has_svg && !variable {
+            issues.push(err(
+                "googlefonts/color_fonts",
+                format!(
+                    "Font has COLRv1 but no SVG table; for CORLv1, we require that an SVG table is present to support environments where the former is not supported yet.\n{NANOEMOJI_ADVICE}"
+                ),
+                "COLR",
+            ));
+        }
+    }
+    if has_svg {
+        if variable {
+            issues.push(err(
+                "googlefonts/color_fonts",
+                "This is a variable font and SVG does not support OpenType Variations.\nPlease remove the SVG table from this font.",
+                "SVG ",
+            ));
+        }
+        if !has_colr {
+            issues.push(err(
+                "googlefonts/color_fonts",
+                format!(
+                    "Font only has an SVG table. Please add a COLR table as well.\n{NANOEMOJI_ADVICE}"
+                ),
+                "SVG ",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/has_ttfautohint_params ─────────────────────────────────────
+
+static TTFAUTOHINT_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"ttfautohint \(v(.*)\) ([^;]*)").unwrap());
+
+fn googlefonts_has_ttfautohint_params(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(vec![]);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    let mut passed = false;
+    for value in name_strings(Some(&name), 5) {
+        if let Some(caps) = TTFAUTOHINT_RE.captures(&value) {
+            let params = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if !params.is_empty() {
+                issues.push(info(
+                    "googlefonts/has_ttfautohint_params",
+                    format!("Font has ttfautohint params ({params})"),
+                    "name.nameID.5",
+                ));
+                passed = true;
+            }
+        } else {
+            passed = true;
+        }
+    }
+    if !passed {
+        issues.push(err(
+            "googlefonts/has_ttfautohint_params",
+            "Font is lacking ttfautohint params on its version strings on the name table.",
+            "name.nameID.5",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/parametric_axes_hidden ─────────────────────────────────────
+
+const PARAMETRIC_AXES: [(&str, &str); 9] = [
+    ("XOPQ", "Thick Stroke"),
+    ("XTRA", "Counter Width"),
+    ("XTFI", "X transparent figures"),
+    ("YOPQ", "Thin Stroke"),
+    ("YTAS", "Ascender Height"),
+    ("YTDE", "Descender Depth"),
+    ("YTFI", "Figure Height"),
+    ("YTLC", "Lowercase Height"),
+    ("YTUC", "Uppercase Height"),
+];
+
+fn googlefonts_parametric_axes_hidden(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for axis in &fvar.axes {
+        let Some((_, display_name)) = PARAMETRIC_AXES.iter().find(|(tag, _)| *tag == axis.tag) else {
+            continue;
+        };
+        if axis.flags & 0x0001 == 0 {
+            issues.push(err(
+                "googlefonts/parametric_axes_hidden",
+                format!(
+                    "Parametric axis '{}' ({display_name}) does not have the HIDDEN_AXIS flag set. Parametric axes should be hidden from end users.",
+                    axis.tag
+                ),
+                &format!("fvar.axes.{}", axis.tag),
+            ));
+        }
+    }
+    Ok(issues)
 }
