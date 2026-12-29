@@ -94,6 +94,41 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ),
     ("opentype/caret_slope", opentype_caret_slope),
     ("opentype/xavgcharwidth", opentype_xavgcharwidth),
+    (
+        "opentype/fvar/axis_ranges_correct",
+        opentype_fvar_axis_ranges_correct,
+    ),
+    (
+        "opentype/fvar/regular_coords_correct",
+        opentype_fvar_regular_coords_correct,
+    ),
+    ("opentype/font_version", opentype_font_version),
+    (
+        "opentype/varfont/foundry_defined_tag_name",
+        opentype_varfont_foundry_defined_tag_name,
+    ),
+    (
+        "opentype/varfont/distinct_instance_records",
+        opentype_varfont_distinct_instance_records,
+    ),
+    (
+        "opentype/varfont/valid_nameids",
+        opentype_varfont_valid_nameids,
+    ),
+    (
+        "opentype/varfont/valid_default_instance_nameids",
+        opentype_varfont_valid_default_instance_nameids,
+    ),
+    (
+        "opentype/varfont/STAT_axis_record_for_each_axis",
+        opentype_varfont_stat_axis_record_for_each_axis,
+    ),
+    (
+        "opentype/family_naming_recommendations",
+        opentype_family_naming_recommendations,
+    ),
+    ("opentype/glyf_unused_data", opentype_glyf_unused_data),
+    ("opentype/vendor_id", opentype_vendor_id),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -2835,4 +2870,671 @@ fn opentype_xavgcharwidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             "OS/2.xAvgCharWidth",
         )])
     }
+}
+
+// ── opentype/fvar/* and varfont/* helpers ──────────────────────────────────
+
+fn fvar_fixed(raw: i32) -> f64 {
+    f64::from(raw) / 65536.0
+}
+
+/// `best_name` over the font's name table; `Ok(None)` when absent.
+fn font_name_lookup(font: &Font<'_>, name_id: u16) -> Result<Option<String>, CheckError> {
+    if !font.has_table("name") {
+        return Ok(None);
+    }
+    let Some(name) = font.name().map_err(check_error)? else {
+        return Ok(None);
+    };
+    Ok(best_name(&name, name_id))
+}
+
+fn named_instance_name(font: &Font<'_>, name_id: u16) -> Result<String, CheckError> {
+    Ok(font_name_lookup(font, name_id)?.unwrap_or_else(|| "Unnamed".to_string()))
+}
+
+// ── opentype/fvar/axis_ranges_correct ──────────────────────────────────────
+
+fn opentype_fvar_axis_ranges_correct(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let axis_tags: Vec<String> = fvar.axes.iter().map(|a| a.tag.clone()).collect();
+    let mut issues = Vec::new();
+    for instance in &fvar.instances {
+        let name = named_instance_name(font, instance.name_id)?;
+        for (i, tag) in axis_tags.iter().enumerate() {
+            let Some(&raw) = instance.coordinates_raw.get(i) else {
+                continue;
+            };
+            let coord = fvar_fixed(raw);
+            match tag.as_str() {
+                "wght" if !(1.0..=1000.0).contains(&coord) => issues.push(err(
+                    "opentype/fvar/axis_ranges_correct",
+                    format!(
+                        "Instance {name} has wght coordinate of {}, expected between 1 and 1000",
+                        format_number(coord)
+                    ),
+                    "fvar.instances",
+                )),
+                "wdth" => {
+                    if coord < 1.0 {
+                        issues.push(err(
+                            "opentype/fvar/axis_ranges_correct",
+                            format!(
+                                "Instance {name} has wdth coordinate of {}, expected at least 1",
+                                format_number(coord)
+                            ),
+                            "fvar.instances",
+                        ));
+                    }
+                    if coord > 1000.0 {
+                        issues.push(warn(
+                            "opentype/fvar/axis_ranges_correct",
+                            format!(
+                                "Instance {name} has wdth coordinate of {}, which is valid but unusual",
+                                format_number(coord)
+                            ),
+                            "fvar.instances",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(ital) = fvar.axes.iter().find(|a| a.tag == "ital") {
+        let min = fvar_fixed(ital.min_value_raw);
+        let max = fvar_fixed(ital.max_value_raw);
+        if !(min == 0.0 && max == 1.0) {
+            issues.push(err(
+                "opentype/fvar/axis_ranges_correct",
+                format!(
+                    "The range of values for the \"ital\" axis in this font is {} to {}.\n                    The italic axis range must be 0 to 1, where Roman is 0 and Italic 1.\n                    If you prefer a bigger variation range consider using the \"Slant\" axis instead of \"Italic\".",
+                    format_number(min),
+                    format_number(max)
+                ),
+                "fvar.axes.ital",
+            ));
+        }
+    }
+    if let Some(slnt) = fvar.axes.iter().find(|a| a.tag == "slnt") {
+        let min = fvar_fixed(slnt.min_value_raw);
+        let max = fvar_fixed(slnt.max_value_raw);
+        if !(min < 0.0 && max >= 0.0) {
+            issues.push(warn(
+                "opentype/fvar/axis_ranges_correct",
+                format!(
+                    "The range of values for the \"slnt\" axis in this font only allows positive coordinates (from {} to {}),\n                    indicating that this may be a back slanted design, which is rare. If that's not the case, then\n                    the \"slnt\" axis should be a range of negative values instead.",
+                    format_number(min),
+                    format_number(max)
+                ),
+                "fvar.axes.slnt",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/fvar/regular_coords_correct ───────────────────────────────────
+
+const REGULAR_COORDINATE_EXPECTATIONS: [(&str, f64); 4] = [
+    ("wght", 400.0),
+    ("wdth", 100.0),
+    ("slnt", 0.0),
+    ("ital", 0.0),
+];
+
+fn opentype_fvar_regular_coords_correct(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let axis_tags: Vec<String> = fvar.axes.iter().map(|a| a.tag.clone()).collect();
+    let mut instances: Vec<(String, Vec<(String, f64)>)> = Vec::new();
+    for instance in &fvar.instances {
+        let name = named_instance_name(font, instance.name_id)?;
+        let mut loc = Vec::new();
+        for (i, tag) in axis_tags.iter().enumerate() {
+            if let Some(&raw) = instance.coordinates_raw.get(i) {
+                loc.push((tag.clone(), fvar_fixed(raw)));
+            }
+        }
+        instances.push((name, loc));
+    }
+    let mut regular: Option<Vec<(String, f64)>> = None;
+    for wanted in ["Regular", "Italic", "Regular Italic"] {
+        if let Some((_, loc)) = instances.iter().find(|(name, _)| name == wanted) {
+            regular = Some(loc.clone());
+            break;
+        }
+    }
+    let Some(regular) = regular else {
+        return Ok(vec![err(
+            "opentype/fvar/regular_coords_correct",
+            "\"Regular\" instance not present.",
+            "fvar.instances",
+        )]);
+    };
+    let get = |axis: &str| {
+        regular
+            .iter()
+            .find(|(t, _)| t == axis)
+            .map(|(_, v)| *v)
+    };
+    let mut issues = Vec::new();
+    for (axis, expected) in REGULAR_COORDINATE_EXPECTATIONS {
+        if let Some(actual) = get(axis) {
+            if actual != expected {
+                issues.push(err(
+                    "opentype/fvar/regular_coords_correct",
+                    format!(
+                        "Regular instance has {axis} coordinate of {}, expected {}",
+                        format_number(actual),
+                        format_number(expected)
+                    ),
+                    "fvar.instances",
+                ));
+            }
+        }
+    }
+    if let Some(actual) = get("opsz") {
+        if !(10.0..=16.0).contains(&actual) {
+            issues.push(warn(
+                "opentype/fvar/regular_coords_correct",
+                format!(
+                    "Regular instance has opsz coordinate of {}, expected between 10 and 16",
+                    format_number(actual)
+                ),
+                "fvar.instances",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/font_version ──────────────────────────────────────────────────
+
+fn parse_font_version(v: &str) -> String {
+    let mut result = String::new();
+    let mut periods = 0;
+    for c in v.chars().skip_while(|c| !c.is_ascii_digit()) {
+        if c.is_ascii_digit() {
+            result.push(c);
+        } else if c == '.' {
+            periods += 1;
+            if periods > 1 {
+                break;
+            }
+            result.push(c);
+        } else {
+            break;
+        }
+    }
+    result
+}
+
+fn opentype_font_version(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let head = need(font.head(), "font_revision")?;
+    let head_version = fvar_fixed(head.font_revision_raw);
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let version_string = name.as_ref().and_then(|n| best_name(n, 5));
+    let Some(version_string) = version_string else {
+        return Err(CheckError::new("RuntimeError", "No name ID 5"));
+    };
+    let parsed = parse_font_version(&version_string);
+    if parsed.is_empty() {
+        return Err(CheckError::new(
+            "RuntimeError",
+            "No version string in name table",
+        ));
+    }
+    let name_version: f64 = parsed.parse().map_err(|_| {
+        CheckError::new(
+            "RuntimeError",
+            "Could not parse name ID 5 version as float: invalid float literal",
+        )
+    })?;
+    let warn_tolerance = 1.0 / 65536.0;
+    let fail_tolerance = 1.0 / 2000.0;
+    let diff = (head_version - name_version).abs();
+    let message = format!(
+        "Font version mismatch: head table: {}, name table: {}",
+        format_number(head_version),
+        format_number(name_version)
+    );
+    if diff > fail_tolerance {
+        Ok(vec![err(
+            "opentype/font_version",
+            message,
+            "head.fontRevision/name.nameID.5",
+        )])
+    } else if diff >= warn_tolerance {
+        Ok(vec![warn(
+            "opentype/font_version",
+            message,
+            "head.fontRevision/name.nameID.5",
+        )])
+    } else {
+        Ok(vec![])
+    }
+}
+
+// ── opentype/varfont/foundry_defined_tag_name ──────────────────────────────
+
+const FOUNDRY_REGISTERED_AXIS_TAGS: [&str; 5] = ["ital", "opsz", "slnt", "wdth", "wght"];
+
+fn opentype_varfont_foundry_defined_tag_name(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut issues = Vec::new();
+    for axis in &fvar.axes {
+        let tag = axis.tag.clone();
+        if FOUNDRY_REGISTERED_AXIS_TAGS.contains(&tag.as_str()) {
+            continue;
+        }
+        let lower = tag.to_lowercase();
+        let loc = format!("fvar.axes.{tag}");
+        if FOUNDRY_REGISTERED_AXIS_TAGS.contains(&lower.as_str()) {
+            issues.push(warn(
+                "opentype/varfont/foundry_defined_tag_name",
+                format!(
+                    "Foundry-defined axis tag {tag} is similar to a registered tag name {lower}, consider renaming. If this tag was meant to be a registered tag, please use all lowercase letters in the tag name."
+                ),
+                &loc,
+            ));
+        }
+        let first_ok = tag
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase());
+        if !first_ok {
+            issues.push(err(
+                "opentype/varfont/foundry_defined_tag_name",
+                format!(
+                    "Foundry-defined axis tag {tag} must begin with an uppercase letter"
+                ),
+                &loc,
+            ));
+        } else if !tag
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            issues.push(err(
+                "opentype/varfont/foundry_defined_tag_name",
+                format!(
+                    "Foundry-defined axis tag {tag} must begin with an uppercase letter and contain only uppercase letters or digits."
+                ),
+                &loc,
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/varfont/distinct_instance_records ─────────────────────────────
+
+fn format_coords_debug(raw: &[i32]) -> String {
+    let vals: Vec<String> = raw
+        .iter()
+        .map(|&v| format!("{:?}", f64::from(v) / 65536.0))
+        .collect();
+    format!("[{}]", vals.join(", "))
+}
+
+fn opentype_varfont_distinct_instance_records(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut seen: HashSet<(Vec<i32>, u16, Option<u16>)> = HashSet::new();
+    let mut issues = Vec::new();
+    for instance in &fvar.instances {
+        let key = (
+            instance.coordinates_raw.clone(),
+            instance.name_id,
+            instance.postscript_name_id,
+        );
+        if !seen.insert(key) {
+            let subfamily = font_name_lookup(font, instance.name_id)?
+                .unwrap_or_else(|| format!("ID {}", instance.name_id));
+            let coords = format_coords_debug(&instance.coordinates_raw);
+            issues.push(warn(
+                "opentype/varfont/distinct_instance_records",
+                format!("Instance {subfamily} with coordinates {coords} is duplicated"),
+                "fvar.instances",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/varfont/valid_nameids ─────────────────────────────────────────
+
+fn opentype_varfont_valid_nameids(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let name_ids: Vec<u16> = name
+        .as_ref()
+        .map(|n| n.records.iter().map(|r| r.name_id).collect())
+        .unwrap_or_default();
+    let first_name = |id: u16| -> String {
+        name.as_ref()
+            .and_then(|n| best_name(n, id))
+            .unwrap_or_default()
+    };
+    let valid_nameid = |value: u16| (256..32768).contains(&value);
+    let mut issues = Vec::new();
+    for axis in &fvar.axes {
+        let id = axis.name_id;
+        if !name_ids.contains(&id) {
+            issues.push(err(
+                "opentype/varfont/valid_nameids",
+                format!("Axis name ID {id} is missing in the name table."),
+                "fvar.axes",
+            ));
+        }
+        if !valid_nameid(id) {
+            issues.push(err(
+                "opentype/varfont/valid_nameids",
+                format!(
+                    "Axis name ID {id} ({}) is out of range. It must be greater than 255 and less than 32768.",
+                    first_name(id)
+                ),
+                "fvar.axes",
+            ));
+        }
+    }
+    for instance in &fvar.instances {
+        let subfamily = instance.name_id;
+        if !name_ids.contains(&subfamily) {
+            issues.push(err(
+                "opentype/varfont/valid_nameids",
+                format!("Instance subfamily name ID {subfamily} is missing in the name table."),
+                "fvar.instances",
+            ));
+        }
+        if let Some(ps) = instance.postscript_name_id {
+            if !name_ids.contains(&ps) {
+                issues.push(err(
+                    "opentype/varfont/valid_nameids",
+                    format!("Instance PostScript name ID {ps} is missing in the name table."),
+                    "fvar.instances",
+                ));
+            }
+            if ps != 6 && !valid_nameid(ps) {
+                issues.push(err(
+                    "opentype/varfont/valid_nameids",
+                    format!(
+                        "PostScript name ID {ps} ({}) is out of range. It must be greater than 255 and less than 32768, or 6 or 0xFFFF.",
+                        first_name(ps)
+                    ),
+                    "fvar.instances",
+                ));
+            }
+        }
+        if !(subfamily == 2 || subfamily == 17 || valid_nameid(subfamily)) {
+            issues.push(err(
+                "opentype/varfont/valid_nameids",
+                format!(
+                    "Instance subfamily name ID {subfamily} ({}) is out of range. It must be greater than 255 and less than 32768.",
+                    first_name(subfamily)
+                ),
+                "fvar.instances",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/varfont/valid_default_instance_nameids ────────────────────────
+
+fn opentype_varfont_valid_default_instance_nameids(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let first_name = |id: u16| -> String {
+        name.as_ref()
+            .and_then(|n| best_name(n, id))
+            .unwrap_or_default()
+    };
+    let name2 = first_name(2);
+    let name6 = first_name(6);
+    let name17 = first_name(17);
+    let subfamily_name = if !name17.is_empty() {
+        name17.clone()
+    } else {
+        name2.clone()
+    };
+    let has_ps = fvar
+        .instances
+        .iter()
+        .any(|ni| ni.postscript_name_id.is_some());
+    let mut issues = Vec::new();
+    let mut default_found = false;
+    for (index, instance) in fvar.instances.iter().enumerate() {
+        let is_default = fvar.axes.iter().enumerate().all(|(i, axis)| {
+            instance.coordinates_raw.get(i).copied() == Some(axis.default_value_raw)
+        });
+        if !is_default {
+            continue;
+        }
+        default_found = true;
+        let sub = name
+            .as_ref()
+            .and_then(|n| best_name(n, instance.name_id))
+            .unwrap_or_else(|| format!("instance {}", index + 1));
+        let ps_name = instance
+            .postscript_name_id
+            .and_then(|id| name.as_ref().and_then(|n| best_name(n, id)))
+            .unwrap_or_else(|| "None".to_string());
+        if !name17.is_empty() && sub != subfamily_name {
+            issues.push(err(
+                "opentype/varfont/valid_default_instance_nameids",
+                format!(
+                    "{sub} instance has the same coordinates as the default instance; its subfamily name should be {subfamily_name}.\n\nNote: It is alternatively possible that Name ID 17 is incorrect, and should be set to the default instance subfamily name, {subfamily_name}, rather than '{name17}'. If the default instance is {sub}, NameID 17 is probably the problem."
+                ),
+                "fvar.instances",
+            ));
+        } else if name17.is_empty() && sub != subfamily_name {
+            issues.push(err(
+                "opentype/varfont/valid_default_instance_nameids",
+                format!(
+                    "{sub} instance has the same coordinates as the default instance; its subfamily name should be {subfamily_name}.\n\nNote: If the default instance really is meant to be called {sub}, the problem may be that the font lacks NameID 17, which should probably be present and set to {sub}."
+                ),
+                "fvar.instances",
+            ));
+        }
+        if has_ps && ps_name != name6 {
+            issues.push(err(
+                "opentype/varfont/valid_default_instance_nameids",
+                format!(
+                    "{sub} instance has the same coordinates as the default instance; its postscript name should be {name6} instead of {ps_name}."
+                ),
+                "fvar.instances",
+            ));
+        }
+    }
+    if !default_found {
+        issues.push(err(
+            "opentype/varfont/valid_default_instance_nameids",
+            "The font does not have a default instance.",
+            "fvar.instances",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── opentype/varfont/STAT_axis_record_for_each_axis ────────────────────────
+
+fn opentype_varfont_stat_axis_record_for_each_axis(
+    font: &Font<'_>,
+) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("fvar") {
+        return Ok(vec![]);
+    }
+    let Some(fvar) = font.fvar().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let stat = match font.stat() {
+        Ok(Some(stat)) => stat,
+        _ => return Ok(vec![]),
+    };
+    let stat_tags: Vec<String> = stat.design_axes.iter().map(|a| a.tag.clone()).collect();
+    let missing: Vec<String> = fvar
+        .axes
+        .iter()
+        .filter(|a| !stat_tags.contains(&a.tag))
+        .map(|a| a.tag.clone())
+        .collect();
+    if missing.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets: Vec<String> = missing.iter().map(|t| format!("* {t}")).collect();
+    Ok(vec![err(
+        "opentype/varfont/STAT_axis_record_for_each_axis",
+        format!(
+            "STAT table is missing Axis Records for the following axes:\n\n{}",
+            bullets.join("\n")
+        ),
+        "STAT.designAxes",
+    )])
+}
+
+// ── opentype/family_naming_recommendations ─────────────────────────────────
+
+fn opentype_family_naming_recommendations(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let Some(name) = name else {
+        return Ok(vec![]);
+    };
+    const LIMITS: [(u16, usize, &str); 6] = [
+        (4, 63, "FULL_NAME"),
+        (6, 63, "POSTSCRIPT_NAME"),
+        (1, 31, "FAMILY_NAME"),
+        (2, 31, "SUBFAMILY_NAME"),
+        (16, 31, "TYPOGRAPHIC_FAMILY_NAME"),
+        (17, 31, "TYPOGRAPHIC_SUBFAMILY_NAME"),
+    ];
+    let mut issues = Vec::new();
+    for (id, max, label) in LIMITS {
+        for rec in &name.records {
+            if rec.name_id != id {
+                continue;
+            }
+            let Some(value) = name.decode(rec) else {
+                continue;
+            };
+            if value.len() > max {
+                issues.push(info(
+                    "opentype/family_naming_recommendations",
+                    format!("{label} (\"{value}\") is too long ({} > {max})", value.len()),
+                    &format!("name.nameID.{id}"),
+                ));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+// ── opentype/glyf_unused_data ──────────────────────────────────────────────
+
+fn raw_loca_offset(data: &[u8], index: usize, long_format: bool) -> Option<u64> {
+    if long_format {
+        let at = index.checked_mul(4)?;
+        let b = data.get(at..at + 4)?;
+        Some(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+    } else {
+        let at = index.checked_mul(2)?;
+        let b = data.get(at..at + 2)?;
+        Some(u64::from(u16::from_be_bytes([b[0], b[1]])) * 2)
+    }
+}
+
+fn opentype_glyf_unused_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(glyf) = font.table_data("glyf") else {
+        return Ok(vec![]);
+    };
+    if !font.has_table("loca") {
+        return Err(CheckError::new("RuntimeError", "No loca table"));
+    }
+    let head = need(font.head(), "index_to_loc_format")?;
+    let data = font.table_data("loca").unwrap_or_default();
+    let long_format = head.index_to_loc_format != 0;
+    let entry_size = if long_format { 4 } else { 2 };
+    let entries = data.len() / entry_size;
+    let last_index = if entries == 0 {
+        None
+    } else {
+        raw_loca_offset(data, entries - 1, long_format)
+    };
+    let Some(last_index) = last_index else {
+        return Err(CheckError::new("RuntimeError", "Invalid loca table"));
+    };
+    let glyf_len = glyf.len() as u64;
+    if glyf_len > last_index {
+        Ok(vec![err(
+            "opentype/glyf_unused_data",
+            "Unused data at the end of the glyf table",
+            "glyf",
+        )])
+    } else if glyf_len < last_index {
+        Ok(vec![err(
+            "opentype/glyf_unused_data",
+            "Missing data at the end of the glyf table",
+            "glyf",
+        )])
+    } else {
+        Ok(vec![])
+    }
+}
+
+// ── opentype/vendor_id ─────────────────────────────────────────────────────
+
+/// Config-gated in Fontspector (`vendor_id` in fontspector.toml); the audit
+/// has no per-project configuration, so it skips.
+fn opentype_vendor_id(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
 }
