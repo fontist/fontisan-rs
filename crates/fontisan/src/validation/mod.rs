@@ -51,6 +51,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ),
     ("web.yml", include_str!("profiles/web.yml")),
     ("default.yml", include_str!("profiles/default.yml")),
+    ("strict.yml", include_str!("profiles/strict.yml")),
 ];
 
 /// Why a profile could not be resolved.
