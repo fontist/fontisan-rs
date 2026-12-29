@@ -149,11 +149,21 @@ pub fn generate(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
     } else {
         None
     };
+    let cff2_outlines = if !has_cff && has_cff2 {
+        match font.outlines() {
+            Ok(Some(o)) if o.kind == OutlineKind::Cff2 => Some(o),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut glyphs: Vec<String> = Vec::new();
     for (gid, cps) in gid_to_cps.iter_mut().enumerate() {
         let contours = if has_cff {
             cff_contours(gid, &cff)
+        } else if has_cff2 {
+            cff2_glyph(gid, cff2_outlines.as_ref())
         } else {
             glyf_glyph(gid, glyf_slices.as_deref(), 0)
         };
@@ -295,6 +305,35 @@ fn component_matrix(c: &Component) -> (f64, f64, f64, f64, f64, f64) {
         (s, 0.0, 0.0, s, arg1, arg2)
     } else {
         (1.0, 0.0, 0.0, 1.0, arg1, arg2)
+    }
+}
+
+/// CFF2 contours through `OutlineExtractor#extract_cff2_outline`: the
+/// interpreter's rounded contours, with any failure or empty path yielding
+/// a skipped glyph.
+fn cff2_glyph(gid: usize, outlines: Option<&crate::sfnt::Outlines<'_>>) -> Extracted {
+    let Some(o) = outlines else { return Err(()) };
+    match o.decode_points(gid) {
+        Err(_) => Err(()),
+        Ok(None) => Ok(None),
+        Ok(Some(glyph)) => {
+            let contours: Vec<Contour> = glyph
+                .contours
+                .iter()
+                .map(|c| {
+                    c.points
+                        .iter()
+                        .map(|p| (i64::from(p.x), i64::from(p.y), p.on_curve))
+                        .collect::<Contour>()
+                })
+                .filter(|c| !c.is_empty())
+                .collect();
+            if contours.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(contours))
+            }
+        }
     }
 }
 

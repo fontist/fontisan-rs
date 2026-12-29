@@ -320,11 +320,6 @@ pub fn convert(
     // A variable font with neither gvar nor CFF2 is `:static` to Ruby's
     // `FormatDetector#variation_type`: every table passes through untouched.
     let tables = if is_variable && (has(&tables, b"gvar") || has(&tables, b"CFF2")) {
-        if has(&tables, b"CFF2") {
-            return Err(ConvertError::transform(
-                "Static instancing needs TrueType outlines with gvar (CFF2 variable fonts are not supported yet)",
-            ));
-        }
         crate::instance::instance_tables(&tables, &[])
             .map_err(|e| ConvertError::transform(e.message))?
     } else {
@@ -333,7 +328,7 @@ pub fn convert(
 
     match target {
         // After the variable-font gate: svg renders the static (default)
-        // instance, and a CFF2 variable font raised above like Ruby's.
+        // instance.
         Target::Svg => svg::generate(&write_font(&tables, sfnt_version)),
         Target::Type1 => {
             if has(&tables, b"glyf") {

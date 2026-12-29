@@ -128,17 +128,13 @@ fn matches_the_ruby_goldens() {
 }
 
 #[test]
-fn cff2_variable_fonts_raise_the_instancing_error() {
+fn cff2_variable_fonts_convert_static_outlines() {
     let Some(font) = corpus_font("SourceSans3VF-Upright.otf") else {
         return;
     };
-    let (status, message) = engine_svg_raw(&font);
-    assert_eq!(status, fontisan::ffi::FontisanStatus::ConvertFailed as i32);
-    assert!(
-        message.ends_with(
-            "Static instancing needs TrueType outlines with gvar \
-             (CFF2 variable fonts are not supported yet)"
-        ),
-        "{message}"
-    );
+    let (status, svg) = engine_svg_raw(&font);
+    assert_eq!(status, fontisan::ffi::FontisanStatus::Ok as i32, "{svg}");
+    assert!(svg.starts_with("<?xml"), "{svg}");
+    assert!(svg.contains("<glyph glyph-name=\".notdef\" d=\"M "));
+    assert!(svg.matches("<glyph ").count() > 2000);
 }
