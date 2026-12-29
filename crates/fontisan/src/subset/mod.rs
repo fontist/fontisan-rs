@@ -117,14 +117,16 @@ impl Mapping {
 }
 
 /// `Subset::Builder.new(font, glyph_ids, Options.new(profile:)).build` over the
-/// font file bytes (face 0; woff and woff2 are decoded first).
+/// font file bytes (face 0; woff and woff2 are decoded first). The web profile
+/// is layout-aware by default (GSUB/GPOS/GDEF rewritten, post v3, name IDs
+/// 0-6); use [`subset_with_layout`] with `false` for the legacy pass-through.
 pub fn subset(input: &[u8], glyph_ids: &[u32], profile: &str) -> Result<Vec<u8>, SubsetError> {
-    subset_with_layout(input, glyph_ids, profile, false)
+    subset_with_layout(input, glyph_ids, profile, true)
 }
 
-/// Subset with the opt-in layout-aware path: GSUB/GPOS/GDEF are rewritten for
-/// the retained glyphs (with GSUB glyph closure), and the web profile drops
-/// glyph names (`post` v3) and prunes `name` to IDs 0-6.
+/// Subset with an explicit layout-aware switch: when true, GSUB/GPOS/GDEF are
+/// rewritten for the retained glyphs (with GSUB glyph closure), and the web
+/// profile drops glyph names (`post` v3) and prunes `name` to IDs 0-6.
 pub fn subset_with_layout(
     input: &[u8],
     glyph_ids: &[u32],

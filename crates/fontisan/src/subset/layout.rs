@@ -570,6 +570,163 @@ fn build_feature_list(kept: &[([u8; 4], Vec<u16>)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn subset_condition_set(data: &[u8], abs: usize) -> Option<Vec<u8>> {
+    let count = usize::from(u16be(data, abs)?);
+    let mut conds: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = u32be(data, abs + 2 + i * 4)? as usize;
+        let cabs = abs.checked_add(off)?;
+        // ConditionTable formats 1 and 2 are both 8 bytes.
+        conds.push(data.get(cabs..cabs + 8)?.to_vec());
+    }
+    let header = 2 + count * 4;
+    let mut pos = header;
+    let mut offs = Vec::with_capacity(count);
+    for c in &conds {
+        offs.push(u32::try_from(pos).ok()?);
+        pos += c.len();
+    }
+    let mut out = Vec::new();
+    p16(&mut out, u16::try_from(count).ok()?);
+    for o in offs {
+        p32(&mut out, o);
+    }
+    for c in conds {
+        out.extend_from_slice(&c);
+    }
+    Some(out)
+}
+
+fn subset_alternate_feature(
+    data: &[u8],
+    abs: usize,
+    lookup_map: &BTreeMap<u16, u16>,
+) -> Option<Vec<u8>> {
+    let lookup_count = usize::from(u16be(data, abs + 2)?);
+    let mut lookups = Vec::new();
+    for i in 0..lookup_count {
+        let old = u16be(data, abs + 4 + i * 2)?;
+        if let Some(new) = lookup_map.get(&old) {
+            lookups.push(*new);
+        }
+    }
+    if lookups.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    p16(&mut out, 0);
+    p16(&mut out, u16::try_from(lookups.len()).ok()?);
+    for l in lookups {
+        p16(&mut out, l);
+    }
+    Some(out)
+}
+
+fn subset_feature_table_substitution(
+    data: &[u8],
+    abs: usize,
+    feat_map: &BTreeMap<u16, u16>,
+    lookup_map: &BTreeMap<u16, u16>,
+) -> Option<Vec<u8>> {
+    let count = usize::from(u16be(data, abs + 4)?);
+    let mut recs: Vec<(u16, Vec<u8>)> = Vec::new();
+    for i in 0..count {
+        let rec = abs + 6 + i * 6;
+        let old_fi = u16be(data, rec)?;
+        let Some(new_fi) = feat_map.get(&old_fi).copied() else {
+            continue;
+        };
+        let feat_off = u32be(data, rec + 2)? as usize;
+        let feat_abs = abs.checked_add(feat_off)?;
+        let Some(bytes) = subset_alternate_feature(data, feat_abs, lookup_map) else {
+            continue;
+        };
+        recs.push((new_fi, bytes));
+    }
+    if recs.is_empty() {
+        return None;
+    }
+    let header = 6 + recs.len() * 6;
+    let mut pos = header;
+    let mut offs = Vec::with_capacity(recs.len());
+    for (_, b) in &recs {
+        offs.push(u32::try_from(pos).ok()?);
+        pos += b.len();
+    }
+    let mut out = Vec::new();
+    p16(&mut out, 1);
+    p16(&mut out, 0);
+    p16(&mut out, u16::try_from(recs.len()).ok()?);
+    for (i, (fi, _)) in recs.iter().enumerate() {
+        p16(&mut out, *fi);
+        p32(&mut out, offs[i]);
+    }
+    for (_, b) in recs {
+        out.extend_from_slice(&b);
+    }
+    Some(out)
+}
+
+fn subset_feature_variations(
+    data: &[u8],
+    fv_off: usize,
+    feat_map: &BTreeMap<u16, u16>,
+    lookup_map: &BTreeMap<u16, u16>,
+) -> Option<Vec<u8>> {
+    let count = u32be(data, fv_off + 4)? as usize;
+    let mut records: Vec<(Option<Vec<u8>>, Vec<u8>)> = Vec::new();
+    for i in 0..count {
+        let rec = fv_off.checked_add(8 + i * 8)?;
+        let cond_off = u32be(data, rec)? as usize;
+        let fts_off = u32be(data, rec + 4)? as usize;
+        let Some(fts) = subset_feature_table_substitution(
+            data,
+            fv_off.checked_add(fts_off)?,
+            feat_map,
+            lookup_map,
+        ) else {
+            continue;
+        };
+        let cond = if cond_off != 0 {
+            Some(subset_condition_set(data, fv_off.checked_add(cond_off)?)?)
+        } else {
+            None
+        };
+        records.push((cond, fts));
+    }
+    if records.is_empty() {
+        return None;
+    }
+    let header = 8 + records.len() * 8;
+    let mut pos = header;
+    let mut entries = Vec::with_capacity(records.len());
+    let mut bodies = Vec::new();
+    for (cond, fts) in &records {
+        let coff = if let Some(c) = cond {
+            let at = u32::try_from(pos).ok()?;
+            bodies.extend_from_slice(c);
+            pos += c.len();
+            at
+        } else {
+            0
+        };
+        let foff = u32::try_from(pos).ok()?;
+        bodies.extend_from_slice(fts);
+        pos += fts.len();
+        entries.push((coff, foff));
+    }
+    let mut out = Vec::new();
+    p16(&mut out, 1);
+    p16(&mut out, 0);
+    p32(&mut out, u32::try_from(entries.len()).ok()?);
+    for (c, f) in entries {
+        p32(&mut out, c);
+        p32(&mut out, f);
+    }
+    out.extend_from_slice(&bodies);
+    Some(out)
+}
+
 fn subset_layout(data: &[u8], mapping: &Mapping, is_gpos: bool) -> Option<Vec<u8>> {
     if data.len() < 10 {
         return None;
@@ -579,6 +736,11 @@ fn subset_layout(data: &[u8], mapping: &Mapping, is_gpos: bool) -> Option<Vec<u8
     let script_off = usize::from(u16be(data, 4)?);
     let feature_off = usize::from(u16be(data, 6)?);
     let lookup_off = usize::from(u16be(data, 8)?);
+    let feature_var_off = if minor >= 1 {
+        u32be(data, 10).map(|v| v as usize).unwrap_or(0)
+    } else {
+        0
+    };
     let features = read_feature_records(data, feature_off)?;
     let referenced = collect_script_features(data, script_off)?;
     let mut roots: BTreeSet<u16> = BTreeSet::new();
@@ -675,10 +837,16 @@ fn subset_layout(data: &[u8], mapping: &Mapping, is_gpos: bool) -> Option<Vec<u8
     }
     let script_list = rebuild_scripts(data, script_off, &feat_map)?;
     let feature_list = build_feature_list(&kept_feats)?;
+    let fv_bytes = if minor >= 1 && feature_var_off != 0 {
+        subset_feature_variations(data, feature_var_off, &feat_map, &lookup_map)
+    } else {
+        None
+    };
     let header_len = if minor >= 1 { 14 } else { 10 };
     let script_pos = header_len;
     let feature_pos = script_pos + script_list.len();
     let lookup_pos = feature_pos + feature_list.len();
+    let fv_pos = lookup_pos + lookup_list.len();
     let mut out = Vec::new();
     p16(&mut out, major);
     p16(&mut out, minor);
@@ -686,11 +854,19 @@ fn subset_layout(data: &[u8], mapping: &Mapping, is_gpos: bool) -> Option<Vec<u8
     p16(&mut out, u16::try_from(feature_pos).ok()?);
     p16(&mut out, u16::try_from(lookup_pos).ok()?);
     if minor >= 1 {
-        p32(&mut out, 0);
+        let off = if fv_bytes.is_some() {
+            u32::try_from(fv_pos).ok()?
+        } else {
+            0
+        };
+        p32(&mut out, off);
     }
     out.extend(script_list);
     out.extend(feature_list);
     out.extend(lookup_list);
+    if let Some(fv) = fv_bytes {
+        out.extend_from_slice(&fv);
+    }
     Some(out)
 }
 
@@ -1764,6 +1940,10 @@ fn value_size(format: u16) -> usize {
     (format & 0x00FF).count_ones() as usize * 2
 }
 
+fn is_variation_index(data: &[u8], abs: usize) -> bool {
+    u16be(data, abs + 4) == Some(0x8000)
+}
+
 fn read_device(data: &[u8], abs: usize) -> Option<Vec<u8>> {
     let start = usize::from(u16be(data, abs)?);
     let end = usize::from(u16be(data, abs + 2)?);
@@ -1821,12 +2001,18 @@ impl<'a> DeviceWriter<'a> {
                     out.extend_from_slice(&[0, 0]);
                 } else {
                     let abs = self.src_sub.checked_add(usize::from(v))?;
-                    let bytes = read_device(self.data, abs)?;
-                    let idx = self.tables.len();
-                    self.tables.push(bytes);
-                    let pos = out.len();
-                    out.extend_from_slice(&[0, 0]);
-                    self.refs.push((pos, idx));
+                    if is_variation_index(self.data, abs) {
+                        // No variation tables survive the web profile; drop the
+                        // VariationIndex offset rather than leaving a dangling reference.
+                        out.extend_from_slice(&[0, 0]);
+                    } else {
+                        let bytes = read_device(self.data, abs)?;
+                        let idx = self.tables.len();
+                        self.tables.push(bytes);
+                        let pos = out.len();
+                        out.extend_from_slice(&[0, 0]);
+                        self.refs.push((pos, idx));
+                    }
                 }
             }
         }
@@ -1859,10 +2045,14 @@ fn copy_anchor(data: &[u8], abs: usize) -> Option<Vec<u8>> {
             for field in [6usize, 8usize] {
                 let off = usize::from(u16be(data, abs + field)?);
                 if off != 0 {
-                    let bytes = read_device(data, abs + off)?;
-                    let new_off = u16::try_from(out.len()).ok()?;
-                    out[field..field + 2].copy_from_slice(&new_off.to_be_bytes());
-                    out.extend_from_slice(&bytes);
+                    if is_variation_index(data, abs + off) {
+                        out[field..field + 2].fill(0);
+                    } else {
+                        let bytes = read_device(data, abs + off)?;
+                        let new_off = u16::try_from(out.len()).ok()?;
+                        out[field..field + 2].copy_from_slice(&new_off.to_be_bytes());
+                        out.extend_from_slice(&bytes);
+                    }
                 }
             }
             Some(out)
@@ -2600,10 +2790,15 @@ fn subset_lig_caret_list(data: &[u8], off: usize, mapping: &Mapping) -> Option<V
                     let mut b = data.get(cv..cv + 6)?.to_vec();
                     let dv_off = usize::from(u16be(data, cv + 4)?);
                     if dv_off != 0 {
-                        let bytes = read_device(data, cv.checked_add(dv_off)?)?;
-                        let new_off = u16::try_from(b.len()).ok()?;
-                        b[4..6].copy_from_slice(&new_off.to_be_bytes());
-                        b.extend_from_slice(&bytes);
+                        let abs_dev = cv.checked_add(dv_off)?;
+                        if is_variation_index(data, abs_dev) {
+                            b[4..6].fill(0);
+                        } else {
+                            let bytes = read_device(data, abs_dev)?;
+                            let new_off = u16::try_from(b.len()).ok()?;
+                            b[4..6].copy_from_slice(&new_off.to_be_bytes());
+                            b.extend_from_slice(&bytes);
+                        }
                     }
                     b
                 }
@@ -2717,16 +2912,10 @@ pub(crate) fn subset_gdef(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     } else {
         None
     };
-    let item_store = if version >= 0x0001_0003 {
-        let item_off = u32be(data, 14)? as usize;
-        if item_off != 0 {
-            Some(data.get(item_off..)?.to_vec())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // The layout subsetter is only used by the web profile, which drops the
+    // variation tables; retain no ItemVariationStore (its VariationIndex
+    // references are dropped above).
+    let item_store: Option<Vec<u8>> = None;
     let attach_list = if attach_list_off != 0 {
         subset_attach_list(data, attach_list_off, mapping)
     } else {
@@ -4053,7 +4242,7 @@ mod tests {
     }
 
     #[test]
-    fn single_pos_rebases_variation_index_device_offsets() {
+    fn single_pos_drops_variation_index_device_offsets() {
         let varidx = [0x00, 0x00, 0x00, 0x03, 0x80, 0x00];
         let mut sub = Vec::new();
         p16(&mut sub, 1);
@@ -4074,13 +4263,13 @@ mod tests {
         assert_eq!(u16be(&out, s), Some(1));
         assert_eq!(u16be(&out, s + 4), Some(0x44));
         assert_eq!(u16be(&out, s + 6), Some(10));
-        let dev_off = usize::from(u16be(&out, s + 8).unwrap());
-        assert_eq!(&out[s + dev_off..s + dev_off + 6], &varidx);
-        assert_eq!(read_device(&out, s + dev_off).unwrap().as_slice(), &varidx);
+        assert_eq!(u16be(&out, s + 8), Some(0));
+        // header 6 + value record 4 + coverage 6, no device table kept.
+        assert_eq!(out.len() - s, 16);
     }
 
     #[test]
-    fn gdef_preserves_classes_mark_sets_and_item_var_store() {
+    fn gdef_drops_item_var_store_when_no_variations() {
         let map: BTreeMap<u16, u16> = [(1, 1), (2, 2)].into_iter().collect();
         let class_bytes = write_class_def(&map);
         let mut gdef = Vec::new();
@@ -4100,12 +4289,12 @@ mod tests {
             old_ids: vec![0, 1, 5],
         };
         let out = subset_gdef(&gdef, &mapping).expect("subset");
-        assert_eq!(u32be(&out, 0), Some(0x0001_0003));
+        assert_eq!(u32be(&out, 0), Some(0x0001_0000));
         let class_out = usize::from(u16be(&out, 4).unwrap());
         let got = read_class_def(&out, class_out).unwrap();
         assert_eq!(got, [(1u16, 1u16)].into_iter().collect());
-        let item_out = u32be(&out, 14).unwrap() as usize;
-        assert_eq!(&out[item_out..], &item);
+        assert_eq!(out.len(), 22);
+        assert!(!out.windows(8).any(|w| w == item));
     }
 
     #[test]
@@ -4146,6 +4335,89 @@ mod tests {
         assert_eq!(&out[12..12 + attach.len()], &attach[..]);
         assert_eq!(&out[12 + attach.len()..], &lig[..]);
     }
+
+    #[test]
+    fn feature_variations_are_kept_and_remapped() {
+        let base = build_layout(
+            b"ccmp",
+            &[wrap_lookup(1, &single_subst(&[1, 2, 3], &[4, 5, 6]))],
+        );
+        let script_off = usize::from(u16be(&base, 4).unwrap());
+        let feature_off = usize::from(u16be(&base, 6).unwrap());
+        let lookup_off = usize::from(u16be(&base, 8).unwrap());
+        let body = base[10..].to_vec();
+        let fv_off = 14 + body.len();
+        let cond = {
+            let mut c = Vec::new();
+            p16(&mut c, 1);
+            p32(&mut c, 6);
+            p16(&mut c, 1); // format 1
+            p16(&mut c, 0); // axis index
+            p16(&mut c, 0xC000);
+            p16(&mut c, 0x4000);
+            c
+        };
+        let fts = {
+            let mut f = Vec::new();
+            p16(&mut f, 1);
+            p16(&mut f, 0);
+            p16(&mut f, 1);
+            p16(&mut f, 0);
+            p32(&mut f, 12);
+            p16(&mut f, 0);
+            p16(&mut f, 1);
+            p16(&mut f, 0);
+            f
+        };
+        let cond_off = 16u32;
+        let fts_off = cond_off + cond.len() as u32;
+        let mut fv = Vec::new();
+        p16(&mut fv, 1);
+        p16(&mut fv, 0);
+        p32(&mut fv, 1);
+        p32(&mut fv, cond_off);
+        p32(&mut fv, fts_off);
+        fv.extend_from_slice(&cond);
+        fv.extend_from_slice(&fts);
+        let mut gsub = Vec::new();
+        p16(&mut gsub, 1);
+        p16(&mut gsub, 1);
+        p16(&mut gsub, (script_off + 4) as u16);
+        p16(&mut gsub, (feature_off + 4) as u16);
+        p16(&mut gsub, (lookup_off + 4) as u16);
+        p32(&mut gsub, fv_off as u32);
+        gsub.extend_from_slice(&body);
+        gsub.extend_from_slice(&fv);
+
+        let mapping = Mapping {
+            old_ids: vec![0, 1, 4],
+        };
+        let out = subset_gsub(&gsub, &mapping).expect("subset");
+        assert_eq!(u16be(&out, 2), Some(1));
+        let off = u32be(&out, 10).unwrap() as usize;
+        assert_ne!(off, 0);
+        assert_eq!(u32be(&out, off + 4), Some(1));
+        let cond_out = u32be(&out, off + 8).unwrap() as usize;
+        assert_ne!(cond_out, 0);
+        let cond_abs = off + cond_out;
+        assert_eq!(u16be(&out, cond_abs), Some(1));
+        let fts_out = u32be(&out, off + 12).unwrap() as usize;
+        let fts_abs = off + fts_out;
+        assert_eq!(u16be(&out, fts_abs + 4), Some(1));
+        assert_eq!(u16be(&out, fts_abs + 6), Some(0)); // remapped feature index
+        let alt = fts_abs + u32be(&out, fts_abs + 8).unwrap() as usize;
+        assert_eq!(u16be(&out, alt), Some(0));
+        assert_eq!(u16be(&out, alt + 2), Some(1));
+        assert_eq!(u16be(&out, alt + 4), Some(0)); // remapped lookup index
+
+        let dropped = Mapping {
+            old_ids: vec![0, 1],
+        };
+        let out = subset_gsub(&gsub, &dropped).expect("subset");
+        assert_eq!(u16be(&out, 2), Some(1));
+        assert_eq!(u32be(&out, 10), Some(0));
+    }
+
     #[test]
     fn post_v3_and_name_pruning() {
         let mut post = Vec::new();

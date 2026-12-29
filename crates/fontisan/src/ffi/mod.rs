@@ -125,13 +125,18 @@ pub const OP_INSTANCE: u32 = 7;
 /// Subset by glyph id list (card 1i-subset). `input` = 16-byte prefix (u32 BE
 /// profile: 0 pdf, 1 web, 2 minimal; u32 BE glyph count N; 8 reserved bytes),
 /// N u32 BE glyph ids, then the font bytes. Payload: the subset font. Failure
-/// status `ConvertFailed`, message `<ruby class>: <message>`. `flags` bit 0
-/// ([`SUBSET_FLAG_LAYOUT`]) enables the layout-aware subsetter: GSUB/GPOS/GDEF
-/// are rewritten to the retained glyphs and the web profile prunes `post`
-/// names and `name` IDs.
+/// status `ConvertFailed`, message `<ruby class>: <message>`. The web profile
+/// is layout-aware by default: GSUB/GPOS/GDEF are rewritten to the retained
+/// glyphs and `post`/`name` are pruned. `flags` bit 1 ([`SUBSET_FLAG_LEGACY`])
+/// opts out to the legacy pass-through tables; bit 0
+/// ([`SUBSET_FLAG_LAYOUT`]) is the former opt-in flag and still selects the
+/// default layout-aware path.
 pub const OP_SUBSET: u32 = 6;
-/// [`OP_SUBSET`] `flags` bit 0: layout-aware subsetting (opt-in).
+/// [`OP_SUBSET`] `flags` bit 0: layout-aware subsetting (the default; kept for
+/// callers built against ABI 3).
 pub const SUBSET_FLAG_LAYOUT: u32 = 1;
+/// [`OP_SUBSET`] `flags` bit 1: legacy pass-through output (opt-out).
+pub const SUBSET_FLAG_LEGACY: u32 = 2;
 /// Glyph ids kept for a set of codepoints (the facade's `glyph_ids`, #192
 /// gap 1). `input` = u32 BE basename length L, L UTF-8 basename bytes, u32 BE
 /// codepoint count N, N u32 BE codepoints, then the font bytes. Payload: N'
@@ -393,7 +398,7 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                 .chunks_exact(4)
                 .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            let layout = req.flags & SUBSET_FLAG_LAYOUT != 0;
+            let layout = req.flags & SUBSET_FLAG_LEGACY == 0;
             crate::subset::subset_with_layout(&input[ids_end..], &gids, profile, layout).map_err(
                 |e| FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind()),
             )

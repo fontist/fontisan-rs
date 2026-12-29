@@ -123,11 +123,11 @@ fn sfnt_version_value(font: &Font<'_>) -> Result<u32, CheckError> {
     match font.format() {
         Format::Woff => Err(CheckError::new(
             "NoMethodError",
-            "undefined method 'sfnt_version' for #<Fontisan::WoffHeader>",
+            "undefined method 'sfnt_version' for an instance of Fontisan::WoffHeader",
         )),
         Format::Woff2 => Err(CheckError::new(
             "NoMethodError",
-            "undefined method 'sfnt_version' for #<Fontisan::Woff2::Woff2Header>",
+            "undefined method 'sfnt_version' for an instance of Fontisan::Woff2::Woff2Header",
         )),
         _ => Ok(font.sfnt_version),
     }
