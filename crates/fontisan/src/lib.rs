@@ -19,6 +19,10 @@ pub mod json;
 pub mod read;
 pub mod scan;
 pub mod sfnt;
+pub use sfnt::{
+    FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimit, ShapeLimits, ShapeOptions,
+    ShapeResult, ShapeTableInfo, ShapedGlyph, shape_bytes,
+};
 pub mod subset;
 mod t1;
 mod t1read;

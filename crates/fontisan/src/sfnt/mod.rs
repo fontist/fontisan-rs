@@ -14,6 +14,7 @@ mod hmtx;
 mod layout;
 mod outlines;
 mod prep;
+pub mod shape;
 pub(crate) mod standard_names;
 pub(crate) mod standard_strings;
 mod stat;
@@ -44,6 +45,10 @@ pub use outlines::{
     OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
 };
 pub use prep::Prep;
+pub use shape::{
+    DEFAULT_FEATURES, FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimit, ShapeLimits,
+    ShapeOptions, ShapeResult, ShapeTableInfo, ShapedGlyph, shape_bytes,
+};
 pub use stat::Stat;
 pub use tables::{Head, Hhea, Maxp, Name, NameRecord, Os2, Post, Snapshot, Value};
 pub use variations::{
