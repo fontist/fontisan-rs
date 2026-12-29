@@ -2,10 +2,11 @@
 //! profile (`CheckRegistry::PROFILES[:fontspector]`) ported to Rust, with the
 //! same check ids, severities, messages and locations.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::audit::ruby::{check_error, float_to_s, need, nil_method};
+use crate::audit::unicode_categories::Category;
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
 use crate::sfnt::{Cmap, FeatureTable, Font, Format, LayoutTable, Name, OutlineKind, Tag};
 
@@ -206,7 +207,18 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     (
         "googlefonts/name/mandatory_entries",
         googlefonts_name_mandatory_entries,
-    ),
+    ),    ("valid_glyphnames", valid_glyphnames),
+    ("empty_letters", empty_letters),
+    ("base_has_width", base_has_width),
+    ("alt_caron", alt_caron),
+    ("contour_count", universal_contour_count),
+    ("opentype/monospace", opentype_monospace),
+    ("STAT_strings", stat_strings),
+    ("googlefonts/STAT/axis_order", googlefonts_stat_axis_order),
+    ("googlefonts/STAT/opsz_not_elided", googlefonts_stat_opsz_not_elided),
+    ("googlefonts/vertical_metrics", googlefonts_vertical_metrics),
+    ("googlefonts/name/license", googlefonts_name_license),
+    ("googlefonts/meta/script_lang_tags", googlefonts_meta_script_lang_tags),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -1009,15 +1021,216 @@ const MATH_SIGNS: &[u32] = &[
     10983, 10984, 10985, 10986, 10987, 10995, 10996, 10997, 10998, 11001, 11002, 12306,
 ];
 
-fn glyph_name(font: &Font<'_>, gid: u32) -> String {
-    let Ok(Some(post)) = font.post() else {
-        return format!("glyph{gid}");
-    };
-    let names = post.glyph_names();
-    match names.get(gid as usize) {
-        Some(n) if !n.is_empty() => n.clone(),
-        _ => format!("glyph{gid}"),
+// ── glyph names (skrifa GlyphNames parity) ─────────────────────────────────
+
+const POST_V1: u32 = 0x0001_0000;
+const POST_V2: u32 = 0x0002_0000;
+
+fn truncate63(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let cut = &bytes[..bytes.len().min(63)];
+    match std::str::from_utf8(cut) {
+        Ok(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
     }
+}
+
+fn normalize_post_name(name: Option<String>) -> Option<String> {
+    let name = name?;
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    truncate63(&name)
+}
+
+/// Look up one post-table name the way read-fonts does: None when the index
+/// is missing or the custom Pascal string is unreadable, Some("") for an empty
+/// custom string, Some(name) when readable (not yet truncated).
+fn post_lookup_name(post: &crate::sfnt::Post, gid: usize) -> Option<String> {
+    let raw = post.version_raw as u32;
+    if raw == POST_V1 {
+        return crate::sfnt::standard_names::STANDARD_NAMES
+            .get(gid)
+            .map(|s| (*s).to_string());
+    }
+    if raw != POST_V2 {
+        return None;
+    }
+    let num_names = usize::from(post.num_glyphs_v2.unwrap_or(0));
+    if gid >= num_names {
+        return None;
+    }
+    let data = &post.remaining_data;
+    let index_bytes = data.get(gid * 2..gid * 2 + 2)?;
+    let index = usize::from(u16::from_be_bytes([index_bytes[0], index_bytes[1]]));
+    if index < 258 {
+        return crate::sfnt::standard_names::STANDARD_NAMES
+            .get(index)
+            .map(|s| (*s).to_string());
+    }
+    let target = index - 258;
+    let mut pos = num_names * 2;
+    for _ in 0..target {
+        let len = usize::from(*data.get(pos)?);
+        pos = pos.checked_add(1 + len)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    let len = usize::from(*data.get(pos)?);
+    let bytes = data.get(pos + 1..pos + 1 + len)?;
+    if !bytes.is_ascii() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// The post table name for every gid, plus the gids read-fonts'
+/// `post.glyph_names()` yields (readable names, including empty strings).
+fn post_glyph_names(post: &crate::sfnt::Post) -> Option<(Vec<Option<String>>, Vec<u32>)> {
+    let raw = post.version_raw as u32;
+    if raw == POST_V1 {
+        let names: Vec<Option<String>> = crate::sfnt::standard_names::STANDARD_NAMES
+            .iter()
+            .map(|s| Some((*s).to_string()))
+            .collect();
+        let named: Vec<u32> = (0..names.len() as u32).collect();
+        return Some((names, named));
+    }
+    if raw != POST_V2 {
+        return None;
+    }
+    let num_names = usize::from(post.num_glyphs_v2.unwrap_or(0));
+    if num_names == 0 {
+        return None;
+    }
+    let mut names = Vec::with_capacity(num_names);
+    let mut named = Vec::new();
+    for gid in 0..num_names {
+        let raw_name = post_lookup_name(post, gid);
+        if raw_name.is_some() {
+            named.push(gid as u32);
+        }
+        names.push(normalize_post_name(raw_name));
+    }
+    Some((names, named))
+}
+
+enum GlyphNameSource {
+    Post {
+        names: Vec<Option<String>>,
+        named: Vec<u32>,
+    },
+    Cff {
+        names: Vec<Option<String>>,
+        named: Vec<u32>,
+    },
+    Synthesized,
+}
+
+struct GlyphNameTable {
+    source: GlyphNameSource,
+    num_glyphs: u32,
+}
+
+impl GlyphNameTable {
+    fn new(font: &Font<'_>) -> Self {
+        let num_glyphs = font
+            .maxp()
+            .ok()
+            .flatten()
+            .map(|m| u32::from(m.num_glyphs))
+            .unwrap_or(0);
+        if let Ok(Some(post)) = font.post() {
+            if let Some((names, named)) = post_glyph_names(&post) {
+                return Self {
+                    source: GlyphNameSource::Post { names, named },
+                    num_glyphs,
+                };
+            }
+        }
+        if font.has_table("CFF ") {
+            if let Ok(Some(cff)) = font.cff() {
+                if let Some(raw_names) = cff.charset_glyph_names(0) {
+                    let names: Vec<Option<String>> = raw_names
+                        .into_iter()
+                        .map(|name| {
+                            let name = name?;
+                            if name.is_empty() {
+                                None
+                            } else {
+                                truncate63(&name)
+                            }
+                        })
+                        .collect();
+                    let named = names
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(gid, name)| name.as_ref().map(|_| gid as u32))
+                        .collect();
+                    return Self {
+                        source: GlyphNameSource::Cff { names, named },
+                        num_glyphs,
+                    };
+                }
+            }
+        }
+        Self {
+            source: GlyphNameSource::Synthesized,
+            num_glyphs,
+        }
+    }
+
+    fn name(&self, gid: u32, synthesize: bool) -> Option<String> {
+        if gid >= self.num_glyphs {
+            return synthesize.then(|| format!("glyph{gid}"));
+        }
+        let found = match &self.source {
+            GlyphNameSource::Post { names, .. } | GlyphNameSource::Cff { names, .. } => {
+                names.get(gid as usize).cloned().flatten()
+            }
+            GlyphNameSource::Synthesized => None,
+        };
+        found.or_else(|| synthesize.then(|| format!("glyph{gid}")))
+    }
+
+    fn name_or_glyph(&self, gid: u32) -> String {
+        self.name(gid, true).expect("synthesize is always Some")
+    }
+
+    fn named_gids(&self) -> &[u32] {
+        match &self.source {
+            GlyphNameSource::Post { named, .. } | GlyphNameSource::Cff { named, .. } => named,
+            GlyphNameSource::Synthesized => &[],
+        }
+    }
+}
+
+fn glyph_name(font: &Font<'_>, gid: u32) -> String {
+    let num_glyphs = font
+        .maxp()
+        .ok()
+        .flatten()
+        .map(|m| u32::from(m.num_glyphs))
+        .unwrap_or(0);
+    if gid >= num_glyphs {
+        return format!("glyph{gid}");
+    }
+    if let Ok(Some(post)) = font.post() {
+        let raw = post.version_raw as u32;
+        let has_names = if raw == POST_V1 {
+            true
+        } else if raw == POST_V2 {
+            post.num_glyphs_v2.unwrap_or(0) > 0
+        } else {
+            false
+        };
+        if has_names {
+            return normalize_post_name(post_lookup_name(&post, gid as usize))
+                .unwrap_or_else(|| format!("glyph{gid}"));
+        }
+    }
+    GlyphNameTable::new(font).name_or_glyph(gid)
 }
 
 fn math_signs_width(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
@@ -5491,3 +5704,1028 @@ fn googlefonts_name_mandatory_entries(font: &Font<'_>) -> Result<Vec<Issue>, Che
     }
     Ok(issues)
 }
+
+// ── valid_glyphnames ───────────────────────────────────────────────────────
+
+const VALID_GLYPHNAMES_TAIL: &str = "\n\n\n                A glyph name must be entirely comprised of characters\n                from the following set: A-Z a-z 0-9 .(period) _(underscore).\n                A glyph name must not start with a digit or period.\n                There are a few exceptions such as the special glyph '.notdef'.\n                The glyph names \"twocents\", \"a1\", and \"_\" are all valid,\n                while \"2cents\" and \".twocents\" are not.'";
+
+fn cid_keyed_cff(font: &Font<'_>) -> bool {
+    if !font.has_table("CFF ") {
+        return false;
+    }
+    matches!(font.cff(), Ok(Some(cff)) if cff.is_cid(0))
+}
+
+/// 0 = OK, 1 = Naughty, 2 = Long.
+fn glyph_name_validity(name: &str) -> u8 {
+    if name.starts_with(".null") || name.starts_with(".notdef") || name.starts_with(".ttfautohint")
+    {
+        return 0;
+    }
+    let first = name.chars().next();
+    let first_ok = first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let all_ok = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    if !(first_ok && all_ok && name.len() < 63) {
+        return 1;
+    }
+    if name.len() > 31 && name.len() <= 63 {
+        return 2;
+    }
+    0
+}
+
+fn valid_glyphnames(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let post = need(font.post(), "version")?;
+    if font.has_table("CFF2") || cid_keyed_cff(font) {
+        return Ok(vec![]);
+    }
+    if post.version_raw as u32 == 0x0003_0000 && sfnt_version_value(font)? == 0x0001_0000 {
+        return Ok(vec![]);
+    }
+    let table = GlyphNameTable::new(font);
+    let mut bad_names: BTreeSet<String> = BTreeSet::new();
+    let mut warn_names: BTreeSet<String> = BTreeSet::new();
+    let mut duplicates: BTreeSet<String> = BTreeSet::new();
+    let mut all_names: HashSet<String> = HashSet::new();
+    for &gid in table.named_gids() {
+        let name = table.name(gid, false).unwrap_or_default();
+        if all_names.contains(&name) {
+            duplicates.insert(name.clone());
+        }
+        match glyph_name_validity(&name) {
+            1 => {
+                bad_names.insert(name.clone());
+            }
+            2 => {
+                warn_names.insert(name.clone());
+            }
+            _ => {}
+        }
+        all_names.insert(name);
+    }
+    let mut issues = Vec::new();
+    if !bad_names.is_empty() {
+        let joined = bad_names
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        issues.push(err(
+            "valid_glyphnames",
+            format!(
+                "The following glyph names do not comply with naming conventions: {joined}{VALID_GLYPHNAMES_TAIL}"
+            ),
+            "post",
+        ));
+    }
+    if !warn_names.is_empty() {
+        let joined = warn_names.iter().cloned().collect::<Vec<_>>().join(", ");
+        issues.push(warn(
+            "valid_glyphnames",
+            format!("The following glyph names are too long: {joined:?}"),
+            "post",
+        ));
+    }
+    if !duplicates.is_empty() {
+        let joined = duplicates.iter().cloned().collect::<Vec<_>>().join(", ");
+        issues.push(err(
+            "valid_glyphnames",
+            format!("These glyph names occur more than once: {joined:?}"),
+            "post",
+        ));
+    }
+    let cmap = font.cmap().map_err(check_error)?;
+    let map: HashMap<u32, u32> = cmap.as_ref().map(cmap_map).unwrap_or_default();
+    let spacename = map
+        .get(&0x20)
+        .and_then(|gid| table.name(*gid, false));
+    let nbspname = map
+        .get(&0xA0)
+        .and_then(|gid| table.name(*gid, false));
+    if let Some(name) = &nbspname {
+        if name != "space"
+            && name != "uni00A0"
+            && Some(name) != spacename.as_ref()
+        {
+            let message = format!("Glyph 0x00A0 is called {name}; must be named 'uni00A0'.");
+            if [
+                "nonbreakingspace",
+                "nbspace",
+                "u00A0",
+                "u000A0",
+                "u0000A0",
+            ]
+            .contains(&name.as_str())
+            {
+                issues.push(warn("valid_glyphnames", message, "post"));
+            } else {
+                issues.push(err("valid_glyphnames", message, "post"));
+            }
+        }
+    }
+    if let Some(name) = &spacename {
+        if name != "space" {
+            let message = format!("Glyph 0x0020 is called {name}; must be named 'space'.");
+            if ["uni0020", "u0020", "u00020", "u000020"].contains(&name.as_str()) {
+                issues.push(warn("valid_glyphnames", message, "post"));
+            } else {
+                issues.push(err("valid_glyphnames", message, "post"));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+// ── empty_letters ──────────────────────────────────────────────────────────
+
+const INVISIBLE_LETTERS: [u32; 4] = [0x115F, 0x1160, 0x3164, 0xFFA0];
+
+fn outline_unsupported(font: &Font<'_>) -> bool {
+    font.has_table("CFF2") || cid_keyed_cff(font)
+}
+
+fn empty_letters(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if outline_unsupported(font) {
+        return Ok(vec![]);
+    }
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let outlines = font.outlines().ok().flatten();
+    let outlines_ref = outlines.as_ref();
+    let table = GlyphNameTable::new(font);
+    let mut empties: Vec<(u32, String)> = Vec::new();
+    let mut blank_hangul = 0usize;
+    for (cp, gid) in cmap.mappings() {
+        let blank = !whitespace_outline_ink(outlines_ref, gid);
+        if crate::audit::unicode_categories::is_blank_hangul(cp) && blank {
+            blank_hangul += 1;
+            continue;
+        }
+        if !INVISIBLE_LETTERS.contains(&cp)
+            && crate::audit::unicode_categories::is_letter(cp)
+            && blank
+        {
+            let name = table.name(gid, true).unwrap_or_else(|| format!("glyph{gid}"));
+            empties.push((cp, name));
+        }
+    }
+    let mut issues = Vec::new();
+    if !empties.is_empty() {
+        let messages: Vec<String> = empties
+            .iter()
+            .map(|(cp, name)| {
+                format!("U+{cp:04X} should be visible, but its glyph ('{name}') is empty.")
+            })
+            .collect();
+        issues.push(err("empty_letters", bullet_list(&messages), "cmap"));
+    }
+    if blank_hangul > 0 {
+        issues.push(warn(
+            "empty_letters",
+            format!("Found {blank_hangul} empty hangul glyph(s)."),
+            "cmap",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── base_has_width ─────────────────────────────────────────────────────────
+
+const BASE_ZERO_WIDTH_CHARS: [(u32, &str); 6] = [
+    (0xFEFF, "ZERO WIDTH NO-BREAK SPACE"),
+    (0x200B, "ZERO WIDTH SPACE"),
+    (0x200C, "ZERO WIDTH NON-JOINER"),
+    (0x200D, "ZERO WIDTH JOINER"),
+    (0x2060, "WORD JOINER"),
+    (0xFFFE, "<noncharacter-FFFE>"),
+];
+
+fn base_has_width(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("hmtx") {
+        return Err(nil_method("parsed?"));
+    }
+    let hhea = need(font.hhea(), "number_of_h_metrics")?;
+    let maxp = need(font.maxp(), "num_glyphs")?;
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let cmap = font.cmap().map_err(check_error)?;
+    let mappings: Vec<(u32, u32)> = cmap.as_ref().map(Cmap::mappings).unwrap_or_default();
+    let mut reverse: HashMap<u32, u32> = HashMap::new();
+    for (cp, gid) in &mappings {
+        reverse.insert(*gid, *cp);
+    }
+    let table = GlyphNameTable::new(font);
+    let mut issues = Vec::new();
+    let mut zero_width: Vec<String> = Vec::new();
+    for (gid, metric) in hmtx.h_metrics.iter().enumerate() {
+        let gid32 = gid as u32;
+        if metric.advance_width != 0 || gdef_class_u32(font, gid32) == 3 {
+            continue;
+        }
+        let Some(&cp) = reverse.get(&gid32) else {
+            continue;
+        };
+        if cp == 0
+            || BASE_ZERO_WIDTH_CHARS.iter().any(|(zero_cp, _)| *zero_cp == cp)
+            || [
+                Category::Zs,
+                Category::Zl,
+                Category::Zp,
+                Category::Cf,
+                Category::Mn,
+                Category::Cc,
+            ]
+            .iter()
+            .any(|cat| cat.contains(cp))
+        {
+            continue;
+        }
+        let name = table.name_or_glyph(gid32);
+        if name == "NULL" {
+            continue;
+        }
+        zero_width.push(format!("{name} (Some({cp}))"));
+    }
+    if !zero_width.is_empty() {
+        issues.push(err(
+            "base_has_width",
+            format!(
+                "The following glyphs had zero advance width:\n\n{}",
+                bullet_list(&zero_width)
+            ),
+            "hmtx.advanceWidth",
+        ));
+    }
+    let map: HashMap<u32, u32> = mappings.into_iter().collect();
+    for (cp, label) in BASE_ZERO_WIDTH_CHARS {
+        let Some(&gid) = map.get(&cp) else {
+            continue;
+        };
+        let advance = hmtx.advance_width(gid).map(u32::from).unwrap_or(0);
+        if advance != 0 {
+            issues.push(warn(
+                "base_has_width",
+                format!("U+{cp:04X} {label} has non-zero advance width: {advance}"),
+                "cmap",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── alt_caron ──────────────────────────────────────────────────────────────
+
+fn mangle_glyph_name(name: &str) -> String {
+    name.replace(".case", "")
+        .replace(".uc", "")
+        .replace(".sc", "")
+}
+
+fn alt_caron(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("glyf") {
+        return Ok(vec![]);
+    }
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let mut mappings = cmap.mappings();
+    mappings.sort_unstable();
+    let map: HashMap<u32, u32> = mappings.iter().copied().collect();
+    let table = GlyphNameTable::new(font);
+    let mut name_to_codepoint: HashMap<String, u32> = HashMap::new();
+    for (cp, gid) in &mappings {
+        name_to_codepoint.insert(table.name_or_glyph(*gid), *cp);
+    }
+    let Ok(Some(outlines)) = font.outlines() else {
+        return Ok(vec![]);
+    };
+    if outlines.kind != OutlineKind::Glyf {
+        return Ok(vec![]);
+    }
+    let mut issues = Vec::new();
+    for caron in [0x013D_u32, 0x010F, 0x013E, 0x0165] {
+        let Some(&gid) = map.get(&caron) else {
+            continue;
+        };
+        let Ok(Some(header)) = outlines.glyf_header(gid as usize) else {
+            continue;
+        };
+        let name = table.name_or_glyph(gid);
+        if header.num_contours >= 0 {
+            issues.push(warn(
+                "alt_caron",
+                format!(
+                    "{name} is decomposed and therefore could not be checked. Please check manually."
+                ),
+                "glyf",
+            ));
+            continue;
+        }
+        let Ok(Some(composite)) = outlines.glyf_composite(gid as usize) else {
+            continue;
+        };
+        if composite.components.len() == 1 {
+            issues.push(warn(
+                "alt_caron",
+                format!(
+                    "{name} is composed of a single component and therefore could not be checked. Please check manually."
+                ),
+                "glyf",
+            ));
+            continue;
+        }
+        for component in &composite.components {
+            let comp_name = mangle_glyph_name(&table.name_or_glyph(u32::from(component.glyph_index)));
+            let Some(&cp) = name_to_codepoint.get(&comp_name) else {
+                continue;
+            };
+            if [0x002C_u32, 0x2019, 0x201A, 0x0027].contains(&cp) {
+                issues.push(warn(
+                    "alt_caron",
+                    format!("{name} uses component: {comp_name}"),
+                    "glyf",
+                ));
+            } else if [0x02C7_u32, 0x030C].contains(&cp) {
+                issues.push(err(
+                    "alt_caron",
+                    format!("{name} uses component: {comp_name}"),
+                    "glyf",
+                ));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+// ── contour_count ──────────────────────────────────────────────────────────
+
+const CONTOUR_COUNT_MESSAGE: &str = "This check inspects the glyph outlines and detects the total number of contours in each of them. The expected values are\n     inferred from the typical amounts of contours observed in a\n     large collection of reference font families. The divergences\n     listed below may simply indicate a significantly different\n     design on some of your glyphs. On the other hand, some of these\n     may flag actual bugs in the font such as glyphs mapped to an\n     incorrect codepoint. Please consider reviewing the design and\n     codepoint assignment of these to make sure they are correct.\n\n\n    The following glyphs do not have the recommended number of contours:\n";
+
+fn glyph_contour_count(outlines: Option<&crate::sfnt::Outlines<'_>>, gid: u32) -> usize {
+    let Some(outlines) = outlines else {
+        return 0;
+    };
+    if outlines.kind == OutlineKind::Cff
+        && outlines
+            .cff
+            .as_ref()
+            .is_some_and(|state| state.private.is_none())
+    {
+        return 0;
+    }
+    match outlines.decode_points(gid as usize) {
+        Ok(Some(outline)) => outline.contours.len(),
+        _ => 0,
+    }
+}
+
+fn contour_issue_text(name: &str, cp: Option<u32>, count: usize, expected: &[usize]) -> String {
+    let where_ = match cp {
+        Some(cp) => format!("U+{cp:04X}"),
+        None => "unencoded".to_string(),
+    };
+    format!("{name} ({where_}): found {count}, expected one of: {expected:?}")
+}
+
+fn universal_contour_count(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if outline_unsupported(font) {
+        return Ok(vec![]);
+    }
+    let maxp = need(font.maxp(), "num_glyphs")?;
+    let cmap = font.cmap().map_err(check_error)?;
+    let mappings: Vec<(u32, u32)> = cmap.as_ref().map(Cmap::mappings).unwrap_or_default();
+    let mut reverse: HashMap<u32, u32> = HashMap::new();
+    for (cp, gid) in &mappings {
+        reverse.insert(*gid, *cp);
+    }
+    let table = GlyphNameTable::new(font);
+    let outlines = font.outlines().ok().flatten();
+    let outlines_ref = outlines.as_ref();
+    let mut bad: Vec<String> = Vec::new();
+    let mut zero: Vec<String> = Vec::new();
+    for gid in 0..u32::from(maxp.num_glyphs) {
+        let cp = reverse.get(&gid).copied();
+        let glyph_name = table.name_or_glyph(gid);
+        let expected = match cp {
+            Some(cp) => crate::audit::desired_glyph_data::DESIRED.by_unicode(cp),
+            None => crate::audit::desired_glyph_data::DESIRED.by_name(&glyph_name),
+        };
+        let Some(expected) = expected else {
+            continue;
+        };
+        let count = glyph_contour_count(outlines_ref, gid);
+        if expected.contains(&count) {
+            continue;
+        }
+        let message = contour_issue_text(&glyph_name, cp, count, expected);
+        if count == 0 {
+            zero.push(message);
+        } else {
+            bad.push(message);
+        }
+    }
+    let mut issues = Vec::new();
+    if !bad.is_empty() {
+        issues.push(warn(
+            "contour_count",
+            format!("{CONTOUR_COUNT_MESSAGE}{}", bullet_list(&bad)),
+            "outlines",
+        ));
+    }
+    if !zero.is_empty() {
+        issues.push(err(
+            "contour_count",
+            format!(
+                "The following glyphs have no contours even though they were expected to have some:\n{}",
+                bullet_list(&zero)
+            ),
+            "outlines",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── opentype/monospace ─────────────────────────────────────────────────────
+
+fn panose_is_monospaced(panose: &[u8; 10]) -> bool {
+    (panose[0] == 2 && panose[3] == 9)
+        || (panose[0] == 3 && panose[3] == 3)
+        || (panose[0] == 5 && panose[3] == 3)
+}
+
+fn panose_expected(family_type: u8) -> &'static str {
+    match family_type {
+        2 => "Please set PANOSE Proportion to 9 (monospaced)",
+        3 | 5 => "Please set PANOSE Spacing to 3 (monospaced)",
+        _ => "",
+    }
+}
+
+fn most_common_width_of(widths: &[u16]) -> (u16, usize) {
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    for width in widths {
+        *counts.entry(*width).or_insert(0) += 1;
+    }
+    let mut best_width = 0u16;
+    let mut best_count = 0usize;
+    for (width, count) in counts {
+        if count > best_count {
+            best_width = width;
+            best_count = count;
+        }
+    }
+    (best_width, best_count)
+}
+
+fn opentype_monospace(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    for tag in ["hhea", "hmtx", "OS/2", "post"] {
+        if !font.has_table(tag) {
+            return Ok(vec![err(
+                "opentype/monospace",
+                format!("Font is missing a required table: {tag}"),
+                "tables",
+            )]);
+        }
+    }
+    let hhea = need(font.hhea(), "number_of_h_metrics")?;
+    let os2 = need(font.os2(), "panose")?;
+    let post = need(font.post(), "is_fixed_pitch")?;
+    let maxp = need(font.maxp(), "num_glyphs")?;
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let glyph_count = u32::from(maxp.num_glyphs);
+    let cmap = font.cmap().map_err(check_error)?;
+    let mappings: Vec<(u32, u32)> = cmap.as_ref().map(Cmap::mappings).unwrap_or_default();
+    let map: HashMap<u32, u32> = mappings.iter().copied().collect();
+    let table = GlyphNameTable::new(font);
+
+    let mut all_widths: Vec<u16> = Vec::new();
+    for gid in 0..glyph_count {
+        if let Some(width) = hmtx.advance_width(gid) {
+            if width != 0 {
+                all_widths.push(width);
+            }
+        }
+    }
+    let width_max = all_widths.iter().copied().max().unwrap_or(0);
+    let (most_common_width, _) = most_common_width_of(&all_widths);
+    let ascii_ids: Vec<u32> = (32u32..127).filter_map(|ch| map.get(&ch).copied()).collect();
+    let seems_monospaced = if ascii_ids.len() > 76 {
+        let ascii_widths: Vec<u16> = ascii_ids
+            .iter()
+            .filter_map(|gid| hmtx.advance_width(*gid))
+            .filter(|width| *width != 0)
+            .collect();
+        let (_, common_count) = most_common_width_of(&ascii_widths);
+        common_count as f64 > ascii_widths.len() as f64 * 0.8
+    } else {
+        let mut widths: BTreeSet<u16> = BTreeSet::new();
+        for (cp, gid) in &mappings {
+            if [
+                Category::Zl,
+                Category::Zp,
+                Category::Cc,
+            ]
+            .iter()
+            .any(|cat| cat.contains(*cp))
+                || gdef_class_u32(font, *gid) == 3
+            {
+                continue;
+            }
+            if let Some(width) = hmtx.advance_width(*gid) {
+                if width != 0 {
+                    widths.insert(width);
+                }
+            }
+        }
+        widths.len() <= 2
+    };
+
+    let mut issues = Vec::new();
+    let advance_width_max = hhea.advance_width_max;
+    if advance_width_max != width_max {
+        issues.push(err(
+            "opentype/monospace",
+            format!(
+                "Value of hhea.advanceWidthMax should be set to {width_max} but got {advance_width_max} instead."
+            ),
+            "hhea.advanceWidthMax",
+        ));
+    }
+    let post_isfixedpitch = post.is_fixed_pitch;
+    let panose = &os2.panose;
+    if seems_monospaced {
+        let number_of_h_metrics = hhea.number_of_h_metrics;
+        if number_of_h_metrics != 3 {
+            issues.push(warn(
+                "opentype/monospace",
+                format!(
+                    "The OpenType spec recommends at https://learn.microsoft.com/en-us/typography/opentype/spec/recom#hhea-table that hhea.numberOfHMetrics be set to 3 but this font has {number_of_h_metrics} instead.\nPlease read https://github.com/fonttools/fonttools/issues/3014 to decide whether this makes sense for your font."
+                ),
+                "hhea.numberOfHMetrics",
+            ));
+        }
+        if !panose_is_monospaced(panose) {
+            let advise = panose_expected(panose[0]);
+            issues.push(err(
+                "opentype/monospace",
+                format!("The PANOSE numbers are incorrect for a monospaced font. {advise}"),
+                "OS/2.panose",
+            ));
+        }
+        let mut outliers: Vec<(usize, &str, u16)> = Vec::new();
+        let mut outlier_names: Vec<String> = Vec::new();
+        for (gid, metric) in hmtx.h_metrics.iter().enumerate() {
+            if gid == 0 {
+                continue;
+            }
+            let name = table.name_or_glyph(gid as u32);
+            if name == ".null" || name == "NULL" {
+                continue;
+            }
+            if metric.advance_width != 0 && metric.advance_width != most_common_width {
+                outliers.push((gid, "", metric.advance_width));
+                outlier_names.push(name);
+            }
+        }
+        let unusual_count = outliers.len();
+        let outliers_ratio = unusual_count as f64 / glyph_count as f64 * 100.0;
+        if outliers_ratio > 0.0 {
+            let bullets: Vec<String> = outliers
+                .iter()
+                .zip(outlier_names.iter())
+                .map(|((gid, _, advance), name)| {
+                    format!("{name} ({gid}), width: {advance}")
+                })
+                .collect();
+            issues.push(warn(
+                "opentype/monospace",
+                format!(
+                    "Font is monospaced (common width = {most_common_width}) but {unusual_count} glyphs ({outliers_ratio:.2}%) have a different width. You should check the widths of:\n\n{}",
+                    bullet_list(&bullets)
+                ),
+                "hmtx.advanceWidth",
+            ));
+        } else if post_isfixedpitch == 0 {
+            issues.push(err(
+                "opentype/monospace",
+                format!(
+                    "On monospaced fonts, the value of post.isFixedPitch must be set to a non-zero value (meaning 'fixed width monospaced'), but got {post_isfixedpitch} instead."
+                ),
+                "post.isFixedPitch",
+            ));
+        }
+    } else {
+        if post_isfixedpitch != 0 {
+            issues.push(err(
+                "opentype/monospace",
+                format!(
+                    "On non-monospaced fonts, the value of post.isFixedPitch must be set to a zero value (meaning 'not monospaced'), but got {post_isfixedpitch} instead."
+                ),
+                "post.isFixedPitch",
+            ));
+        }
+        if panose[3] == 9 {
+            issues.push(err(
+                "opentype/monospace",
+                "On non-monospaced fonts, the OS/2.panose.bProportion value can be set to any value except 9 (proportion: monospaced) which is the bad value we got in this font.",
+                "OS/2.panose",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── STAT_strings (Google Fonts) ────────────────────────────────────────────
+
+fn stat_strings(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("STAT") {
+        return Ok(vec![]);
+    }
+    let Some(stat) = font.stat().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let ital_pos = stat
+        .design_axes
+        .iter()
+        .position(|axis| axis.tag == "ital")
+        .map(|i| i as u16);
+    let mut name_ids: BTreeSet<u16> = BTreeSet::new();
+    for value in &stat.axis_values {
+        match value {
+            crate::sfnt::AxisValue::Fixed {
+                axis_index,
+                value_name_id,
+                ..
+            } => {
+                if Some(*axis_index) != ital_pos {
+                    name_ids.insert(*value_name_id);
+                }
+            }
+            crate::sfnt::AxisValue::Multi {
+                value_name_id,
+                axis_values,
+                ..
+            } => {
+                for (index, _) in axis_values {
+                    if Some(*index) != ital_pos {
+                        name_ids.insert(*value_name_id);
+                    }
+                }
+            }
+            crate::sfnt::AxisValue::Unsupported { .. } => {}
+        }
+    }
+    let name = if font.has_table("name") {
+        font.name().map_err(check_error)?
+    } else {
+        None
+    };
+    let mut problems: Vec<String> = name_ids
+        .into_iter()
+        .filter(|id| {
+            name_strings(name.as_ref(), *id)
+                .iter()
+                .any(|s| s.to_lowercase().contains("italic"))
+        })
+        .map(|id| id.to_string())
+        .collect();
+    problems.sort();
+    if problems.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(vec![err(
+        "STAT_strings",
+        format!(
+            "The following AxisValue entries on the STAT table should not contain \"Italic\": {}",
+            problems.join(", ")
+        ),
+        "STAT.axisValues",
+    )])
+}
+
+// ── googlefonts/STAT/axis_order ────────────────────────────────────────────
+
+fn display_axis_tag(tag: &str) -> String {
+    tag.chars()
+        .map(|c| {
+            let b = c as u32;
+            if (0x20..=0x7E).contains(&b) {
+                ((b as u8) as char).to_string()
+            } else {
+                format!("{{0x{b:02X}}}")
+            }
+        })
+        .collect()
+}
+
+fn googlefonts_stat_axis_order(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let axes = match font.stat() {
+        Ok(Some(stat)) if !stat.design_axes.is_empty() => Some(stat.design_axes),
+        _ => None,
+    };
+    let Some(axes) = axes else {
+        return Ok(vec![info(
+            "googlefonts/STAT/axis_order",
+            "All of the fonts lack a STAT table.",
+            "STAT",
+        )]);
+    };
+    let mut ordered: Vec<(u16, usize, String)> = axes
+        .iter()
+        .enumerate()
+        .map(|(index, axis)| (axis.ordering, index, axis.tag.clone()))
+        .collect();
+    ordered.sort_by_key(|(ordering, index, _)| (*ordering, *index));
+    let key = ordered
+        .iter()
+        .map(|(_, _, tag)| display_axis_tag(tag))
+        .collect::<Vec<_>>()
+        .join("-");
+    Ok(vec![info(
+        "googlefonts/STAT/axis_order",
+        format!(
+            "None of the fonts lack a STAT table.\n\n\tAnd these are the most common STAT axis orderings:\n\t{key}: 1"
+        ),
+        "STAT",
+    )])
+}
+
+// ── googlefonts/STAT/opsz_not_elided ───────────────────────────────────────
+
+fn fixed_display(raw: i32) -> String {
+    let sign = if raw < 0 { "-" } else { "" };
+    let magnitude = i128::from(raw as i64).unsigned_abs();
+    let one: u128 = 1 << 16;
+    for places in 0..=5u32 {
+        let power = 10u128.pow(places);
+        let digits = (2 * magnitude * power + one) / (2 * one);
+        if (digits * one).abs_diff(magnitude * power) * 2 < power {
+            return format!("{sign}{}", fixed_decimal(digits, places));
+        }
+    }
+    format!("{sign}{}", magnitude / one)
+}
+
+fn fixed_decimal(digits: u128, places: u32) -> String {
+    if places == 0 {
+        return digits.to_string();
+    }
+    let power = 10u128.pow(places);
+    format!(
+        "{}.{:0width$}",
+        digits / power,
+        digits % power,
+        width = places as usize
+    )
+}
+
+fn googlefonts_stat_opsz_not_elided(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Ok(Some(stat)) = font.stat() else {
+        return Ok(vec![]);
+    };
+    let Some(opsz_index) = stat.design_axes.iter().position(|axis| axis.tag == "opsz") else {
+        return Ok(vec![]);
+    };
+    let opsz_index = opsz_index as u16;
+    let mut issues = Vec::new();
+    for value in &stat.axis_values {
+        let (is_opsz, is_format4, value_raw, flags) = match value {
+            crate::sfnt::AxisValue::Fixed {
+                axis_index,
+                flags,
+                values,
+                ..
+            } => (
+                *axis_index == opsz_index,
+                false,
+                values.first().map(|(_, raw)| *raw).unwrap_or(0),
+                *flags,
+            ),
+            crate::sfnt::AxisValue::Multi {
+                flags,
+                axis_values,
+                ..
+            } => (
+                axis_values.iter().any(|(index, _)| *index == opsz_index),
+                true,
+                0,
+                *flags,
+            ),
+            crate::sfnt::AxisValue::Unsupported { .. } => (false, false, 0, 0),
+        };
+        if is_opsz && flags & 0x0002 != 0 {
+            let value_str = if is_format4 {
+                "Format4".to_string()
+            } else {
+                fixed_display(value_raw)
+            };
+            issues.push(warn(
+                "googlefonts/STAT/opsz_not_elided",
+                format!(
+                    "STAT table 'opsz' axis value '{value_str}' is marked as elidable. Optical size values should not be elidable."
+                ),
+                "STAT.axisValues",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/vertical_metrics ───────────────────────────────────────────
+
+fn googlefonts_vertical_metrics(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if googlefonts_best_familyname(font)?.is_none() {
+        return Err(CheckError::new("RuntimeError", "Font lacks a family name"));
+    }
+    if cjk_font(font) {
+        return Ok(vec![]);
+    }
+    let head = need(font.head(), "units_per_em")?;
+    let os2 = need(font.os2(), "s_typo_ascender")?;
+    let hhea = need(font.hhea(), "ascent")?;
+    let upm = f64::from(head.units_per_em);
+    let os2_typo_ascender = i32::from(os2.s_typo_ascender);
+    let os2_typo_descender = i32::from(os2.s_typo_descender);
+    let os2_typo_linegap = i32::from(os2.s_typo_line_gap);
+    let hhea_ascent = i32::from(hhea.ascent);
+    let hhea_descent = i32::from(hhea.descent);
+    let hhea_linegap = i32::from(hhea.line_gap);
+    let mut issues = Vec::new();
+    if os2_typo_linegap != 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("OS/2.sTypoLineGap is {os2_typo_linegap}; it should be 0"),
+            "OS/2.sTypoLineGap",
+        ));
+    }
+    if hhea_linegap != 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("hhea.lineGap is {hhea_linegap}; it should be 0"),
+            "hhea.lineGap",
+        ));
+    }
+    let hhea_sum = (f64::from(hhea_ascent) + f64::from(hhea_descent).abs() + f64::from(hhea_linegap))
+        / upm;
+    let hhea_sum_value = (hhea_sum * upm) as i32;
+    if hhea_sum < 1.2 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!(
+                "The sum of hhea.ascender + abs(hhea.descender) + hhea.lineGap is {hhea_sum_value} when it should be at least {}",
+                (upm * 1.2) as i32
+            ),
+            "hhea.ascender",
+        ));
+    } else if hhea_sum > 2.0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!(
+                "The sum of hhea.ascender + abs(hhea.descender) + hhea.lineGap is {hhea_sum_value} when it should be at most {}",
+                (upm * 2.0) as i32
+            ),
+            "hhea.ascender",
+        ));
+    } else if hhea_sum > 1.5 {
+        issues.push(warn(
+            "googlefonts/vertical_metrics",
+            format!(
+                "We recommend the absolute sum of the hhea metrics should be between 1.2-1.5x of the font's upm. This font has {}x ({hhea_sum_value})",
+                float_to_s(hhea_sum)
+            ),
+            "hhea.ascender",
+        ));
+    }
+    if os2_typo_ascender < 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("OS/2.sTypoAscender is {os2_typo_ascender}; it must be strictly positive"),
+            "OS/2.sTypoAscender",
+        ));
+    }
+    if hhea_ascent <= 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("hhea.ascent is {hhea_ascent}; it must be strictly positive"),
+            "hhea.ascent",
+        ));
+    }
+    if os2_typo_descender > 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("OS/2.sTypoDescender is {os2_typo_descender}; it must be negative or zero"),
+            "OS/2.sTypoDescender",
+        ));
+    }
+    if hhea_descent > 0 {
+        issues.push(err(
+            "googlefonts/vertical_metrics",
+            format!("hhea.descender is {hhea_descent}; it must be negative or zero"),
+            "hhea.descender",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── googlefonts/name/license ───────────────────────────────────────────────
+
+/// Fontspector's collection check needs the sibling license file; the
+/// per-font audit has no file context and skips like a font without one.
+fn googlefonts_name_license(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+// ── googlefonts/meta/script_lang_tags ──────────────────────────────────────
+
+fn parse_script_lang_tags(payload: &[u8]) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let finish = rest
+            .iter()
+            .position(|&b| b == b',')
+            .map(|pos| pos + 1)
+            .unwrap_or(rest.len());
+        let item = &rest[..finish];
+        rest = &rest[finish..];
+        if let Ok(text) = std::str::from_utf8(item) {
+            tags.push(text.trim_matches(|c| c == ' ' || c == ',').to_string());
+        }
+    }
+    tags.join(", ")
+}
+
+fn googlefonts_meta_script_lang_tags(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let data = if font.has_table("meta") {
+        font.table_data("meta")
+    } else {
+        None
+    };
+    let Some(data) = data.filter(|d| d.len() >= 16) else {
+        return Ok(vec![warn(
+            "googlefonts/meta/script_lang_tags",
+            "This font file does not have a 'meta' table.",
+            "meta",
+        )]);
+    };
+    let count = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    let mut records: Vec<([u8; 4], usize, usize)> = Vec::new();
+    if let Some(finish) = count.saturating_mul(12).checked_add(16) {
+        if finish <= data.len() {
+            for index in 0..count {
+                let off = 16 + index * 12;
+                let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+                let data_offset =
+                    u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+                        as usize;
+                let data_length =
+                    u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]])
+                        as usize;
+                records.push((tag, data_offset, data_length));
+            }
+        }
+    }
+    let mut issues = Vec::new();
+    let dump = |tag: [u8; 4], offset: usize, length: usize| -> Result<Vec<Issue>, CheckError> {
+        let payload = offset
+            .checked_add(length)
+            .and_then(|end| data.get(offset..end).filter(|_| end <= data.len()))
+            .ok_or_else(|| {
+                CheckError::new("RuntimeError", "meta table data map out of bounds")
+            })?;
+        let typ = match &tag {
+            b"dlng" => "dlng",
+            _ => "slng",
+        };
+        let tags = parse_script_lang_tags(payload);
+        Ok(vec![info(
+            "googlefonts/meta/script_lang_tags",
+            format!("{tags:?}"),
+            &format!("meta.{typ}"),
+        )])
+    };
+    match records.iter().find(|(tag, _, _)| tag == b"dlng") {
+        Some((tag, offset, length)) => issues.extend(dump(*tag, *offset, *length)?),
+        None => issues.push(err(
+            "googlefonts/meta/script_lang_tags",
+            "Please specify which languages and scripts this font is designed for.",
+            "meta.dlng",
+        )),
+    }
+    match records.iter().find(|(tag, _, _)| tag == b"slng") {
+        Some((tag, offset, length)) => issues.extend(dump(*tag, *offset, *length)?),
+        None => issues.push(err(
+            "googlefonts/meta/script_lang_tags",
+            "Please specify which languages and scripts this font supports.",
+            "meta.slng",
+        )),
+    }
+    Ok(issues)
+}
+

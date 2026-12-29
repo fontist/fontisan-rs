@@ -14,7 +14,7 @@ mod hmtx;
 mod layout;
 mod outlines;
 mod prep;
-mod standard_names;
+pub(crate) mod standard_names;
 pub(crate) mod standard_strings;
 mod stat;
 pub(crate) mod tables;

@@ -3,6 +3,7 @@
 
 pub mod checks;
 pub mod fontspector;
+pub mod desired_glyph_data;
 pub mod googlefonts_data;
 mod json;
 pub mod report;
