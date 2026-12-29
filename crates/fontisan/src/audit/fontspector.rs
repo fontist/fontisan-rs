@@ -2,7 +2,7 @@
 //! profile (`CheckRegistry::PROFILES[:fontspector]`) ported to Rust, with the
 //! same check ids, severities, messages and locations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::audit::ruby::{check_error, float_to_s, need, nil_method};
 use crate::audit::types::{CheckError, CheckFn, Issue, Severity};
@@ -129,6 +129,21 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ),
     ("opentype/glyf_unused_data", opentype_glyf_unused_data),
     ("opentype/vendor_id", opentype_vendor_id),
+    ("opentype/GDEF_spacing_marks", opentype_gdef_spacing_marks),
+    (
+        "arabic_spacing_symbols",
+        universal_arabic_spacing_symbols,
+    ),
+    ("legacy_accents", universal_legacy_accents),
+    ("ligature_carets", universal_ligature_carets),
+    ("color_cpal_brightness", universal_color_cpal_brightness),
+    ("universal/required_name_ids", universal_required_name_ids),
+    ("has_glyphs", universal_has_glyphs),
+    ("has_unicodes", universal_has_unicodes),
+    ("has_features", universal_has_features),
+    ("file_size", universal_file_size),
+    ("field_values", universal_field_values),
+    ("fontdata_namecheck", universal_fontdata_namecheck),
 ];
 
 /// Run every fontspector check; a check that errs becomes a fatal
@@ -3536,5 +3551,286 @@ fn opentype_glyf_unused_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> 
 /// Config-gated in Fontspector (`vendor_id` in fontspector.toml); the audit
 /// has no per-project configuration, so it skips.
 fn opentype_vendor_id(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+// ── GDEF class helpers ─────────────────────────────────────────────────────
+
+fn gdef_class_u32(font: &Font<'_>, gid: u32) -> u16 {
+    let Ok(gid) = u16::try_from(gid) else {
+        return 0;
+    };
+    match font.gdef() {
+        Ok(Some(gdef)) => gdef
+            .glyph_class_def
+            .as_ref()
+            .map(|cd| cd.class_of(gid))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+// ── opentype/GDEF_spacing_marks ────────────────────────────────────────────
+
+fn opentype_gdef_spacing_marks(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let hmtx_present = font.has_table("hmtx");
+    let (Some(hhea), Some(maxp), true) = (hhea, maxp, hmtx_present) else {
+        return Ok(vec![]);
+    };
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let Ok(Some(gdef)) = font.gdef() else {
+        return Ok(vec![]);
+    };
+    let Some(cd) = gdef.glyph_class_def.as_ref() else {
+        return Ok(vec![]);
+    };
+    let spacing: Vec<u16> = cd
+        .entries()
+        .into_iter()
+        .filter(|&(gid, class)| {
+            class == 3 && hmtx.advance_width(u32::from(gid)).unwrap_or(0) > 0
+        })
+        .map(|(gid, _)| gid)
+        .collect();
+    if spacing.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets: Vec<String> = spacing
+        .iter()
+        .map(|gid| format!("* {}", glyph_name(font, u32::from(*gid))))
+        .collect();
+    Ok(vec![warn(
+        "opentype/GDEF_spacing_marks",
+        format!(
+            "The following glyphs seem to be spacing (because they have width > 0 on the hmtx table) so they may be in the GDEF mark glyph class by mistake, or they should have zero width instead:\n\n{}",
+            bullets.join("\n")
+        ),
+        "GDEF.glyphClassDef",
+    )])
+}
+
+// ── arabic_spacing_symbols ─────────────────────────────────────────────────
+
+const ARABIC_SPACING_SYMBOLS: [u32; 17] = [
+    0xFBB2, 0xFBB3, 0xFBB4, 0xFBB5, 0xFBB6, 0xFBB7, 0xFBB8, 0xFBB9, 0xFBBA, 0xFBBB, 0xFBBC,
+    0xFBBD, 0xFBBE, 0xFBBF, 0xFBC0, 0xFBC1, 0xFBC2,
+];
+
+fn universal_arabic_spacing_symbols(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let map = cmap_map(&cmap);
+    let mut issues = Vec::new();
+    for codepoint in ARABIC_SPACING_SYMBOLS {
+        let Some(&gid) = map.get(&codepoint) else {
+            continue;
+        };
+        if gdef_class_u32(font, gid) != 3 {
+            continue;
+        }
+        issues.push(err(
+            "arabic_spacing_symbols",
+            format!("U+{codepoint:04X} is defined in GDEF as a mark (class 3)."),
+            "GDEF.glyphClassDef",
+        ));
+    }
+    Ok(issues)
+}
+
+// ── legacy_accents ─────────────────────────────────────────────────────────
+
+const LEGACY_ACCENTS: [u32; 13] = [
+    0x00A8, 0x02D9, 0x0060, 0x00B4, 0x02DD, 0x02C6, 0x02C7, 0x02D8, 0x02DA, 0x02DC, 0x00AF,
+    0x00B8, 0x02DB,
+];
+
+fn universal_legacy_accents(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let hhea = font.hhea().map_err(check_error)?;
+    let maxp = font.maxp().map_err(check_error)?;
+    let hmtx_present = font.has_table("hmtx");
+    let (Some(hhea), Some(maxp), true) = (hhea, maxp, hmtx_present) else {
+        return Ok(vec![]);
+    };
+    let hmtx = font
+        .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
+        .map_err(check_error)?;
+    let Some(cmap) = font.cmap().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let map = cmap_map(&cmap);
+    let mut issues = Vec::new();
+    for codepoint in LEGACY_ACCENTS {
+        let Some(&gid) = map.get(&codepoint) else {
+            continue;
+        };
+        let name = glyph_name(font, gid);
+        if hmtx.advance_width(gid).unwrap_or(0) == 0 {
+            issues.push(err(
+                "legacy_accents",
+                format!("Width of legacy accent \"{name}\" is zero; should be positive"),
+                "hmtx.advanceWidth",
+            ));
+        }
+        if gdef_class_u32(font, gid) == 3 {
+            issues.push(err(
+                "legacy_accents",
+                format!("Legacy accent \"{name}\" is defined in GDEF as a mark (class 3)."),
+                "GDEF.glyphClassDef",
+            ));
+        }
+    }
+    Ok(issues)
+}
+
+// ── ligature_carets ────────────────────────────────────────────────────────
+
+fn universal_ligature_carets(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    let classes: Vec<u16> = match font.gdef() {
+        Ok(Some(gdef)) => match gdef.glyph_class_def.as_ref() {
+            Some(cd) => cd
+                .entries()
+                .into_iter()
+                .filter(|&(_, class)| class == 4)
+                .map(|(gid, _)| gid)
+                .collect(),
+            None => vec![],
+        },
+        _ => vec![],
+    };
+    if classes.is_empty() {
+        return Ok(vec![]);
+    }
+    let gdef = font.gdef().map_err(check_error)?;
+    let carets = gdef.and_then(|g| g.lig_caret_list);
+    let Some(carets) = carets else {
+        return Ok(vec![warn(
+            "ligature_carets",
+            "This font lacks caret position values for ligature glyphs on its GDEF table.",
+            "GDEF.ligCaretList",
+        )]);
+    };
+    if carets.lig_glyphs.is_empty() {
+        return Ok(vec![warn(
+            "ligature_carets",
+            "This font lacks caret position values for ligature glyphs on its GDEF table.",
+            "GDEF.ligCaretList",
+        )]);
+    }
+    let missing: Vec<u16> = classes
+        .into_iter()
+        .filter(|gid| !carets.coverage.contains(*gid))
+        .collect();
+    if missing.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets: Vec<String> = missing
+        .iter()
+        .map(|gid| format!("* {}", glyph_name(font, u32::from(*gid))))
+        .collect();
+    Ok(vec![warn(
+        "ligature_carets",
+        format!(
+            "This font lacks caret positioning values for these ligature glyphs:\n\n{}",
+            bullets.join("\n")
+        ),
+        "GDEF.ligCaretList",
+    )])
+}
+
+// ── color_cpal_brightness ──────────────────────────────────────────────────
+
+const MINIMUM_BRIGHTNESS: f64 = 0.1 * 256.0;
+
+fn universal_color_cpal_brightness(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    if !font.has_table("CPAL") {
+        return Ok(vec![]);
+    }
+    let Some(cpal) = font.cpal().map_err(check_error)? else {
+        return Ok(vec![]);
+    };
+    let colr = if font.has_table("COLR") {
+        font.colr().map_err(check_error)?
+    } else {
+        None
+    };
+    if let Some(colr) = &colr {
+        if colr.version != 0 {
+            return Ok(vec![]);
+        }
+    }
+    if cpal.color_records.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(colr) = colr else {
+        return Ok(vec![]);
+    };
+    if colr.layer_records.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut dark: BTreeSet<u16> = BTreeSet::new();
+    for layer in &colr.layer_records {
+        if layer.palette_index == 0xFFFF {
+            continue;
+        }
+        let Some(color) = cpal.color_records.get(usize::from(layer.palette_index)) else {
+            return Err(CheckError::new("RuntimeError", "invalid-palette-index"));
+        };
+        let brightness = (f64::from(color.red) * 299.0
+            + f64::from(color.green) * 587.0
+            + f64::from(color.blue) * 114.0)
+            / 1000.0;
+        if !(MINIMUM_BRIGHTNESS..=(256.0 - MINIMUM_BRIGHTNESS)).contains(&brightness) {
+            dark.insert(layer.glyph_id);
+        }
+    }
+    if dark.is_empty() {
+        return Ok(vec![]);
+    }
+    let bullets: Vec<String> = dark
+        .iter()
+        .map(|gid| format!("* {}", glyph_name(font, u32::from(*gid))))
+        .collect();
+    Ok(vec![warn(
+        "color_cpal_brightness",
+        format!(
+            "These glyphs have layers with colors that are too dark or too bright:\n\n{}",
+            bullets.join("\n")
+        ),
+        "COLR.layerRecords",
+    )])
+}
+
+// ── config / network-gated universal checks ────────────────────────────────
+
+fn universal_required_name_ids(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_has_glyphs(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_has_unicodes(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_has_features(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_file_size(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_field_values(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
+    Ok(vec![])
+}
+
+fn universal_fontdata_namecheck(_font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     Ok(vec![])
 }

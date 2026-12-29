@@ -155,6 +155,24 @@ impl ClassDef {
         }
     }
 
+    /// Every defined `(glyph, class)` pair, in ascending glyph order.
+    pub fn entries(&self) -> Vec<(u16, u16)> {
+        match self {
+            Self::Format1 {
+                start_glyph_id,
+                classes,
+            } => classes
+                .iter()
+                .enumerate()
+                .map(|(i, &class)| (start_glyph_id + i as u16, class))
+                .collect(),
+            Self::Format2 { ranges } => ranges
+                .iter()
+                .flat_map(|&(first, last, class)| (first..=last).map(move |g| (g, class)))
+                .collect(),
+        }
+    }
+
     /// `ClassDefinition#[]`: the class of `glyph` (0 when unlisted).
     pub fn class_of(&self, glyph: u16) -> u16 {
         match self {
