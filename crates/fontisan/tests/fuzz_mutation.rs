@@ -584,3 +584,380 @@ fn write_seeds() {
     mini.extend([0u8; 11]);
     put("vf-mini-SourceSans3VF-Upright.ttf", &mini);
 }
+
+// ---------------------------------------------------------------------------
+// Seeded property regressions (issue #52): the semantic checks reject a bad
+// subset output, a lost glyph, and a leftover/dangling variation reference.
+// ---------------------------------------------------------------------------
+
+fn seed(name: &str) -> Vec<u8> {
+    fs::read(seeds_dir().join(name)).unwrap_or_else(|e| panic!("seed {name}: {e}"))
+}
+
+fn sfnt_dir_entry(sfnt: &[u8], tag: &[u8; 4]) -> usize {
+    let n = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    (0..n)
+        .map(|i| 12 + 16 * i)
+        .find(|&p| &sfnt[p..p + 4] == tag)
+        .unwrap_or_else(|| panic!("table {} missing", String::from_utf8_lossy(tag)))
+}
+
+fn sfnt_u32(sfnt: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(sfnt[at..at + 4].try_into().unwrap())
+}
+
+fn sfnt_tables(sfnt: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    let n = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    (0..n)
+        .map(|i| {
+            let e = &sfnt[12 + 16 * i..28 + 16 * i];
+            let tag = [e[0], e[1], e[2], e[3]];
+            let off = u32::from_be_bytes([e[8], e[9], e[10], e[11]]) as usize;
+            let len = u32::from_be_bytes([e[12], e[13], e[14], e[15]]) as usize;
+            (tag, sfnt[off..off + len].to_vec())
+        })
+        .collect()
+}
+
+fn word_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for c in data.chunks(4) {
+        let mut w = [0u8; 4];
+        w[..c.len()].copy_from_slice(c);
+        sum = sum.wrapping_add(u32::from_be_bytes(w));
+    }
+    sum
+}
+
+/// Recompute every table checksum and the head checkSumAdjustment of `sfnt`
+/// (whose table data `assemble` has already laid out sequentially).
+fn fix_checksums(mut sfnt: Vec<u8>) -> Vec<u8> {
+    let n = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    let mut head_off = None;
+    for i in 0..n {
+        let p = 12 + 16 * i;
+        let tag = [sfnt[p], sfnt[p + 1], sfnt[p + 2], sfnt[p + 3]];
+        let off = sfnt_u32(&sfnt, p + 8) as usize;
+        let len = sfnt_u32(&sfnt, p + 12) as usize;
+        if &tag == b"head" {
+            head_off = Some(off);
+            if sfnt.len() >= off + 12 {
+                sfnt[off + 8..off + 12].fill(0);
+            }
+        }
+        let sum = word_checksum(&sfnt[off..off + len]);
+        sfnt[p + 4..p + 8].copy_from_slice(&sum.to_be_bytes());
+    }
+    // The whole-file sum is taken with the adjustment zeroed; table padding
+    // after the head adjustment is already zero from `assemble`.
+    if let Some(h) = head_off {
+        sfnt[h + 8..h + 12].fill(0);
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(word_checksum(&sfnt));
+        sfnt[h + 8..h + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+    sfnt
+}
+
+#[test]
+fn subset_properties_accept_valid_output() {
+    let font = seed("names-mac-roman-only.ttf");
+    let gids = fontisan::subset::glyph_ids_for(&font, &[0x20], "seed.ttf").expect("space in cmap");
+    let mut request = gids.clone();
+    request.push(0);
+    for profile in ["web", "pdf", "minimal"] {
+        let out = fontisan::subset::subset(&font, &request, profile)
+            .unwrap_or_else(|e| panic!("subset {profile}: {e}"));
+        bodies::check_subset_output(&font, &request, profile, &out)
+            .unwrap_or_else(|e| panic!("valid {profile} subset rejected: {e}"));
+    }
+}
+
+#[test]
+fn subset_property_rejects_lost_glyph_and_bad_output() {
+    let font = seed("names-mac-roman-only.ttf");
+    let gids = fontisan::subset::glyph_ids_for(&font, &[0x20], "seed.ttf").expect("space in cmap");
+    let out = fontisan::subset::subset(&font, &gids, "web").expect("subset keeps space");
+    bodies::check_subset_output(&font, &gids, "web", &out).expect("kept glyph passes");
+
+    // Lost glyph: an output that only carries .notdef cannot satisfy the request.
+    let lost = fontisan::subset::subset(&font, &[0], "web").expect("subset .notdef only");
+    let err = bodies::check_subset_output(&font, &gids, "web", &lost)
+        .expect_err("lost glyph must fail the property");
+    assert!(err.contains("glyph"), "unexpected error: {err}");
+
+    // Bad subset output: a table directory entry past EOF.
+    let mut bad = out.clone();
+    let p = sfnt_dir_entry(&bad, b"glyf");
+    bad[p + 8..p + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+    let err = bodies::check_subset_output(&font, &gids, "web", &bad)
+        .expect_err("out-of-bounds table must fail the property");
+    assert!(
+        err.contains("exceeds file") || err.contains("overlaps"),
+        "unexpected error: {err}"
+    );
+
+    // Bad subset output: maxp disagrees with the rest of the font (checksums
+    // recomputed so the glyph-count check is what fails).
+    let mut bad = out.clone();
+    let maxp = sfnt_dir_entry(&bad, b"maxp");
+    let off = sfnt_u32(&bad, maxp + 8) as usize;
+    bad[off + 4..off + 6].copy_from_slice(&0u16.to_be_bytes());
+    let bad = fix_checksums(bad);
+    let err = bodies::check_subset_output(&font, &gids, "web", &bad)
+        .expect_err("inconsistent numGlyphs must fail the property");
+    assert!(
+        err.contains("numGlyphs") || err.contains("maxp"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn subset_property_rejects_cff2_unsupported_paths() {
+    // The web profile includes CFF2, which the subsetter must reject.
+    let cff2 = seed("capped-SourceSans3VFUpright.otf");
+    // The web profile must reject a CFF2 outline font (it has no glyf/CFF
+    // outlines the subsetter supports), never return a font with CFF2 in it.
+    let err = fontisan::subset::subset(&cff2, &[0], "web").expect_err("CFF2 is unsupported");
+    assert!(
+        err.class == fontisan::subset::UNSUPPORTED_CLASS
+            || err.message.contains("glyf")
+            || err.message.contains("CFF"),
+        "{err}"
+    );
+
+    // A CFF2 input passed to the property with an apparently successful output
+    // must be flagged, not silently accepted.
+    let small = seed("names-mac-roman-only.ttf");
+    let gids = fontisan::subset::glyph_ids_for(&small, &[0x20], "seed.ttf").expect("space in cmap");
+    let out = fontisan::subset::subset(&small, &gids, "web").expect("subset");
+    let err = bodies::check_subset_output(&cff2, &gids, "web", &out)
+        .expect_err("CFF2 input must not be accepted as a successful subset");
+    assert!(err.contains("CFF2"), "unexpected error: {err}");
+
+    // An output that retains a CFF2 table must be flagged too.
+    let mut tables = sfnt_tables(&out);
+    tables.push((*b"CFF2", vec![0u8; 8]));
+    let with_cff2 = fix_checksums(assemble(&out, &tables));
+    let err = bodies::check_subset_output(&small, &gids, "web", &with_cff2)
+        .expect_err("output retaining CFF2 must fail the property");
+    assert!(err.contains("CFF2"), "unexpected error: {err}");
+}
+
+#[test]
+fn instance_property_rejects_variable_table_and_dangling_variation_reference() {
+    let raw = seed("vf-mini-SourceSans3VF-Upright.ttf");
+    // ffi_instance reads the font from the body minus the trailing mode byte.
+    let font = &raw[..raw.len() - 1];
+    let out = fontisan::instance::instance(font, &[]).expect("default instance of vf-mini");
+    bodies::check_instance_output(font, &out).expect("valid instance output passes");
+    let tables = sfnt_tables(&out);
+
+    // Leftover variable table.
+    let mut with_fvar = tables.clone();
+    with_fvar.push((*b"fvar", vec![0u8; 16]));
+    let bad = fix_checksums(assemble(&out, &with_fvar));
+    let err = bodies::check_instance_output(font, &bad).expect_err("leftover fvar must fail");
+    assert!(err.contains("fvar"), "unexpected error: {err}");
+
+    // Dangling GDEF v1.3 ItemVariationStore offset.
+    let mut gdef = vec![0u8; 18];
+    gdef[0..2].copy_from_slice(&1u16.to_be_bytes());
+    gdef[2..4].copy_from_slice(&3u16.to_be_bytes());
+    gdef[14..18].copy_from_slice(&0xFFFFu32.to_be_bytes());
+    let mut with_gdef = tables.clone();
+    with_gdef.push((*b"GDEF", gdef));
+    let bad = fix_checksums(assemble(&out, &with_gdef));
+    let err = bodies::check_instance_output(font, &bad).expect_err("dangling GDEF store must fail");
+    assert!(
+        err.contains("dangling") || err.contains("ItemVariationStore"),
+        "unexpected error: {err}"
+    );
+
+    // Dangling GSUB 1.1 FeatureVariations reference.
+    let mut gsub = vec![0u8; 14];
+    gsub[0..2].copy_from_slice(&1u16.to_be_bytes());
+    gsub[2..4].copy_from_slice(&1u16.to_be_bytes());
+    gsub[10..14].copy_from_slice(&0xFFFFu32.to_be_bytes());
+    let mut with_gsub = tables;
+    with_gsub.push((*b"GSUB", gsub));
+    let bad = fix_checksums(assemble(&out, &with_gsub));
+    let err = bodies::check_instance_output(font, &bad)
+        .expect_err("dangling FeatureVariations must fail");
+    assert!(
+        err.contains("dangling") || err.contains("FeatureVariations"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn woff_roundtrip_properties_accept_valid_outputs_and_reject_mismatch() {
+    // WOFF1: re-encode/decode preserves every table byte-for-byte.
+    let woff1 = seed("names-mac-roman-only.woff");
+    let sfnt = fontisan::woff::decode_woff(&woff1).expect("decode woff1");
+    let re = fontisan::convert::convert(
+        &sfnt,
+        fontisan::convert::Target::Woff,
+        fontisan::convert::SourceType::Ttc,
+        0,
+    )
+    .expect("re-encode woff1");
+    bodies::check_woff1_roundtrip(&sfnt, &re).expect("valid woff1 roundtrip");
+    let other = fontisan::woff::decode_woff(&seed("names-mac-and-windows-mixed.woff"))
+        .expect("decode other woff1");
+    let err =
+        bodies::check_woff1_roundtrip(&other, &re).expect_err("mismatched woff1 tables must fail");
+    assert!(err.contains("tables differ"), "unexpected error: {err}");
+
+    // WOFF2: a valid encode/decode round trip passes; a changed source table or
+    // a wrong timestamp fails.
+    const TS: i64 = 1_735_689_600;
+    let woff2 = seed("names-mac-roman-only.woff2");
+    let sfnt2 = fontisan::woff::decode_woff2(&woff2).expect("decode woff2");
+    let re2 = fontisan::convert::woff2::encode_woff2_with_quality(&sfnt2, Some(TS), 4)
+        .expect("re-encode woff2");
+    bodies::check_woff2_roundtrip(&sfnt2, &re2, Some(TS)).expect("valid woff2 roundtrip");
+    let mut bad_src = sfnt2.clone();
+    let p = sfnt_dir_entry(&bad_src, b"maxp");
+    let off = sfnt_u32(&bad_src, p + 8) as usize;
+    bad_src[off + 5] ^= 0x01;
+    let err = bodies::check_woff2_roundtrip(&bad_src, &re2, Some(TS))
+        .expect_err("changed source table must fail");
+    assert!(
+        err.contains("changed") || err.contains("differs") || err.contains("loca"),
+        "unexpected error: {err}"
+    );
+    let err = bodies::check_woff2_roundtrip(&sfnt2, &re2, Some(TS + 1))
+        .expect_err("wrong timestamp must fail");
+    assert!(err.contains("modified"), "unexpected error: {err}");
+
+    // WOFF2 collection: re-encode/decode preserves each member's tables.
+    let coll = seed("woff2-collection-4members.woff2");
+    let ttc = fontisan::woff::decode_woff2_collection(&coll).expect("decode woff2 collection");
+    let re_coll = fontisan::convert::convert(
+        &ttc,
+        fontisan::convert::Target::Woff2,
+        fontisan::convert::SourceType::Ttc,
+        TS,
+    )
+    .expect("re-encode collection");
+    bodies::check_woff2_collection_roundtrip(&ttc, &re_coll).expect("valid collection roundtrip");
+}
+
+#[test]
+fn instance_property_accepts_zero_glyph_crash_input() {
+    // The exact cargo-fuzz crash artifact (mutated vf-mini with maxp.numGlyphs 0).
+    let raw = seed("malformed-vf-zero-glyphs.ttf");
+    bodies::ffi_instance(&raw);
+    let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
+    let out =
+        fontisan::instance::instance(font, &[]).expect("the instancer accepts the degenerate font");
+    bodies::check_instance_output(font, &out).expect("zero-glyph output is self-consistent");
+    let dir = sfnt_dir_entry(&out, b"maxp");
+    let off = sfnt_u32(&out, dir + 8) as usize;
+    assert_eq!(u16::from_be_bytes([out[off + 4], out[off + 5]]), 0);
+}
+
+#[test]
+fn instance_property_accepts_inherited_gdef_variation_store_crash_input() {
+    // The exact cargo-fuzz crash artifact: mutated vf-mini whose GDEF v1.3
+    // ItemVariationStore is malformed and copied through unchanged because the
+    // Rust instancer does not resolve GDEF variation stores yet.
+    let raw = seed("malformed-gdef-dangling-itemvar.ttf");
+    bodies::ffi_instance(&raw);
+    let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
+    let out = fontisan::instance::instance(font, &[]).expect("the instancer accepts the font");
+    bodies::check_instance_output(font, &out)
+        .expect("inherited GDEF ItemVariationStore must not fail the property");
+
+    // A mutated GDEF variation store that differs from the source is still
+    // checked and rejected.
+    let mut tables = sfnt_tables(&out);
+    let mut mutated = false;
+    for (tag, data) in tables.iter_mut() {
+        if tag == b"GDEF" && data.len() >= 18 {
+            data[14..18].copy_from_slice(&0xFFFFu32.to_be_bytes());
+            mutated = true;
+        }
+    }
+    assert!(mutated, "instanced output kept GDEF");
+    let bad = fix_checksums(assemble(&out, &tables));
+    let err = bodies::check_instance_output(font, &bad)
+        .expect_err("a modified GDEF variation store must fail");
+    assert!(
+        err.contains("dangling") || err.contains("ItemVariationStore"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn woff2_property_accepts_cff_with_invalid_head_loc_format() {
+    // CFF fonts ignore head.indexToLocFormat, so the encoder copies the field;
+    // the round-trip property must not reject a junk source value (> 1).
+    let mut head = vec![0u8; 54];
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[50..52].copy_from_slice(&750u16.to_be_bytes());
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let tables = vec![
+        (*b"CFF ", vec![1u8, 0, 4, 4]),
+        (*b"head", head),
+        (*b"hhea", vec![0u8; 36]),
+        (*b"maxp", maxp),
+    ];
+    let w2 = fontisan::convert::woff2::encode_woff2_tables(tables, Some(0)).expect("encode");
+    let source = fontisan::woff::decode_woff2(&w2).expect("decode");
+    bodies::check_woff2_roundtrip(&source, &w2, Some(0))
+        .expect("CFF round trip passes with a junk head.indexToLocFormat");
+}
+
+#[test]
+fn collection_encoder_rejects_member_without_required_tables() {
+    // The woff2_collection fuzz crash decoded to a collection whose glyf members
+    // had lost maxp; re-encoding must reject it instead of emitting a collection
+    // the decoder refuses.
+    let seed_woff2 = seed("woff2-collection-4members.woff2");
+    let ttc = fontisan::woff::decode_woff2_collection(&seed_woff2).expect("decode collection");
+    let first_off = sfnt_u32(&ttc, 12) as usize;
+    let n = u16::from_be_bytes([ttc[first_off + 4], ttc[first_off + 5]]) as usize;
+
+    let mut broken = ttc.clone();
+    let mut renamed = false;
+    for i in 0..n {
+        let p = first_off + 12 + 16 * i;
+        if &broken[p..p + 4] == b"maxp" {
+            broken[p..p + 4].copy_from_slice(b"Glat");
+            renamed = true;
+            break;
+        }
+    }
+    assert!(renamed, "maxp tag present in member 0");
+    let err = fontisan::convert::convert(
+        &broken,
+        fontisan::convert::Target::Woff2,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect_err("a member without maxp must reject");
+    assert!(err.to_string().contains("missing required table"), "{err}");
+
+    let mut broken = ttc;
+    let mut renamed = false;
+    for i in 0..n {
+        let p = first_off + 12 + 16 * i;
+        if &broken[p..p + 4] == b"loca" {
+            broken[p..p + 4].copy_from_slice(b"locx");
+            renamed = true;
+            break;
+        }
+    }
+    assert!(renamed, "loca tag present in member 0");
+    let err = fontisan::convert::convert(
+        &broken,
+        fontisan::convert::Target::Woff2,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect_err("unpaired glyf/loca must reject");
+    assert!(err.to_string().contains("both glyf and loca"), "{err}");
+}

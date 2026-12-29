@@ -211,6 +211,12 @@ fn encode_tables(
     if !has_cff && !t.contains_key(b"glyf") {
         return Err(Error::new("Font must have either glyf or CFF/CFF2 table"));
     }
+    // WOFF2 requires glyf and loca as a pair (the decoder rejects one without
+    // the other), so an unpaired source is rejected rather than encoded into an
+    // undecodable file.
+    if t.contains_key(b"glyf") != t.contains_key(b"loca") {
+        return Err(Error::new("Font must contain both glyf and loca tables"));
+    }
     let flavor: u32 = if has_cff { 0x4F54_544F } else { 0x0001_0000 };
 
     // EncoderRules: drop DSIG, head flag bit 11, head.modified.
@@ -242,10 +248,11 @@ fn encode_tables(
             target_long,
         )?;
         let out = transform::transform(&canon.glyf, &canon.loca, num_glyphs, target_long)?;
-        if target_long != source_long {
-            let head = t.get_mut(b"head").expect("checked above");
-            head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
-        }
+        // Always write the loca layout actually emitted; valid 0/1 values are
+        // unchanged, while an invalid source value (> 1) is repaired instead of
+        // copied through.
+        let head = t.get_mut(b"head").expect("checked above");
+        head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
         t.insert(*b"glyf", canon.glyf);
         t.remove(b"loca");
         transformed_glyf = Some(out);

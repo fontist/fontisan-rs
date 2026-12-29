@@ -277,6 +277,20 @@ fn prepare(m: &Member, timestamp: i64) -> Result<Prepared, ConvertError> {
         .collect();
     // EncoderRules: drop DSIG, head flag bit 11, head.modified.
     tables.retain(|(t, _)| t != b"DSIG");
+    // Every WOFF2 member needs the core tables (same rule as the single-font
+    // encoder), and glyf/loca must appear as a pair or the decoder rejects the
+    // collection.
+    for req in [b"head", b"hhea", b"maxp"] {
+        if !tables.iter().any(|(t, _)| t == req) {
+            return Err(fail(format!(
+                "Font is missing required table: {}",
+                String::from_utf8_lossy(req)
+            )));
+        }
+    }
+    if tables.iter().any(|(t, _)| t == b"glyf") != tables.iter().any(|(t, _)| t == b"loca") {
+        return Err(fail("Font must contain both glyf and loca tables"));
+    }
     if let Some((_, head)) = tables.iter_mut().find(|(t, _)| t == b"head") {
         if head.len() < w2::HEAD_LEN {
             return Err(fail("head: table too short"));
@@ -305,10 +319,12 @@ fn prepare(m: &Member, timestamp: i64) -> Result<Prepared, ConvertError> {
         if !long && w2::short_loca_overflows(glyf.len(), num_glyphs) {
             (glyf, loca) = w2::canonical_long_loca(&glyf, &loca, num_glyphs).map_err(werr)?;
             long = true;
-            for (t, d) in tables.iter_mut() {
-                if t == b"head" {
-                    d[50..52].copy_from_slice(&1u16.to_be_bytes());
-                }
+        }
+        // Write the loca layout actually emitted; this also repairs an invalid
+        // source indexToLocFormat (> 1) instead of copying it through.
+        for (t, d) in tables.iter_mut() {
+            if t == b"head" {
+                d[50..52].copy_from_slice(&u16::from(long).to_be_bytes());
             }
         }
         let transformed = w2::transform_glyf(&glyf, &loca, num_glyphs, long).map_err(werr)?;
