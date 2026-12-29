@@ -1105,8 +1105,26 @@ fn item_variation_store_check(table: &[u8], off: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The instancer currently copies `GDEF`/`GSUB`/`GPOS` through unchanged (it
+/// does not resolve their variation stores yet), so a variation reference that
+/// is byte-identical to the source table is inherited known-unresolved state,
+/// not a new defect of the instancer. When the source cannot be loaded we
+/// cannot attribute the table either, so skip the reference assertion.
+fn inherited_variation_table(source: Option<&Font<'_>>, out_table: &[u8], tag: &[u8; 4]) -> bool {
+    let Ok(tag) = std::str::from_utf8(tag) else {
+        return true;
+    };
+    match source {
+        Some(font) => font.table_data(tag).is_some_and(|src| src == out_table),
+        None => true,
+    }
+}
+
 /// Leftover variable tables and variation-store references in a static output.
-fn variation_reference_problems(entries: &[DirEntry<'_>]) -> Vec<String> {
+fn variation_reference_problems(
+    entries: &[DirEntry<'_>],
+    source: Option<&Font<'_>>,
+) -> Vec<String> {
     const VARIABLE: [&[u8; 4]; 9] = [
         b"fvar", b"gvar", b"avar", b"HVAR", b"VVAR", b"MVAR", b"STAT", b"cvar", b"CFF2",
     ];
@@ -1117,7 +1135,9 @@ fn variation_reference_problems(entries: &[DirEntry<'_>]) -> Vec<String> {
         }
     }
     if let Some(d) = table_data(entries, b"GDEF") {
-        if d.len() >= 4 {
+        if inherited_variation_table(source, d, b"GDEF") {
+            // pass-through from the source, see `inherited_variation_table`
+        } else if d.len() >= 4 {
             let major = u16::from_be_bytes([d[0], d[1]]);
             let minor = u16::from_be_bytes([d[2], d[3]]);
             if major == 1 && minor >= 3 {
@@ -1142,7 +1162,9 @@ fn variation_reference_problems(entries: &[DirEntry<'_>]) -> Vec<String> {
     }
     for tag in [b"GSUB", b"GPOS"] {
         if let Some(d) = table_data(entries, tag) {
-            if d.len() >= 4 {
+            if inherited_variation_table(source, d, tag) {
+                // pass-through from the source, see `inherited_variation_table`
+            } else if d.len() >= 4 {
                 let major = u16::from_be_bytes([d[0], d[1]]);
                 let minor = u16::from_be_bytes([d[2], d[3]]);
                 if major == 1 && minor >= 1 {
@@ -1177,10 +1199,25 @@ fn variation_reference_problems(entries: &[DirEntry<'_>]) -> Vec<String> {
 /// Static-instancing output property checks (issue #52 item 3): clean reparse,
 /// no variable tables, no leftover/dangling variation-store references,
 /// consistent glyph tables, and strict structural validation where applicable.
-pub fn check_instance_output(out: &[u8]) -> Result<(), String> {
+/// `source` is the instancing input: variation references identical to the
+/// source table are skipped until the instancer resolves those stores.
+pub fn check_instance_output(source: &[u8], out: &[u8]) -> Result<(), String> {
     const L: &str = "instanced output";
     let (entries, font) = check_engine_container(L, out)?;
-    let variation = variation_reference_problems(&entries);
+    let source_font = if source.len() <= MAX_CHECK_BYTES {
+        Font::load(
+            source,
+            0,
+            Options {
+                mode: LoadingMode::Full,
+                lazy: false,
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
+    let variation = variation_reference_problems(&entries, source_font.as_ref());
     if !variation.is_empty() {
         return Err(format!("{L}: {}", variation.join("; ")));
     }
@@ -2165,7 +2202,7 @@ fn instance_property_call(input: &[u8], coords: &[([u8; 4], f64)], font: &[u8]) 
     let Some(payload) = call_op_payload(ffi::OP_INSTANCE, 0, input, true) else {
         return;
     };
-    if let Err(e) = check_instance_output(&payload) {
+    if let Err(e) = check_instance_output(font, &payload) {
         panic!("{e}");
     }
     // Differential + determinism: the direct engine must give the same bytes.

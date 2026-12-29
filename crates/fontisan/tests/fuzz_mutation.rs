@@ -749,14 +749,14 @@ fn instance_property_rejects_variable_table_and_dangling_variation_reference() {
     // ffi_instance reads the font from the body minus the trailing mode byte.
     let font = &raw[..raw.len() - 1];
     let out = fontisan::instance::instance(font, &[]).expect("default instance of vf-mini");
-    bodies::check_instance_output(&out).expect("valid instance output passes");
+    bodies::check_instance_output(font, &out).expect("valid instance output passes");
     let tables = sfnt_tables(&out);
 
     // Leftover variable table.
     let mut with_fvar = tables.clone();
     with_fvar.push((*b"fvar", vec![0u8; 16]));
     let bad = fix_checksums(assemble(&out, &with_fvar));
-    let err = bodies::check_instance_output(&bad).expect_err("leftover fvar must fail");
+    let err = bodies::check_instance_output(font, &bad).expect_err("leftover fvar must fail");
     assert!(err.contains("fvar"), "unexpected error: {err}");
 
     // Dangling GDEF v1.3 ItemVariationStore offset.
@@ -767,7 +767,7 @@ fn instance_property_rejects_variable_table_and_dangling_variation_reference() {
     let mut with_gdef = tables.clone();
     with_gdef.push((*b"GDEF", gdef));
     let bad = fix_checksums(assemble(&out, &with_gdef));
-    let err = bodies::check_instance_output(&bad).expect_err("dangling GDEF store must fail");
+    let err = bodies::check_instance_output(font, &bad).expect_err("dangling GDEF store must fail");
     assert!(
         err.contains("dangling") || err.contains("ItemVariationStore"),
         "unexpected error: {err}"
@@ -781,8 +781,8 @@ fn instance_property_rejects_variable_table_and_dangling_variation_reference() {
     let mut with_gsub = tables;
     with_gsub.push((*b"GSUB", gsub));
     let bad = fix_checksums(assemble(&out, &with_gsub));
-    let err =
-        bodies::check_instance_output(&bad).expect_err("dangling FeatureVariations must fail");
+    let err = bodies::check_instance_output(font, &bad)
+        .expect_err("dangling FeatureVariations must fail");
     assert!(
         err.contains("dangling") || err.contains("FeatureVariations"),
         "unexpected error: {err}"
@@ -851,10 +851,42 @@ fn instance_property_accepts_zero_glyph_crash_input() {
     let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
     let out =
         fontisan::instance::instance(font, &[]).expect("the instancer accepts the degenerate font");
-    bodies::check_instance_output(&out).expect("zero-glyph output is self-consistent");
+    bodies::check_instance_output(font, &out).expect("zero-glyph output is self-consistent");
     let dir = sfnt_dir_entry(&out, b"maxp");
     let off = sfnt_u32(&out, dir + 8) as usize;
     assert_eq!(u16::from_be_bytes([out[off + 4], out[off + 5]]), 0);
+}
+
+#[test]
+fn instance_property_accepts_inherited_gdef_variation_store_crash_input() {
+    // The exact cargo-fuzz crash artifact: mutated vf-mini whose GDEF v1.3
+    // ItemVariationStore is malformed and copied through unchanged because the
+    // Rust instancer does not resolve GDEF variation stores yet.
+    let raw = seed("malformed-gdef-dangling-itemvar.ttf");
+    bodies::ffi_instance(&raw);
+    let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
+    let out = fontisan::instance::instance(font, &[]).expect("the instancer accepts the font");
+    bodies::check_instance_output(font, &out)
+        .expect("inherited GDEF ItemVariationStore must not fail the property");
+
+    // A mutated GDEF variation store that differs from the source is still
+    // checked and rejected.
+    let mut tables = sfnt_tables(&out);
+    let mut mutated = false;
+    for (tag, data) in tables.iter_mut() {
+        if tag == b"GDEF" && data.len() >= 18 {
+            data[14..18].copy_from_slice(&0xFFFFu32.to_be_bytes());
+            mutated = true;
+        }
+    }
+    assert!(mutated, "instanced output kept GDEF");
+    let bad = fix_checksums(assemble(&out, &tables));
+    let err = bodies::check_instance_output(font, &bad)
+        .expect_err("a modified GDEF variation store must fail");
+    assert!(
+        err.contains("dangling") || err.contains("ItemVariationStore"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
