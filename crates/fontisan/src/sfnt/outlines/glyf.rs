@@ -66,3 +66,103 @@ pub(super) fn glyphs<'a>(
         })
         .collect())
 }
+
+/// `SimpleGlyph.parse` as far as hint extraction and validation need it:
+/// returns the instruction stream after validating the header, contour ends,
+/// flags and coordinate runs the way Ruby's parser does. The caller has
+/// checked the 10-byte header and `numberOfContours >= 0`.
+pub(super) fn instructions(glyph: &[u8], glyph_id: usize) -> Result<Vec<u8>, Error> {
+    let num_contours = i16::from_be_bytes([glyph[0], glyph[1]]);
+    if num_contours < 0 {
+        return Err(corrupted(format!(
+            "Simple glyph {glyph_id} has negative contour count: {num_contours}"
+        )));
+    }
+    let contours = num_contours as usize;
+    let mut p = 10usize;
+    let mut ends: Vec<usize> = Vec::new();
+    if contours > 0 {
+        let raw = glyph.get(p..p + contours * 2).ok_or_else(|| {
+            corrupted(format!(
+                "Insufficient contour end data for simple glyph {glyph_id}"
+            ))
+        })?;
+        ends = raw
+            .chunks_exact(2)
+            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+            .collect();
+        p += contours * 2;
+    }
+    let il_raw = glyph.get(p..p + 2).ok_or_else(|| {
+        corrupted(format!(
+            "Insufficient instruction length data for simple glyph {glyph_id}"
+        ))
+    })?;
+    let ilen = usize::from(u16::from_be_bytes([il_raw[0], il_raw[1]]));
+    p += 2;
+    let instructions = if ilen > 0 {
+        let data = glyph.get(p..p + ilen).ok_or_else(|| {
+            corrupted(format!(
+                "Insufficient instruction data for simple glyph {glyph_id}"
+            ))
+        })?;
+        p += ilen;
+        data.to_vec()
+    } else {
+        Vec::new()
+    };
+    if contours == 0 {
+        return Ok(instructions);
+    }
+    let total = ends.last().copied().map_or(0, |e| e + 1);
+    let mut flags: Vec<u8> = Vec::new();
+    while flags.len() < total {
+        let f = *glyph.get(p).ok_or_else(|| {
+            corrupted(format!(
+                "Insufficient flag data for simple glyph {glyph_id}"
+            ))
+        })?;
+        p += 1;
+        flags.push(f);
+        if f & 0x08 != 0 {
+            let repeat = *glyph.get(p).ok_or_else(|| {
+                corrupted(format!(
+                    "Missing repeat count for simple glyph {glyph_id}"
+                ))
+            })?;
+            p += 1;
+            for _ in 0..usize::from(repeat) {
+                flags.push(f);
+            }
+        }
+    }
+    if flags.len() != total {
+        return Err(corrupted(format!(
+            "Flag count mismatch for simple glyph {glyph_id}: expected {total}, got {}",
+            flags.len()
+        )));
+    }
+    for (axis, short_flag, same_flag) in [("x", 0x02u8, 0x10u8), ("y", 0x04u8, 0x20u8)] {
+        for (i, f) in flags.iter().enumerate() {
+            let need = if f & short_flag != 0 {
+                1
+            } else if f & same_flag != 0 {
+                0
+            } else {
+                2
+            };
+            if p + need > glyph.len() {
+                return Err(corrupted(format!(
+                    "Insufficient {axis} coordinate data for simple glyph {glyph_id} at point {i}"
+                )));
+            }
+            p += need;
+        }
+    }
+    if ends.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(corrupted(format!(
+            "Invalid contour end points for simple glyph {glyph_id}: not monotonically increasing"
+        )));
+    }
+    Ok(instructions)
+}

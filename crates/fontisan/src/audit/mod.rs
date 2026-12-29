@@ -51,6 +51,12 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
 /// the `strict` validation profile (`check_by_code`).
 pub const STRICT_REGISTRY: &[(&str, CheckFn)] = &[(strict_spec::CODE, strict_spec::run)];
 
+/// The opt-in `hinting_bytecode` check (profile `hint_bytecode`). Kept out of
+/// [`REGISTRY`] so the default audit profile and its parity goldens stay
+/// unchanged; reached through `check_by_code`.
+pub const HINTING_BYTECODE_REGISTRY: &[(&str, CheckFn)] =
+    &[(hinting_bytecode::CODE, hinting_bytecode::run)];
+
 /// Codes owned by this card's registered checks (parity compares only these).
 pub fn registered_codes() -> Vec<&'static str> {
     REGISTRY.iter().map(|(c, _)| *c).collect()
@@ -64,6 +70,7 @@ pub fn check_by_code(code: &str) -> Option<CheckFn> {
         .iter()
         .chain(fontspector::REGISTRY.iter())
         .chain(STRICT_REGISTRY.iter())
+        .chain(HINTING_BYTECODE_REGISTRY.iter())
         .find(|(c, _)| *c == code)
         .map(|(_, f)| *f)
 }

@@ -37,6 +37,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("layout.yml", include_str!("profiles/layout.yml")),
     ("variable.yml", include_str!("profiles/variable.yml")),
     ("hinting.yml", include_str!("profiles/hinting.yml")),
+    (
+        "hint_bytecode.yml",
+        include_str!("profiles/hint_bytecode.yml"),
+    ),
     ("spec.yml", include_str!("profiles/spec.yml")),
     ("per_table.yml", include_str!("profiles/per_table.yml")),
     (

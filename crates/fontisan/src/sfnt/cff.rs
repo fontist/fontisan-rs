@@ -23,10 +23,31 @@ impl CffNumber {
             Self::Real(r) => r == 0.0,
         }
     }
-    fn as_f64(self) -> f64 {
+    pub(crate) fn as_f64(self) -> f64 {
         match self {
             Self::Int(i) => i as f64,
             Self::Real(r) => r,
+        }
+    }
+    pub(crate) fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(i),
+            Self::Real(r)
+                if r.is_finite()
+                    && r.fract() == 0.0
+                    && r >= i64::MIN as f64
+                    && r < i64::MAX as f64 =>
+            {
+                Some(r as i64)
+            }
+            Self::Real(_) => None,
+        }
+    }
+    /// Ruby's `value.to_s` for a DICT operand (used in verifier messages).
+    pub(crate) fn ruby_to_s(self) -> String {
+        match self {
+            Self::Int(i) => i.to_string(),
+            Self::Real(r) => ruby_float_to_s(r),
         }
     }
     fn from_f64(v: f64) -> Self {
@@ -46,6 +67,42 @@ pub enum CffValue {
     Array(Vec<CffNumber>),
 }
 
+impl CffValue {
+    pub fn scalar(&self) -> Option<CffNumber> {
+        match self {
+            Self::Scalar(n) => Some(*n),
+            Self::Array(_) => None,
+        }
+    }
+    pub fn array(&self) -> Option<&[CffNumber]> {
+        match self {
+            Self::Array(a) => Some(a),
+            Self::Scalar(_) => None,
+        }
+    }
+    /// Ruby's `value.inspect` for DICT operands (used in verifier messages).
+    pub(crate) fn ruby_inspect(&self) -> String {
+        match self {
+            Self::Scalar(n) => n.ruby_to_s(),
+            Self::Array(a) => format!(
+                "[{}]",
+                a.iter()
+                    .map(|n| n.ruby_to_s())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+pub(crate) fn ruby_float_to_s(r: f64) -> String {
+    if r.is_finite() && r.fract() == 0.0 && r.abs() < 1e16 {
+        format!("{r:.1}")
+    } else {
+        r.to_string()
+    }
+}
+
 /// A parsed DICT: `(operator, value)` pairs in program order.
 #[derive(Clone, Debug, Default)]
 pub struct CffDict(Vec<(u16, CffValue)>);
@@ -54,6 +111,27 @@ impl CffDict {
     /// Hash semantics: the last assignment of an operator wins.
     pub fn get(&self, op: u16) -> Option<&CffValue> {
         self.0.iter().rev().find(|(o, _)| *o == op).map(|(_, v)| v)
+    }
+
+    /// The DICT's `(operator, value)` pairs in parse order (duplicates kept).
+    pub fn entries(&self) -> &[(u16, CffValue)] {
+        &self.0
+    }
+
+    /// Ruby Hash insertion order with the last value winning per operator.
+    pub fn unique_entries(&self) -> Vec<(u16, CffValue)> {
+        let mut out: Vec<(u16, CffValue)> = Vec::new();
+        for (op, value) in &self.0 {
+            match out.iter_mut().find(|(o, _)| o == op) {
+                Some(slot) => slot.1 = value.clone(),
+                None => out.push((*op, value.clone())),
+            }
+        }
+        out
+    }
+
+    pub(crate) fn from_entries(entries: Vec<(u16, CffValue)>) -> Self {
+        Self(entries)
     }
 
     /// Build a DICT from CFF2 parser `(operator, operands)` pairs, mapping
@@ -84,6 +162,8 @@ pub struct Cff {
     names: Vec<Vec<u8>>,
     strings: Vec<Vec<u8>>,
     top_dicts: Vec<CffDict>,
+    gsubrs: Vec<Vec<u8>>,
+    gsubr_raw: Vec<u8>,
 }
 
 struct Io<'a> {
@@ -306,7 +386,12 @@ impl Cff {
             )));
         }
         let strings = next(&mut io, &mut pos).map_err(failed)?; // String INDEX
-        next(&mut io, &mut pos).map_err(failed)?; // Global Subr INDEX
+        let gsubr_start = pos;
+        let gsubrs = next(&mut io, &mut pos).map_err(failed)?; // Global Subr INDEX
+        let gsubr_raw = data
+            .get(gsubr_start..pos.min(data.len()))
+            .unwrap_or(&[])
+            .to_vec();
         let top_dicts = tops
             .into_iter()
             .map(|t| dict(t).map_err(failed))
@@ -316,6 +401,8 @@ impl Cff {
             names: names.into_iter().map(<[u8]>::to_vec).collect(),
             strings: strings.into_iter().map(<[u8]>::to_vec).collect(),
             top_dicts,
+            gsubrs: gsubrs.into_iter().map(<[u8]>::to_vec).collect(),
+            gsubr_raw,
         })
     }
 
@@ -492,6 +579,366 @@ impl Cff {
         }
         dict(&self.data[offset..offset.saturating_add(size).min(self.data.len())]).ok()
     }
+
+    /// The raw CFF table bytes.
+    pub fn raw_data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The Global Subr INDEX items.
+    pub fn global_subr_index(&self) -> &[Vec<u8>] {
+        &self.gsubrs
+    }
+
+    /// The raw Global Subr INDEX bytes (for preservation).
+    pub fn global_subr_index_bytes(&self) -> &[u8] {
+        &self.gsubr_raw
+    }
+
+    /// The CharStrings INDEX of Top DICT `top_index`, or `None` when the Top
+    /// DICT has no CharStrings operator. Parse failures are
+    /// `CorruptedTableError` with Ruby's `Failed to parse CharStrings INDEX`
+    /// prefix.
+    pub fn charstrings_index(&self, top_index: usize) -> Result<Option<Vec<&[u8]>>, Error> {
+        let Some(top) = self.top_dicts.get(top_index) else {
+            return Ok(None);
+        };
+        let Some(offset) = top.get(17) else {
+            return Ok(None);
+        };
+        let offset = match offset {
+            CffValue::Scalar(n) => n.as_i64().ok_or_else(|| {
+                Error::new(
+                    ErrorClass::CorruptedTable,
+                    "Failed to parse CharStrings INDEX: no implicit conversion into Integer",
+                )
+            })?,
+            CffValue::Array(_) => {
+                return Err(Error::new(
+                    ErrorClass::CorruptedTable,
+                    "Failed to parse CharStrings INDEX: no implicit conversion of Array into Integer",
+                ));
+            }
+        };
+        let start = usize::try_from(offset).map_err(|_| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                "Failed to parse CharStrings INDEX: negative seek",
+            )
+        })?;
+        let ix = index(&self.data, start).map_err(|m| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                format!("Failed to parse CharStrings INDEX: {m}"),
+            )
+        })?;
+        Ok(Some(
+            ix.items.iter().map(|&(s, e)| &self.data[s..e]).collect(),
+        ))
+    }
+
+    /// The FDArray (Font DICTs) of Top DICT `top_index`; empty when the font
+    /// has no FDArray operator.
+    pub fn font_dicts(&self, top_index: usize) -> Result<Vec<CffDict>, Error> {
+        let Some(top) = self.top_dicts.get(top_index) else {
+            return Ok(Vec::new());
+        };
+        let Some(offset) = top.get(0x0C24) else {
+            return Ok(Vec::new());
+        };
+        let offset = offset.scalar().and_then(CffNumber::as_i64).ok_or_else(|| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                "Failed to parse FDArray: no implicit conversion into Integer",
+            )
+        })?;
+        let start = usize::try_from(offset).map_err(|_| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                "Failed to parse FDArray: negative seek",
+            )
+        })?;
+        let ix = index(&self.data, start).map_err(|m| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                format!("Failed to parse FDArray: {m}"),
+            )
+        })?;
+        ix.items
+            .iter()
+            .map(|&(s, e)| {
+                dict(&self.data[s..e]).map_err(|m| {
+                    Error::new(
+                        ErrorClass::CorruptedTable,
+                        format!("Failed to parse FDArray: {m}"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The FDSelect assignment per glyph, or `None` when the Top DICT has no
+    /// FDSelect operator.
+    pub fn fd_select(&self, top_index: usize) -> Result<Option<Vec<u16>>, Error> {
+        let Some(top) = self.top_dicts.get(top_index) else {
+            return Ok(None);
+        };
+        let Some(offset) = top.get(0x0C25) else {
+            return Ok(None);
+        };
+        let offset = offset.scalar().and_then(CffNumber::as_i64).ok_or_else(|| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                "Failed to parse FDSelect: no implicit conversion into Integer",
+            )
+        })?;
+        let start = usize::try_from(offset).map_err(|_| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                "Failed to parse FDSelect: negative seek",
+            )
+        })?;
+        let count = match self.charstrings_index(top_index) {
+            Ok(Some(items)) => items.len(),
+            Ok(None) => 0,
+            Err(e) => {
+                return Err(Error::new(
+                    ErrorClass::CorruptedTable,
+                    format!("Failed to parse FDSelect: {}", e.message),
+                ));
+            }
+        };
+        parse_fd_select(&self.data, start, count).map(Some)
+    }
+
+    /// The Private DICT bytes named by a Private operator value (`[size,
+    /// offset]`). `None` when the value is not a two-number array, the size is
+    /// non-positive, the offset is negative, or the offset runs past the table.
+    pub fn private_dict_bytes(&self, info: &CffValue) -> Option<&[u8]> {
+        let (size, offset) = private_info(info)?;
+        if size <= 0 || offset < 0 {
+            return None;
+        }
+        let start = usize::try_from(offset).ok()?;
+        let size = usize::try_from(size).ok()?;
+        if start > self.data.len() {
+            return None;
+        }
+        let end = start.saturating_add(size).min(self.data.len());
+        Some(&self.data[start..end])
+    }
+
+    /// Parse a CFF1 Private DICT's bytes into its raw operator/value pairs.
+    pub fn parse_private_dict(data: &[u8]) -> Result<CffPrivateDict, Error> {
+        dict(data)
+            .map(|ops| CffPrivateDict { ops })
+            .map_err(|m| Error::new(ErrorClass::CorruptedTable, m))
+    }
+
+    /// Ruby `parse_private_source`: the Private DICT and Local Subr INDEX for
+    /// a Private operator value. Returns `Ok(None)` when the value is not a
+    /// valid `[size, offset]` pair, and an `Err` for a malformed Private DICT
+    /// (or a non-integer `Subrs` value, which raises in Ruby).
+    pub fn private_source<'a>(
+        &'a self,
+        info: Option<&CffValue>,
+    ) -> Result<Option<CffPrivateSource<'a>>, Error> {
+        let Some(info) = info else {
+            return Ok(None);
+        };
+        let Some((size, offset)) = private_info(info) else {
+            return Ok(None);
+        };
+        if size <= 0 || offset < 0 {
+            return Ok(None);
+        }
+        let Some(start) = usize::try_from(offset).ok() else {
+            return Ok(None);
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return Ok(None);
+        };
+        if start > self.data.len() {
+            return Ok(None);
+        }
+        let end = start.saturating_add(size).min(self.data.len());
+        let bytes = &self.data[start..end];
+        let private = CffPrivateDict::parse(bytes)?;
+        let mut local_subrs = None;
+        match private.get(19) {
+            None => {}
+            Some(CffValue::Scalar(CffNumber::Int(v))) if *v > 0 => {
+                let abs = start.saturating_add(usize::try_from(*v).unwrap_or(usize::MAX));
+                if let Ok(ix) = index(&self.data, abs) {
+                    local_subrs =
+                        Some(ix.items.iter().map(|&(s, e)| &self.data[s..e]).collect());
+                }
+            }
+            Some(CffValue::Scalar(_)) => {}
+            Some(CffValue::Array(_)) => {
+                return Err(Error::new(
+                    ErrorClass::NoMethod,
+                    "undefined method 'positive?' for an instance of Array",
+                ));
+            }
+        }
+        Ok(Some(CffPrivateSource {
+            private,
+            private_offset: start,
+            local_subrs,
+        }))
+    }
+
+    /// The raw Local Subr INDEX bytes for a Private DICT at `private_offset`
+    /// with a `Subrs` offset, when it parses and is non-empty (Ruby's
+    /// `local_bytes = ... if index.count.positive?`).
+    pub fn local_subr_index_bytes(
+        &self,
+        private_offset: usize,
+        subrs_offset: i64,
+    ) -> Option<&[u8]> {
+        if subrs_offset < 0 {
+            return None;
+        }
+        let abs = private_offset.checked_add(usize::try_from(subrs_offset).ok()?)?;
+        let ix = index(&self.data, abs).ok()?;
+        if ix.items.is_empty() {
+            return None;
+        }
+        self.data.get(abs..ix.end)
+    }
+}
+
+/// A parsed CFF1 Private DICT (raw operator/value pairs).
+#[derive(Clone, Debug, Default)]
+pub struct CffPrivateDict {
+    ops: CffDict,
+}
+
+impl CffPrivateDict {
+    pub(crate) fn from_entries(entries: Vec<(u16, CffValue)>) -> Self {
+        Self {
+            ops: CffDict::from_entries(entries),
+        }
+    }
+
+    pub fn get(&self, op: u16) -> Option<&CffValue> {
+        self.ops.get(op)
+    }
+
+    pub fn entries(&self) -> &[(u16, CffValue)] {
+        self.ops.entries()
+    }
+
+    pub fn unique_entries(&self) -> Vec<(u16, CffValue)> {
+        self.ops.unique_entries()
+    }
+}
+
+/// A Private DICT source and its Local Subr INDEX.
+#[derive(Clone, Debug)]
+pub struct CffPrivateSource<'a> {
+    pub private: CffPrivateDict,
+    pub private_offset: usize,
+    pub local_subrs: Option<Vec<&'a [u8]>>,
+}
+
+fn private_info(info: &CffValue) -> Option<(i64, i64)> {
+    let CffValue::Array(values) = info else {
+        return None;
+    };
+    let [size, offset] = values.as_slice() else {
+        return None;
+    };
+    let as_int = |n: &CffNumber| -> Option<i64> {
+        match n {
+            CffNumber::Int(i) => Some(*i),
+            CffNumber::Real(r) => {
+                if r.is_finite() && r.fract() == 0.0 {
+                    Some(*r as i64)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    Some((as_int(size)?, as_int(offset)?))
+}
+
+fn parse_fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> Result<Vec<u16>, Error> {
+    let wrap = |m: String| Error::new(ErrorClass::CorruptedTable, format!("Failed to parse FDSelect: {m}"));
+    let slice = |pos: usize, n: usize| -> Result<&[u8], Error> {
+        pos.checked_add(n)
+            .and_then(|end| data.get(pos..end))
+            .ok_or_else(|| wrap("Unexpected end of FDSelect".to_string()))
+    };
+    let format = *data
+        .get(offset)
+        .ok_or_else(|| wrap("Unexpected end of FDSelect".to_string()))?;
+    match format {
+        0 => Ok(slice(offset + 1, num_glyphs)?
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect()),
+        3 => {
+            let mut pos = offset + 1;
+            let count = usize::from(u16::from_be_bytes(
+                slice(pos, 2)?.try_into().unwrap(),
+            ));
+            pos += 2;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bytes = slice(pos, 3)?;
+                ranges.push((
+                    usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+                    u16::from(bytes[2]),
+                ));
+                pos += 3;
+            }
+            let sentinel = usize::from(u16::from_be_bytes(
+                slice(pos, 2)?.try_into().unwrap(),
+            ));
+            Ok(expand_ranges(num_glyphs, &ranges, sentinel))
+        }
+        4 => {
+            let mut pos = offset + 1;
+            let bytes = slice(pos, 4)?;
+            let count = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            pos += 4;
+            let mut ranges = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bytes = slice(pos, 6)?;
+                ranges.push((
+                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
+                    u16::from_be_bytes([bytes[4], bytes[5]]),
+                ));
+                pos += 6;
+            }
+            let bytes = slice(pos, 4)?;
+            let sentinel = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            Ok(expand_ranges(num_glyphs, &ranges, sentinel))
+        }
+        other => Err(wrap(format!("Invalid FDSelect format: {other}"))),
+    }
+}
+
+fn expand_ranges(num_glyphs: usize, ranges: &[(usize, u16)], sentinel: usize) -> Vec<u16> {
+    let mut out = vec![0u16; num_glyphs];
+    for (i, &(first, fd)) in ranges.iter().enumerate() {
+        if first >= num_glyphs {
+            continue;
+        }
+        let limit = if i + 1 < ranges.len() {
+            ranges[i + 1].0
+        } else {
+            sentinel
+        };
+        let stop = limit.min(num_glyphs);
+        if stop > first {
+            out[first..stop].fill(fd);
+        }
+    }
+    out
 }
 
 impl Font<'_> {

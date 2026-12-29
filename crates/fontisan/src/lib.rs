@@ -11,6 +11,7 @@ pub mod audit;
 mod cffread;
 pub mod convert;
 pub mod dfont;
+pub mod hints;
 mod error_kind;
 pub use error_kind::ErrorKind;
 pub mod indexability;

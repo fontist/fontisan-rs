@@ -7,6 +7,8 @@
 //! (`outline_data`), matching the glyf, CFF and CFF2 walks the facade uses.
 mod cff;
 mod cff2;
+
+pub(crate) use cff2::{Cff2HintData, Cff2PrivateSource, cff2_hint_data};
 mod charstring;
 mod glyf;
 mod points;
@@ -131,6 +133,55 @@ impl Outlines<'_> {
                 })?;
                 charstring::decode_glyph(bytes, state, glyph_id)
             }
+        }
+    }
+
+    /// Per-glyph TrueType hinting instructions (`SimpleGlyph#instructions` /
+    /// `CompoundGlyph#instructions`): the simple glyph's instruction stream or
+    /// the composite glyph's trailing instruction block. `Ok(vec![])` for an
+    /// empty glyph or one with no instructions; errors are Ruby's glyf parse
+    /// failures.
+    pub fn glyf_instructions(&self, glyph_id: usize) -> Result<Vec<u8>, Error> {
+        if self.kind != OutlineKind::Glyf {
+            return Err(Error::new(
+                ErrorClass::Unsupported,
+                "glyf instructions exist only for glyf outlines",
+            ));
+        }
+        let glyph = self.glyphs.get(glyph_id).ok_or_else(|| {
+            Error::new(
+                ErrorClass::CorruptedTable,
+                format!("glyph id {glyph_id} is out of range"),
+            )
+        })?;
+        if glyph.is_empty() {
+            return Ok(Vec::new());
+        }
+        if glyph.len() < 10 {
+            return Err(Error::new(
+                ErrorClass::CorruptedTable,
+                format!(
+                    "Insufficient glyph data for glyph {glyph_id}: need at least 10 bytes, got {}",
+                    glyph.len()
+                ),
+            ));
+        }
+        let num_contours = i16::from_be_bytes([glyph[0], glyph[1]]);
+        if num_contours == -1 {
+            Ok(self
+                .glyf_composite(glyph_id)?
+                .map(|c| c.instructions)
+                .unwrap_or_default())
+        } else if num_contours >= 0 {
+            glyf::instructions(glyph, glyph_id)
+        } else {
+            Err(Error::new(
+                ErrorClass::CorruptedTable,
+                format!(
+                    "Invalid numberOfContours for glyph {glyph_id}: {num_contours}. \
+                     Must be >= 0 for simple glyphs or -1 for compound glyphs."
+                ),
+            ))
         }
     }
 
@@ -375,6 +426,19 @@ impl Outlines<'_> {
         }
         h.finalize().into()
     }
+}
+
+/// Slice `glyf` into per-glyph ranges using `loca`, exactly as Ruby's
+/// `Tables::Glyf#glyph_for` does (short loca offsets scaled by 2, a range
+/// running past the table cut short). The hint-loss policy uses this to walk
+/// glyphs without a loaded [`Font`].
+pub(crate) fn glyf_slices<'a>(
+    glyf: &'a [u8],
+    loca: &[u8],
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+) -> Result<Vec<&'a [u8]>, Error> {
+    glyf::glyphs(glyf, loca, index_to_loc_format, num_glyphs)
 }
 
 /// The 10-byte `glyf` glyph header (`numberOfContours`, bounding box).
