@@ -75,19 +75,80 @@ fn write_coverage(glyphs: &[u16]) -> Vec<u8> {
     out
 }
 
-fn read_class_def(data: &[u8], off: usize) -> Option<BTreeMap<u16, u16>> {
-    let mut map = BTreeMap::new();
+enum ClassDef {
+    Format1 {
+        start: u16,
+        classes: Vec<u16>,
+    },
+    Format2 {
+        ranges: Vec<(u16, u16, u16)>,
+        sorted: bool,
+    },
+}
+
+impl ClassDef {
+    fn get(&self, g: u16) -> u16 {
+        match self {
+            ClassDef::Format1 { start, classes } => {
+                let idx = usize::from(g.wrapping_sub(*start));
+                classes.get(idx).copied().unwrap_or(0)
+            }
+            ClassDef::Format2 { ranges, sorted } => {
+                if !*sorted {
+                    let mut out = 0;
+                    for &(s, e, c) in ranges {
+                        if g >= s && g <= e {
+                            out = c;
+                        }
+                    }
+                    return out;
+                }
+                let idx = ranges.partition_point(|&(s, _, _)| s <= g);
+                if idx == 0 {
+                    return 0;
+                }
+                let (s, e, c) = ranges[idx - 1];
+                if g >= s && g <= e { c } else { 0 }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn to_map(&self) -> BTreeMap<u16, u16> {
+        let mut out = BTreeMap::new();
+        match self {
+            ClassDef::Format1 { start, classes } => {
+                for (i, c) in classes.iter().enumerate() {
+                    out.insert(start.wrapping_add(i as u16), *c);
+                }
+            }
+            ClassDef::Format2 { ranges, .. } => {
+                for &(s, e, c) in ranges {
+                    for g in s..=e {
+                        out.insert(g, c);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn read_class_def(data: &[u8], off: usize) -> Option<ClassDef> {
     match u16be(data, off)? {
         1 => {
             let start = u16be(data, off + 2)?;
             let count = usize::from(u16be(data, off + 4)?);
+            let mut classes = Vec::with_capacity(count);
             for i in 0..count {
-                let class = u16be(data, off + 6 + i * 2)?;
-                map.insert(start.wrapping_add(i as u16), class);
+                classes.push(u16be(data, off + 6 + i * 2)?);
             }
+            Some(ClassDef::Format1 { start, classes })
         }
         2 => {
             let count = usize::from(u16be(data, off + 2)?);
+            let mut ranges: Vec<(u16, u16, u16)> = Vec::with_capacity(count);
+            let mut sorted = true;
             for i in 0..count {
                 let base = off + 4 + i * 6;
                 let start = u16be(data, base)?;
@@ -96,14 +157,18 @@ fn read_class_def(data: &[u8], off: usize) -> Option<BTreeMap<u16, u16>> {
                 if end < start {
                     return None;
                 }
-                for g in start..=end {
-                    map.insert(g, class);
+                if i > 0 {
+                    let prev = ranges[i - 1];
+                    if start <= prev.1 {
+                        sorted = false;
+                    }
                 }
+                ranges.push((start, end, class));
             }
+            Some(ClassDef::Format2 { ranges, sorted })
         }
-        _ => return None,
+        _ => None,
     }
-    Some(map)
 }
 
 fn write_class_def(map: &BTreeMap<u16, u16>) -> Vec<u8> {
@@ -1205,7 +1270,7 @@ fn subset_ligature_subst(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn remap_class_def(cd_old: &BTreeMap<u16, u16>, mapping: &Mapping) -> BTreeMap<u16, u16> {
+fn remap_class_def(cd_old: &ClassDef, mapping: &Mapping) -> BTreeMap<u16, u16> {
     let mut new = BTreeMap::new();
     for g in &mapping.old_ids {
         let Ok(g16) = u16::try_from(*g) else {
@@ -1217,14 +1282,15 @@ fn remap_class_def(cd_old: &BTreeMap<u16, u16>, mapping: &Mapping) -> BTreeMap<u
         let Ok(ng16) = u16::try_from(ng) else {
             continue;
         };
-        if let Some(c) = cd_old.get(&g16) {
-            new.insert(ng16, *c);
+        let c = cd_old.get(g16);
+        if c != 0 {
+            new.insert(ng16, c);
         }
     }
     new
 }
 
-fn present_classes(cd: &BTreeMap<u16, u16>, mapping: &Mapping) -> BTreeSet<u16> {
+fn present_classes(cd: &ClassDef, mapping: &Mapping) -> BTreeSet<u16> {
     mapping.old_ids.iter().map(|g| class_of(cd, *g)).collect()
 }
 
@@ -2162,8 +2228,8 @@ fn subset_pair_pos_format2(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     if cov_old.is_empty() {
         return None;
     }
-    let c1 = |g: u16| cd1.get(&g).copied().unwrap_or(0) as usize;
-    let c2 = |g: u16| cd2.get(&g).copied().unwrap_or(0) as usize;
+    let c1 = |g: u16| usize::from(cd1.get(g));
+    let c2 = |g: u16| usize::from(cd2.get(g));
     let used1: BTreeSet<usize> = cov_old.iter().map(|g| c1(*g)).collect();
     let used2: BTreeSet<usize> = retained.iter().map(|g| c2(*g)).collect();
     let map1: BTreeMap<usize, usize> = used1.iter().enumerate().map(|(n, o)| (*o, n)).collect();
@@ -2871,8 +2937,9 @@ pub(crate) fn subset_gdef(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
             let Some(ng) = mapping.new_id(*g) else {
                 continue;
             };
-            if let Some(c) = old.get(&g16) {
-                new.insert(ng as u16, *c);
+            let c = old.get(g16);
+            if c != 0 {
+                new.insert(ng as u16, c);
             }
         }
         Some(new)
@@ -2887,8 +2954,9 @@ pub(crate) fn subset_gdef(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
             let Some(ng) = mapping.new_id(*g) else {
                 continue;
             };
-            if let Some(c) = old.get(&g16) {
-                new.insert(ng as u16, *c);
+            let c = old.get(g16);
+            if c != 0 {
+                new.insert(ng as u16, c);
             }
         }
         Some(new)
@@ -3106,18 +3174,15 @@ fn accepted(g: u32, targets: Option<&BTreeSet<u32>>, glyphs: &BTreeSet<u32>) -> 
     glyphs.contains(&g) && targets.is_none_or(|t| t.contains(&g))
 }
 
-fn class_of(cd: &BTreeMap<u16, u16>, g: u32) -> u16 {
-    u16::try_from(g)
-        .ok()
-        .and_then(|g| cd.get(&g).copied())
-        .unwrap_or(0)
+fn class_of(cd: &ClassDef, g: u32) -> u16 {
+    u16::try_from(g).map(|g| cd.get(g)).unwrap_or(0)
 }
 
-fn retained_classes(cd: &BTreeMap<u16, u16>, glyphs: &BTreeSet<u32>) -> BTreeSet<u16> {
+fn retained_classes(cd: &ClassDef, glyphs: &BTreeSet<u32>) -> BTreeSet<u16> {
     glyphs.iter().map(|g| class_of(cd, *g)).collect()
 }
 
-fn retained_in_class(cd: &BTreeMap<u16, u16>, glyphs: &BTreeSet<u32>, class: u16) -> Vec<u32> {
+fn retained_in_class(cd: &ClassDef, glyphs: &BTreeSet<u32>, class: u16) -> Vec<u32> {
     glyphs
         .iter()
         .copied()
@@ -3751,9 +3816,9 @@ impl<'a> GsubReader<'a> {
         &self,
         rule: usize,
         first: u32,
-        bt_cd: &BTreeMap<u16, u16>,
-        in_cd: &BTreeMap<u16, u16>,
-        lk_cd: &BTreeMap<u16, u16>,
+        bt_cd: &ClassDef,
+        in_cd: &ClassDef,
+        lk_cd: &ClassDef,
         bt_present: &BTreeSet<u16>,
         in_present: &BTreeSet<u16>,
         lk_present: &BTreeSet<u16>,
@@ -4112,7 +4177,7 @@ mod tests {
 
         let map: BTreeMap<u16, u16> = [(1, 2), (2, 2), (5, 3)].into_iter().collect();
         let bytes = write_class_def(&map);
-        assert_eq!(read_class_def(&bytes, 0), Some(map));
+        assert_eq!(read_class_def(&bytes, 0).map(|cd| cd.to_map()), Some(map));
 
         let mut fmt1 = Vec::new();
         p16(&mut fmt1, 1);
@@ -4122,9 +4187,9 @@ mod tests {
         p16(&mut fmt1, 0);
         p16(&mut fmt1, 2);
         let got = read_class_def(&fmt1, 0).unwrap();
-        assert_eq!(got.get(&10), Some(&1));
-        assert_eq!(got.get(&11), Some(&0));
-        assert_eq!(got.get(&12), Some(&2));
+        assert_eq!(got.get(10), 1);
+        assert_eq!(got.get(11), 0);
+        assert_eq!(got.get(12), 2);
     }
 
     #[test]
@@ -4294,7 +4359,8 @@ mod tests {
         assert_eq!(u32be(&out, 0), Some(0x0001_0000));
         let class_out = usize::from(u16be(&out, 4).unwrap());
         let got = read_class_def(&out, class_out).unwrap();
-        assert_eq!(got, [(1u16, 1u16)].into_iter().collect());
+        assert_eq!(got.get(1), 1);
+        assert_eq!(got.get(5), 0);
         assert_eq!(out.len(), 22);
         assert!(!out.windows(8).any(|w| w == item));
     }
