@@ -276,3 +276,39 @@ fn composite_instruction_flag_on_non_last_component_round_trips() {
         .expect("encoder accepts the composite");
     fontisan::woff::decode_woff2(&w2).expect("encoded WOFF2 must decode");
 }
+
+#[test]
+fn encode_normalizes_invalid_head_index_to_loc_format() {
+    // A glyf source whose head.indexToLocFormat is not 0/1 (nonzero = long) is
+    // normalised to the layout actually emitted instead of copied through.
+    let mut head = vec![0u8; 54];
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[50..52].copy_from_slice(&3u16.to_be_bytes());
+    let mut hhea = vec![0u8; 36];
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let mut glyph = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+    glyph.extend_from_slice(&[0; 4]);
+    glyph.push(0);
+    assert_eq!(glyph.len(), 20);
+    let loca = [0u32.to_be_bytes(), 20u32.to_be_bytes()].concat();
+    let tables = vec![
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"maxp", maxp),
+        (*b"glyf", glyph),
+        (*b"loca", loca),
+    ];
+    let w2 = fontisan::convert::woff2::encode_woff2_tables(tables, Some(0)).expect("encode");
+    let decoded = fontisan::woff::decode_woff2(&w2).expect("decode");
+    let n = u16::from_be_bytes([decoded[4], decoded[5]]) as usize;
+    let h = (0..n)
+        .map(|i| 12 + 16 * i)
+        .find(|&p| &decoded[p..p + 4] == b"head")
+        .expect("head table");
+    let hoff = u32::from_be_bytes(decoded[h + 8..h + 12].try_into().unwrap()) as usize;
+    let loc = u16::from_be_bytes([decoded[hoff + 50], decoded[hoff + 51]]);
+    assert!(loc <= 1, "head.indexToLocFormat is {loc}, expected 0 or 1");
+}

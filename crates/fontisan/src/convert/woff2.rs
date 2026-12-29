@@ -248,10 +248,11 @@ fn encode_tables(
             target_long,
         )?;
         let out = transform::transform(&canon.glyf, &canon.loca, num_glyphs, target_long)?;
-        if target_long != source_long {
-            let head = t.get_mut(b"head").expect("checked above");
-            head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
-        }
+        // Always write the loca layout actually emitted; valid 0/1 values are
+        // unchanged, while an invalid source value (> 1) is repaired instead of
+        // copied through.
+        let head = t.get_mut(b"head").expect("checked above");
+        head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
         t.insert(*b"glyf", canon.glyf);
         t.remove(b"loca");
         transformed_glyf = Some(out);

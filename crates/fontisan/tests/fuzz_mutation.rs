@@ -842,3 +842,90 @@ fn woff_roundtrip_properties_accept_valid_outputs_and_reject_mismatch() {
     .expect("re-encode collection");
     bodies::check_woff2_collection_roundtrip(&ttc, &re_coll).expect("valid collection roundtrip");
 }
+
+#[test]
+fn instance_property_accepts_zero_glyph_crash_input() {
+    // The exact cargo-fuzz crash artifact (mutated vf-mini with maxp.numGlyphs 0).
+    let raw = seed("malformed-vf-zero-glyphs.ttf");
+    bodies::ffi_instance(&raw);
+    let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
+    let out =
+        fontisan::instance::instance(font, &[]).expect("the instancer accepts the degenerate font");
+    bodies::check_instance_output(&out).expect("zero-glyph output is self-consistent");
+    let dir = sfnt_dir_entry(&out, b"maxp");
+    let off = sfnt_u32(&out, dir + 8) as usize;
+    assert_eq!(u16::from_be_bytes([out[off + 4], out[off + 5]]), 0);
+}
+
+#[test]
+fn woff2_property_accepts_cff_with_invalid_head_loc_format() {
+    // CFF fonts ignore head.indexToLocFormat, so the encoder copies the field;
+    // the round-trip property must not reject a junk source value (> 1).
+    let mut head = vec![0u8; 54];
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[50..52].copy_from_slice(&750u16.to_be_bytes());
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let tables = vec![
+        (*b"CFF ", vec![1u8, 0, 4, 4]),
+        (*b"head", head),
+        (*b"hhea", vec![0u8; 36]),
+        (*b"maxp", maxp),
+    ];
+    let w2 = fontisan::convert::woff2::encode_woff2_tables(tables, Some(0)).expect("encode");
+    let source = fontisan::woff::decode_woff2(&w2).expect("decode");
+    bodies::check_woff2_roundtrip(&source, &w2, Some(0))
+        .expect("CFF round trip passes with a junk head.indexToLocFormat");
+}
+
+#[test]
+fn collection_encoder_rejects_member_without_required_tables() {
+    // The woff2_collection fuzz crash decoded to a collection whose glyf members
+    // had lost maxp; re-encoding must reject it instead of emitting a collection
+    // the decoder refuses.
+    let seed_woff2 = seed("woff2-collection-4members.woff2");
+    let ttc = fontisan::woff::decode_woff2_collection(&seed_woff2).expect("decode collection");
+    let first_off = sfnt_u32(&ttc, 12) as usize;
+    let n = u16::from_be_bytes([ttc[first_off + 4], ttc[first_off + 5]]) as usize;
+
+    let mut broken = ttc.clone();
+    let mut renamed = false;
+    for i in 0..n {
+        let p = first_off + 12 + 16 * i;
+        if &broken[p..p + 4] == b"maxp" {
+            broken[p..p + 4].copy_from_slice(b"Glat");
+            renamed = true;
+            break;
+        }
+    }
+    assert!(renamed, "maxp tag present in member 0");
+    let err = fontisan::convert::convert(
+        &broken,
+        fontisan::convert::Target::Woff2,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect_err("a member without maxp must reject");
+    assert!(err.to_string().contains("missing required table"), "{err}");
+
+    let mut broken = ttc;
+    let mut renamed = false;
+    for i in 0..n {
+        let p = first_off + 12 + 16 * i;
+        if &broken[p..p + 4] == b"loca" {
+            broken[p..p + 4].copy_from_slice(b"locx");
+            renamed = true;
+            break;
+        }
+    }
+    assert!(renamed, "loca tag present in member 0");
+    let err = fontisan::convert::convert(
+        &broken,
+        fontisan::convert::Target::Woff2,
+        fontisan::convert::SourceType::Ttc,
+        1_735_689_600,
+    )
+    .expect_err("unpaired glyf/loca must reject");
+    assert!(err.to_string().contains("both glyf and loca"), "{err}");
+}

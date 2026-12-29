@@ -1190,9 +1190,6 @@ pub fn check_instance_output(out: &[u8]) -> Result<(), String> {
     let maxp = table_data(&entries, b"maxp").ok_or_else(|| format!("{L}: maxp missing"))?;
     let num_glyphs =
         be_u16(maxp, 4).ok_or_else(|| format!("{L}: maxp is too short for numGlyphs"))?;
-    if num_glyphs == 0 {
-        return Err(format!("{L}: maxp.numGlyphs is 0"));
-    }
     let head = table_data(&entries, b"head").ok_or_else(|| format!("{L}: head missing"))?;
     let loc_fmt =
         be_u16(head, 50).ok_or_else(|| format!("{L}: head is too short for indexToLocFormat"))?;
@@ -1204,12 +1201,44 @@ pub fn check_instance_output(out: &[u8]) -> Result<(), String> {
     let hhea = table_data(&entries, b"hhea").ok_or_else(|| format!("{L}: hhea missing"))?;
     let nhm =
         be_u16(hhea, 34).ok_or_else(|| format!("{L}: hhea is too short for numberOfHMetrics"))?;
+    let hmtx = table_data(&entries, b"hmtx").ok_or_else(|| format!("{L}: hmtx missing"))?;
+    let glyf = table_data(&entries, b"glyf").ok_or_else(|| format!("{L}: glyf missing"))?;
+    let loca = table_data(&entries, b"loca").ok_or_else(|| format!("{L}: loca missing"))?;
+    if num_glyphs == 0 {
+        // A malformed input with maxp.numGlyphs = 0 makes the instancer emit a
+        // degenerate but self-consistent output (no glyphs, nhm 0, empty hmtx
+        // and glyf, one zero loca entry). Strict glyph/structural validation
+        // only applies to real fonts; the body separately checks that a real
+        // input never loses glyphs.
+        if nhm != 0 {
+            return Err(format!(
+                "{L}: hhea.numberOfHMetrics is {nhm} for a zero-glyph output"
+            ));
+        }
+        if !hmtx.is_empty() {
+            return Err(format!(
+                "{L}: hmtx is {} bytes for a zero-glyph output",
+                hmtx.len()
+            ));
+        }
+        if !glyf.is_empty() {
+            return Err(format!(
+                "{L}: glyf is {} bytes for a zero-glyph output",
+                glyf.len()
+            ));
+        }
+        if loca.len() != 4 || loca.iter().any(|&b| b != 0) {
+            return Err(format!(
+                "{L}: loca is {loca:?} for a zero-glyph output, expected [0, 0, 0, 0]"
+            ));
+        }
+        return Ok(());
+    }
     if nhm == 0 || nhm > num_glyphs {
         return Err(format!(
             "{L}: hhea.numberOfHMetrics {nhm} out of range 1..={num_glyphs}"
         ));
     }
-    let hmtx = table_data(&entries, b"hmtx").ok_or_else(|| format!("{L}: hmtx missing"))?;
     let need = 4 * usize::from(nhm) + 2 * usize::from(num_glyphs - nhm);
     if hmtx.len() < need {
         return Err(format!(
@@ -1217,8 +1246,6 @@ pub fn check_instance_output(out: &[u8]) -> Result<(), String> {
             hmtx.len()
         ));
     }
-    let glyf = table_data(&entries, b"glyf").ok_or_else(|| format!("{L}: glyf missing"))?;
-    let loca = table_data(&entries, b"loca").ok_or_else(|| format!("{L}: loca missing"))?;
     check_glyf_loca(L, glyf, loca, true, usize::from(num_glyphs))?;
     check_structural_profile(L, &font, &entries)?;
     Ok(())
@@ -1280,10 +1307,15 @@ fn compare_woff2_head(
             return Err(format!("{label}: head.modified is {got}, expected {want}"));
         }
     }
-    let loc = be_u16(dst, 50).unwrap_or(2);
-    if loc > 1 {
+    // indexToLocFormat only drives glyf/loca decode. The encoder normalises it
+    // when it rewrites glyf, but for CFF fonts it copies the source field as
+    // is; an invalid source value (> 1) may therefore be copied verbatim. A
+    // valid source value must stay valid.
+    let src_loc = be_u16(src, 50).unwrap_or(2);
+    let dst_loc = be_u16(dst, 50).unwrap_or(2);
+    if src_loc <= 1 && dst_loc > 1 {
         return Err(format!(
-            "{label}: head.indexToLocFormat is {loc}, expected 0 or 1"
+            "{label}: head.indexToLocFormat changed from {src_loc} to {dst_loc}"
         ));
     }
     Ok(())
@@ -1321,18 +1353,22 @@ fn compare_woff2_glyf(
     src: &BTreeMap<[u8; 4], Vec<u8>>,
     dst: &BTreeMap<[u8; 4], Vec<u8>>,
 ) -> Result<(), String> {
-    // The encoder drops empty tables before transforming, so treat an empty
-    // glyf/loca as absent here.
-    let present =
-        |m: &BTreeMap<[u8; 4], Vec<u8>>, tag: &[u8]| m.get(tag).is_some_and(|d| !d.is_empty());
+    // The encoder drops empty tables before transforming, while a glyph table
+    // whose glyphs all decode to empty may come back with zero bytes; compare
+    // key presence first and the glyphs themselves semantically below.
     let src_has = (
-        present(src, b"glyf".as_slice()),
-        present(src, b"loca".as_slice()),
+        src.contains_key(b"glyf".as_slice()),
+        src.contains_key(b"loca".as_slice()),
     );
     let dst_has = (
-        present(dst, b"glyf".as_slice()),
-        present(dst, b"loca".as_slice()),
+        dst.contains_key(b"glyf".as_slice()),
+        dst.contains_key(b"loca".as_slice()),
     );
+    let src_empty = src.get(b"glyf".as_slice()).is_some_and(|d| d.is_empty())
+        && src.get(b"loca".as_slice()).is_some_and(|d| d.is_empty());
+    if src_empty && !dst_has.0 && !dst_has.1 {
+        return Ok(()); // both dropped as empty by the encoder
+    }
     let (dst_glyf, dst_loca) = match (src_has, dst_has) {
         ((true, true), (true, true)) => (
             dst.get(b"glyf".as_slice()).unwrap(),
@@ -1352,19 +1388,37 @@ fn compare_woff2_glyf(
     let k = usize::from(
         be_u16(maxp, 4).ok_or_else(|| format!("{label}: maxp too short for numGlyphs"))?,
     );
-    let dst_long = be_u16(
+    let dst_loc = be_u16(
         dst.get(b"head".as_slice())
             .ok_or_else(|| format!("{label}: head missing from decoded tables"))?,
         50,
     )
-    .ok_or_else(|| format!("{label}: decoded head too short for indexToLocFormat"))?
-        == 1;
+    .ok_or_else(|| format!("{label}: decoded head too short for indexToLocFormat"))?;
+    let entries = k + 1;
+    let dst_long = match dst_loc {
+        0 => false,
+        1 => true,
+        // An invalid source indexToLocFormat can be copied verbatim by the
+        // encoder; infer the layout from the decoded loca length.
+        _ => {
+            if dst_loca.len() == entries * 4 {
+                true
+            } else if dst_loca.len() == entries * 2 {
+                false
+            } else {
+                return Err(format!(
+                    "{label}: decoded head.indexToLocFormat is {dst_loc} and loca ({} bytes) matches neither format for {k} glyphs",
+                    dst_loca.len()
+                ));
+            }
+        }
+    };
     let entry = if dst_long { 4 } else { 2 };
-    if dst_loca.len() != (k + 1) * entry {
+    if dst_loca.len() != entries * entry {
         return Err(format!(
             "{label}: decoded loca is {} bytes for {k} glyphs, expected {}",
             dst_loca.len(),
-            (k + 1) * entry
+            entries * entry
         ));
     }
     let mut offsets = Vec::with_capacity(k + 1);
@@ -2122,6 +2176,29 @@ fn instance_property_call(input: &[u8], coords: &[([u8; 4], f64)], font: &[u8]) 
                 "instance C ABI output differs from the direct engine"
             ),
             Err(e) => panic!("instance C ABI returned Ok but the direct call failed: {e}"),
+        }
+        // Instancing keeps the glyph count: a real input must never lose (or
+        // gain) glyphs, including the degenerate zero-glyph case.
+        if let Ok(in_font) = Font::load(
+            font,
+            0,
+            Options {
+                mode: LoadingMode::Full,
+                lazy: false,
+            },
+        ) {
+            if let Ok(Some(maxp)) = in_font.maxp() {
+                if let Ok(entries) = parse_directory(&payload) {
+                    if let Some(out_maxp) = table_data(&entries, b"maxp") {
+                        if let Some(got) = be_u16(out_maxp, 4) {
+                            assert_eq!(
+                                got, maxp.num_glyphs,
+                                "instance C ABI output glyph count differs from the input"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
