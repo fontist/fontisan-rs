@@ -35,7 +35,7 @@ mod vorg;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::convert::{Tables, tables_of_lenient, write_font};
+use crate::convert::{Tables, tables_of_lenient, write_font, write_font_alphabetical};
 use crate::sfnt::{self, Format};
 
 pub use crate::convert::UNSUPPORTED_CLASS;
@@ -381,8 +381,13 @@ fn build(
         }
     }
     let is_cff = out.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2");
+    let has_fvar = out.iter().any(|(t, _)| t == b"fvar");
     let version = if is_cff { 0x4F54_544F } else { 0x0001_0000 };
-    let bytes = write_font(&out, version);
+    let bytes = if has_fvar {
+        write_font_alphabetical(&out, version)
+    } else {
+        write_font(&out, version)
+    };
     validator::validate(&bytes, mapping.size() as u32)?;
     Ok(bytes)
 }

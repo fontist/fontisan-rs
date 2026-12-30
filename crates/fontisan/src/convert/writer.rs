@@ -15,30 +15,46 @@ const OPENTYPE_ORDER: [&[u8; 4]; 7] = [
 
 /// `FontWriter.write_font(tables, sfnt_version:)`.
 pub fn write_font(tables: &Tables, sfnt_version: u32) -> Vec<u8> {
+    write_font_ordered(tables, sfnt_version, false)
+}
+
+/// `FontWriter.write_font(tables, sfnt_version:, alphabetical: true)`: write
+/// tables in ascending tag order (the OpenType binary-search requirement used
+/// for variable subsets containing `fvar`).
+pub(crate) fn write_font_alphabetical(tables: &Tables, sfnt_version: u32) -> Vec<u8> {
+    write_font_ordered(tables, sfnt_version, true)
+}
+
+fn write_font_ordered(tables: &Tables, sfnt_version: u32, alphabetical: bool) -> Vec<u8> {
     let has = |t: &[u8; 4]| tables.iter().any(|(k, _)| k == t);
     let is_cff = has(b"CFF ") || has(b"CFF2");
     let mut order: Vec<[u8; 4]> = Vec::new();
-    let preferred: Vec<&[u8; 4]> = if is_cff {
-        let mut v: Vec<&[u8; 4]> = OPENTYPE_ORDER.to_vec();
-        v.push(b"CFF2");
-        v
+    if alphabetical {
+        order = tables.iter().map(|(t, _)| *t).collect();
+        order.sort();
     } else {
-        let mut v: Vec<&[u8; 4]> = TRUETYPE_ORDER.to_vec();
-        v.push(b"DSIG");
-        v
-    };
-    for t in preferred {
-        if has(t) {
-            order.push(*t);
+        let preferred: Vec<&[u8; 4]> = if is_cff {
+            let mut v: Vec<&[u8; 4]> = OPENTYPE_ORDER.to_vec();
+            v.push(b"CFF2");
+            v
+        } else {
+            let mut v: Vec<&[u8; 4]> = TRUETYPE_ORDER.to_vec();
+            v.push(b"DSIG");
+            v
+        };
+        for t in preferred {
+            if has(t) {
+                order.push(*t);
+            }
         }
+        let mut rest: Vec<[u8; 4]> = tables
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| !order.contains(t))
+            .collect();
+        rest.sort();
+        order.extend(rest);
     }
-    let mut rest: Vec<[u8; 4]> = tables
-        .iter()
-        .map(|(t, _)| *t)
-        .filter(|t| !order.contains(t))
-        .collect();
-    rest.sort();
-    order.extend(rest);
 
     let n = order.len();
     let mut max_power = 0u32;

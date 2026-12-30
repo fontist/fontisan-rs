@@ -71,32 +71,39 @@ fn index(items: &[Vec<u8>]) -> Vec<u8> {
     o
 }
 
-/// CFF1 with a Private DICT (so charstrings run), `local` as its Subrs.
+/// CFF1 with a Private DICT (so charstrings run), `local` as its Subrs, and
+/// an explicit format-0 charset covering the CharStrings count.
 fn cff(charstrings: &[Vec<u8>], global: &[Vec<u8>], local: &[Vec<u8>]) -> Vec<u8> {
     let hdr = vec![1, 0, 4, 1];
     let names = index(&[b"A".to_vec()]);
     let strings = index(&[]);
     let gs = index(global);
-    let top = |cso: i32, off: i32| {
+    let top = |cso: i32, charset_off: i32, off: i32| {
         let mut d = dnum(cso);
         d.push(17);
+        d.extend(dnum(charset_off));
+        d.push(15);
         d.extend(dnum(6));
         d.extend(dnum(off));
         d.push(18);
         index(&[d])
     };
-    let cso = (hdr.len() + names.len() + top(0, 0).len() + strings.len() + gs.len()) as i32;
+    let cso = (hdr.len() + names.len() + top(0, 0, 0).len() + strings.len() + gs.len()) as i32;
     let cs = index(charstrings);
-    let off = cso + cs.len() as i32;
+    // Format 0: format byte plus one SID per glyph after .notdef (all SID 0).
+    let charset = vec![0u8; 1 + 2 * charstrings.len().saturating_sub(1)];
+    let charset_off = cso + cs.len() as i32;
+    let off = charset_off + charset.len() as i32;
     let mut priv_dict = dnum(6);
     priv_dict.push(19);
     [
         hdr,
         names,
-        top(cso, off),
+        top(cso, charset_off, off),
         strings,
         gs,
         cs,
+        charset,
         priv_dict,
         index(local),
     ]
@@ -125,6 +132,15 @@ fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     d
 }
 
+fn cmap() -> Vec<u8> {
+    // One format 4 subtable mapping U+FFFF to glyph 0.
+    let mut out = vec![0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12];
+    out.extend_from_slice(&[
+        0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 1, 0, 0,
+    ]);
+    out
+}
+
 fn font(num_glyphs: u16, charstrings: &[Vec<u8>], global: &[Vec<u8>]) -> Vec<u8> {
     let mut head = vec![0u8; 54];
     head[18..20].copy_from_slice(&1000u16.to_be_bytes());
@@ -132,10 +148,13 @@ fn font(num_glyphs: u16, charstrings: &[Vec<u8>], global: &[Vec<u8>]) -> Vec<u8>
     hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
     let mut maxp = 0x0000_5000u32.to_be_bytes().to_vec();
     maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+    let hmtx = vec![0u8; 4 + 2 * usize::from(num_glyphs.saturating_sub(1))];
     sfnt(&[
         (b"CFF ", cff(charstrings, global, &[vec![11]])),
+        (b"cmap", cmap()),
         (b"head", head),
         (b"hhea", hhea),
+        (b"hmtx", hmtx),
         (b"maxp", maxp),
     ])
 }
@@ -181,8 +200,9 @@ fn subr_self_recursion_fails_fast_in_every_consumer() {
     )
     .expect_err("recursion is an error");
     assert!(c.message.contains("too deep"), "{}", c.message);
-    let s = fontisan::subset::subset(&f, &[1], "web").expect_err("recursion is an error");
-    assert!(s.message.contains("too deep"), "{}", s.message);
+    // Native CFF subsetting copies CharStrings verbatim and never interprets
+    // them, so an infinitely recursive subroutine is preserved, not followed.
+    fontisan::subset::subset(&f, &[1], "web").expect("native CFF subset");
     assert!(t.elapsed().as_secs() < 5);
 }
 
@@ -216,8 +236,9 @@ fn total_charstring_work_is_bounded_per_font() {
     )
     .expect_err("a font-wide budget stops it");
     assert!(e.message.contains("operation budget"), "{}", e.message);
-    let e = fontisan::subset::subset(&f, &[1], "web").expect_err("and the subsetter");
-    assert!(e.message.contains("operation budget"), "{}", e.message);
+    // The native subsetter copies the CharStrings/Subrs indexes without
+    // running them, so the font-wide budget applies to conversion only.
+    fontisan::subset::subset(&f, &[1], "web").expect("native CFF subset");
     assert!(t.elapsed().as_secs() < 60, "took {:?}", t.elapsed());
 }
 

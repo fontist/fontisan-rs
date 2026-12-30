@@ -712,34 +712,25 @@ fn subset_property_rejects_lost_glyph_and_bad_output() {
 }
 
 #[test]
-fn subset_property_rejects_cff2_unsupported_paths() {
-    // The web profile includes CFF2, which the subsetter must reject.
-    let cff2 = seed("capped-SourceSans3VFUpright.otf");
-    // The web profile must reject a CFF2 outline font (it has no glyf/CFF
-    // outlines the subsetter supports), never return a font with CFF2 in it.
-    let err = fontisan::subset::subset(&cff2, &[0], "web").expect_err("CFF2 is unsupported");
-    assert!(
-        err.class == fontisan::subset::UNSUPPORTED_CLASS
-            || err.message.contains("glyf")
-            || err.message.contains("CFF"),
-        "{err}"
-    );
+fn subset_property_accepts_cff2_outlines() {
+    // Native CFF2 subsetting is supported: a CFF2 input yields a CFF2 output
+    // that satisfies the subset output property.
+    let cff2 = include_bytes!("subset_fixtures/cff2-small.otf");
+    let gids = [0u32, 1, 2, 3];
+    let out = fontisan::subset::subset(cff2, &gids, "web").expect("CFF2 subset");
+    let tables = sfnt_tables(&out);
+    assert!(tables.iter().any(|(t, _)| t == b"CFF2"), "CFF2 retained");
+    bodies::check_subset_output(cff2, &gids, "web", &out).expect("valid CFF2 subset passes");
 
-    // A CFF2 input passed to the property with an apparently successful output
-    // must be flagged, not silently accepted.
+    // An output carrying a malformed CFF2 table is still flagged.
     let small = seed("names-mac-roman-only.ttf");
     let gids = fontisan::subset::glyph_ids_for(&small, &[0x20], "seed.ttf").expect("space in cmap");
     let out = fontisan::subset::subset(&small, &gids, "web").expect("subset");
-    let err = bodies::check_subset_output(&cff2, &gids, "web", &out)
-        .expect_err("CFF2 input must not be accepted as a successful subset");
-    assert!(err.contains("CFF2"), "unexpected error: {err}");
-
-    // An output that retains a CFF2 table must be flagged too.
     let mut tables = sfnt_tables(&out);
     tables.push((*b"CFF2", vec![0u8; 8]));
     let with_cff2 = fix_checksums(assemble(&out, &tables));
     let err = bodies::check_subset_output(&small, &gids, "web", &with_cff2)
-        .expect_err("output retaining CFF2 must fail the property");
+        .expect_err("malformed CFF2 output must fail the property");
     assert!(err.contains("CFF2"), "unexpected error: {err}");
 }
 
