@@ -18,6 +18,13 @@ pub fn write_font(tables: &Tables, sfnt_version: u32) -> Vec<u8> {
     write_font_ordered(tables, sfnt_version, false)
 }
 
+/// `FontWriter.write_font(tables, sfnt_version:, alphabetical: true)`: write
+/// tables in ascending tag order (the OpenType binary-search requirement used
+/// for variable subsets containing `fvar`).
+pub(crate) fn write_font_alphabetical(tables: &Tables, sfnt_version: u32) -> Vec<u8> {
+    write_font_ordered(tables, sfnt_version, true)
+}
+
 /// `FontWriter.write_font(tables, sfnt_version:, alphabetical:)`: variable
 /// subsets sort the table directory by tag so binary-search lookups work.
 pub(crate) fn write_font_ordered(

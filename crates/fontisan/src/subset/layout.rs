@@ -223,6 +223,19 @@ fn read_u16_array(data: &[u8], off: usize) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// `Layout.subset_lookup(data, mapping, is_gpos, {})`: standalone lookup
+/// subsetting with no lookup-reference remapping (used by the JSTF strategy).
+pub(crate) fn subset_lookup_standalone(
+    data: &[u8],
+    mapping: &Mapping,
+    is_gpos: bool,
+) -> Option<Vec<u8>> {
+    let refs = LookupRefs {
+        map: BTreeMap::new(),
+    };
+    subset_lookup(data, mapping, is_gpos, &refs)
+}
+
 pub(crate) fn subset_gsub(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     subset_layout(data, mapping, false)
 }
@@ -3113,6 +3126,7 @@ fn build_gdef(
     Some(out)
 }
 
+#[cfg(test)]
 pub(crate) fn subset_post_v3(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
     p32(&mut out, 0x0003_0000);

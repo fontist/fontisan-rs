@@ -9,8 +9,8 @@
 //! operation returns `Ok` (issue #52):
 //!
 //! * subset output reparses, keeps the requested glyphs/codepoints, has
-//!   consistent table bounds and glyph counts, and never lets an unsupported
-//!   table (CFF2) pass through;
+//!   consistent table bounds and glyph counts, and any CFF2 outline table
+//!   still parses against the subset glyph count;
 //! * WOFF/WOFF2 output decodes to equivalent tables and survives a
 //!   re-encode/decode round trip;
 //! * static instancing output has no variable tables, no leftover or dangling
@@ -963,8 +963,7 @@ fn check_subset_retention(
 
 /// Subset output property checks (issue #52 item 1). `Ok` means the output
 /// reparses, keeps the requested glyphs/codepoints and glyph closure, has
-/// consistent table bounds/glyph counts, and never passes through a CFF2 table
-/// that the subsetter must reject.
+/// consistent table bounds/glyph counts, and any CFF2 table parses.
 pub fn check_subset_output(
     input: &[u8],
     glyph_ids: &[u32],
@@ -973,9 +972,6 @@ pub fn check_subset_output(
 ) -> Result<(), String> {
     const L: &str = "subset output";
     let (entries, font) = check_engine_container(L, out)?;
-    if has_tag(&entries, b"CFF2") {
-        return Err(format!("{L}: retains the unsupported CFF2 table"));
-    }
     let Some(font) = font else {
         return Ok(());
     };
@@ -984,6 +980,24 @@ pub fn check_subset_output(
     }
     check_subset_core_tables(L, &font)?;
     let num_glyphs = check_subset_glyph_tables(L, &entries, &font)?;
+    if table_data(&entries, b"CFF2").is_some() {
+        match font.cff2_charstring_count() {
+            Ok(Some(count)) if count == usize::from(num_glyphs) => {}
+            Ok(Some(count)) => {
+                return Err(format!(
+                    "{L}: CFF2 has {count} CharStrings for {num_glyphs} glyphs"
+                ));
+            }
+            Ok(None) => return Err(format!("{L}: CFF2 table is unreadable")),
+            Err(e) => {
+                return Err(format!(
+                    "{L}: CFF2 does not parse: {}: {}",
+                    e.class.ruby_name(),
+                    e.message
+                ));
+            }
+        }
+    }
     check_structural_profile(L, &font, &entries)?;
 
     let Some(decoded) = decoded_input_sfnt(input) else {
@@ -995,9 +1009,9 @@ pub fn check_subset_output(
     let Ok(in_entries) = parse_directory(&decoded) else {
         return Ok(());
     };
-    if profile == "web" && has_tag(&in_entries, b"CFF2") {
+    if profile == "web" && has_tag(&in_entries, b"CFF2") && !has_tag(&entries, b"CFF2") {
         return Err(format!(
-            "{L}: subset succeeded on a CFF2 input the web profile must reject as unsupported"
+            "{L}: web subset of a CFF2 input lost its CFF2 outline table"
         ));
     }
     let Ok(in_font) = Font::load(

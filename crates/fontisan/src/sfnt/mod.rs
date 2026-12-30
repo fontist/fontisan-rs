@@ -3,7 +3,7 @@
 //! Ruby reference's lazy failure points. [`Font::from_bytes`] is the entry the
 //! WOFF/WOFF2 decoders (1e) feed with decoded sfnt bytes.
 mod cff;
-mod cmap;
+pub(crate) mod cmap;
 mod colr;
 mod cpal;
 mod cursor;

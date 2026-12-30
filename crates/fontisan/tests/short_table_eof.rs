@@ -1,8 +1,9 @@
 //! F8: a table that starts inside the file and runs past EOF is held short; Ruby's
 //! `font.table(tag)` then raises BinData's EOFError when the body is too small for the
 //! table header, on `read` (GSUB/GPOS in the layout summary) and on `subset` (every
-//! profile table is parsed). The engine reports the same class string, which the gem
-//! passes through unchanged (EOFError is pinned by the malformed goldens).
+//! profile table is parsed). The subset builder wraps that parser failure in
+//! `Fontisan::SubsettingError` (`Failed to subset table '<tag>': ...`), matching the
+//! Ruby builder's rescue around `resolve_table`.
 //! Inputs: p4-parity-inputs/source-sans-3-regular-otf--swap-DSIG-GSUB.otf (GSUB: 8 of
 //! 39734 bytes present) and fonttools-test-otf--swap-hmtx-name.otf (name: 32 of 1130).
 use fontisan::sfnt::{ErrorClass, LoadingMode, Options};
@@ -38,8 +39,15 @@ fn read_metadata_still_succeeds_on_short_gsub() {
 }
 
 #[test]
-fn subset_raises_eof_on_short_gsub_and_short_name() {
-    let want = ("EOFError".to_string(), "End of file reached".to_string());
-    assert_eq!(subset_err(GSUB, &[1, 2, 9, 28]), want);
-    assert_eq!(subset_err(NAME, &[3]), want);
+fn subset_wraps_eof_on_short_gsub_and_short_name() {
+    let gsub = (
+        "Fontisan::SubsettingError".to_string(),
+        "Failed to subset table 'GSUB': End of file reached".to_string(),
+    );
+    assert_eq!(subset_err(GSUB, &[1, 2, 9, 28]), gsub);
+    let name = (
+        "Fontisan::SubsettingError".to_string(),
+        "Failed to subset table 'name': End of file reached".to_string(),
+    );
+    assert_eq!(subset_err(NAME, &[3]), name);
 }

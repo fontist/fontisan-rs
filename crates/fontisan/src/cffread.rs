@@ -475,7 +475,7 @@ fn parse_charset(data: &[u8], at: usize, glyphs: usize) -> Vec<Option<i64>> {
 }
 
 /// Ruby's `ExpertCharsets::EXPERT` (Adobe TN 5176 section 19).
-const EXPERT: [&str; 167] = [
+pub(crate) const EXPERT: [&str; 167] = [
     ".notdef",
     "space",
     "exclamsmall",
@@ -645,7 +645,7 @@ const EXPERT: [&str; 167] = [
     "Semibold",
 ];
 /// Ruby's `ExpertCharsets::EXPERT_SUBSET` (Adobe TN 5176 section 19).
-const EXPERT_SUBSET: [&str; 94] = [
+pub(crate) const EXPERT_SUBSET: [&str; 94] = [
     ".notdef",
     "space",
     "dollaroldstyle",

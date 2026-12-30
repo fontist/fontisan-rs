@@ -29,6 +29,7 @@ pub(crate) use collection::first_face;
 pub(crate) use collection::member_tables;
 pub use extract::{Extracted, extract};
 pub use writer::write_font;
+pub(crate) use writer::write_font_alphabetical;
 pub(crate) use writer::write_font_ordered;
 
 /// Ruby `Fontisan::Error` as it surfaces from `Fontisan.convert`.

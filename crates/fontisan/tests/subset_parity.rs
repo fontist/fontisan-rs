@@ -82,6 +82,54 @@ fn via_abi(input: &[u8], gids: &[u32]) -> Got {
     got
 }
 
+/// The goldens store error messages with every number run replaced by `N`
+/// (Ruby `gsub(/\d+\b/, "N")`) and `0x<hex>` by `0x?`.
+fn normalize_message(m: &str) -> String {
+    let masked = normalize_hex(m);
+    let c: Vec<char> = masked.chars().collect();
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_ascii_digit() && (i == 0 || !word(c[i - 1])) {
+            let mut j = i;
+            while j < c.len() && c[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == c.len() || !word(c[j]) {
+                out.push('N');
+                i = j;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_hex(m: &str) -> String {
+    let chars: Vec<char> = m.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '0' && i + 1 < chars.len() && chars[i + 1] == 'x' {
+            let mut j = i + 2;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > i + 2 {
+                out.push_str("0x?");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn check(case: &Value, got: &Got) -> Result<(), String> {
     match (case["outcome"].as_str().unwrap(), got) {
         ("ok", Got::Ok(bytes)) => {
@@ -95,7 +143,8 @@ fn check(case: &Value, got: &Got) -> Result<(), String> {
         }
         ("error", Got::Err(class, msg)) => {
             let want = &case["error"];
-            if class == want["class"].as_str().unwrap() && msg == want["message"].as_str().unwrap()
+            if class == want["class"].as_str().unwrap()
+                && normalize_message(msg) == want["message"].as_str().unwrap()
             {
                 Ok(())
             } else {
@@ -155,11 +204,13 @@ fn subset_matches_goldens() {
                     continue;
                 }
             }
-            let mut res = check(case, &got);
+            let res = check(case, &got);
             #[cfg(feature = "ffi")]
-            if res.is_ok() {
-                res = check(case, &run(&|gids| via_abi(&input, gids)));
-            }
+            let res = if res.is_ok() {
+                check(case, &run(&|gids| via_abi(&input, gids)))
+            } else {
+                res
+            };
             match res {
                 Ok(()) => matched += 1,
                 Err(e) => failures.push(format!("{id} {key}: {e}")),
