@@ -16,6 +16,8 @@ const CFF2_DROPPED: [&[u8; 4]; 8] = [
     b"fvar", b"avar", b"HVAR", b"VVAR", b"MVAR", b"STAT", b"cvar", b"DSIG",
 ];
 
+type GlyphBounds = Option<[f64; 4]>;
+
 struct FdPrivate {
     private: PrivateDict,
     local_subrs: Option<Vec<Vec<u8>>>,
@@ -128,8 +130,8 @@ fn build_static_cff2(
     num_glyphs: usize,
     norm: &[f64],
     fds: &[Option<FdPrivate>],
-) -> R<(Vec<u8>, Vec<Option<[f64; 4]>>)> {
-    let mut glyph_bounds: Vec<Option<[f64; 4]>> = Vec::with_capacity(num_glyphs);
+) -> R<(Vec<u8>, Vec<GlyphBounds>)> {
+    let mut glyph_bounds: Vec<GlyphBounds> = Vec::with_capacity(num_glyphs);
     let mut charstrings: Vec<Vec<u8>> = Vec::with_capacity(num_glyphs);
     for gid in 0..num_glyphs {
         let path = charstring_path(cff2, fds, gid, norm)?;
@@ -321,7 +323,7 @@ fn read_metrics(tables: &Tables, num_glyphs: usize) -> R<Metrics> {
             advances.push(i64::from(bu16(hmtx, gid * 4)?));
             lsbs.push(i64::from(bi16(hmtx, gid * 4 + 2)?));
         } else {
-            advances.push(*advances.last().ok_or_else(|| bad())?);
+            advances.push(*advances.last().ok_or_else(bad)?);
             lsbs.push(i64::from(bi16(hmtx, nhm * 4 + (gid - nhm) * 2)?));
         }
     }
@@ -355,7 +357,7 @@ fn write_hmtx(out: &mut Tables, metrics: &Metrics, norm: &[f64]) -> R<()> {
     Ok(())
 }
 
-fn update_head_hhea(out: &mut Tables, metrics: &Metrics, glyph_bounds: &[Option<[f64; 4]>]) {
+fn update_head_hhea(out: &mut Tables, metrics: &Metrics, glyph_bounds: &[GlyphBounds]) {
     let mut drawn: Vec<(i64, i64, [f64; 4])> = Vec::new();
     for (gid, &advance) in metrics.advances.iter().enumerate() {
         let bounds = glyph_bounds.get(gid).copied().flatten();

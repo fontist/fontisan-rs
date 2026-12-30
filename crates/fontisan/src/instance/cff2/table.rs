@@ -199,7 +199,7 @@ pub(crate) struct Cff2Table {
     pub fd_select: Option<Vec<u16>>,
 }
 
-pub(crate) fn top_value<'a>(dict: &'a [(u32, Val)], key: u32) -> Option<&'a Val> {
+pub(crate) fn top_value(dict: &[(u32, Val)], key: u32) -> Option<&Val> {
     dict.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 

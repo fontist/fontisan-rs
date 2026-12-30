@@ -43,6 +43,8 @@ const EMBEDDED_PEAK: u16 = 0x8000;
 const INTERMEDIATE: u16 = 0x4000;
 const PRIVATE_POINTS: u16 = 0x2000;
 
+type TupleCoordinates = (Vec<f64>, Option<Vec<f64>>, Option<Vec<f64>>);
+
 pub(crate) struct CvarReader<'a> {
     data: &'a [u8],
     axis_count: usize,
@@ -129,11 +131,7 @@ impl<'a> CvarReader<'a> {
         Ok(headers)
     }
 
-    fn parse_tuple_coordinates(
-        &self,
-        index: u16,
-        pos: usize,
-    ) -> R<(Vec<f64>, Option<Vec<f64>>, Option<Vec<f64>>)> {
+    fn parse_tuple_coordinates(&self, index: u16, pos: usize) -> R<TupleCoordinates> {
         let ac = self.axis_count;
         let mut cursor = pos;
         let peak = if index & EMBEDDED_PEAK != 0 {

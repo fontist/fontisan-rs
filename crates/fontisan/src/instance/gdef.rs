@@ -289,7 +289,7 @@ fn read_device(data: &[u8], offset: usize) -> R<Vec<u8>> {
     if format == 0x8000 {
         return Ok(bbytes(data, offset, 6)?.to_vec());
     }
-    if !matches!(format, 1 | 2 | 3) {
+    if !matches!(format, 1..=3) {
         return Err(corrupted(format!("Unsupported Device format {format}")));
     }
     if end_size < start_size {
@@ -301,7 +301,7 @@ fn read_device(data: &[u8], offset: usize) -> R<Vec<u8>> {
         2 => 4,
         _ => 8,
     };
-    let length = 6 + ((((count * bits) + 15) / 16) * 2);
+    let length = 6 + ((count * bits).div_ceil(16) * 2);
     Ok(bbytes(data, offset, length)?.to_vec())
 }
 

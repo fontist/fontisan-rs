@@ -7,15 +7,15 @@ use super::varstore::VarStore;
 
 #[derive(Clone, Debug)]
 pub(crate) enum PathCmd {
-    MoveTo {
+    Move {
         x: f64,
         y: f64,
     },
-    LineTo {
+    Line {
         x: f64,
         y: f64,
     },
-    CurveTo {
+    Curve {
         x1: f64,
         y1: f64,
         x2: f64,
@@ -244,7 +244,7 @@ impl<'a> Interp<'a> {
     fn move_to(&mut self, dx: f64, dy: f64) {
         self.x += dx;
         self.y += dy;
-        self.path.push(PathCmd::MoveTo {
+        self.path.push(PathCmd::Move {
             x: self.x,
             y: self.y,
         });
@@ -253,7 +253,7 @@ impl<'a> Interp<'a> {
     fn line_to(&mut self, dx: f64, dy: f64) {
         self.x += dx;
         self.y += dy;
-        self.path.push(PathCmd::LineTo {
+        self.path.push(PathCmd::Line {
             x: self.x,
             y: self.y,
         });
@@ -262,7 +262,7 @@ impl<'a> Interp<'a> {
     fn curve_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
         self.x = x;
         self.y = y;
-        self.path.push(PathCmd::CurveTo {
+        self.path.push(PathCmd::Curve {
             x1,
             y1,
             x2,
@@ -445,7 +445,7 @@ impl<'a> Interp<'a> {
             let dy = self.stack.remove(0);
             self.x += dx;
             self.y += dy;
-            self.path.push(PathCmd::LineTo {
+            self.path.push(PathCmd::Line {
                 x: self.x,
                 y: self.y,
             });
@@ -459,7 +459,7 @@ impl<'a> Interp<'a> {
             let dy = self.stack.remove(0);
             self.x += dx;
             self.y += dy;
-            self.path.push(PathCmd::LineTo {
+            self.path.push(PathCmd::Line {
                 x: self.x,
                 y: self.y,
             });
@@ -655,7 +655,7 @@ impl<'a> Interp<'a> {
             Op::Hintmask | Op::Cntrmask => {
                 self.stems = self.stems.saturating_add(self.stack.len() / 2);
                 self.stack.clear();
-                let hint_bytes = (self.stems + 7) / 8;
+                let hint_bytes = self.stems.div_ceil(8);
                 let pos = &mut self.frames[frame_idx].pos;
                 *pos = pos.saturating_add(hint_bytes);
             }
@@ -866,19 +866,19 @@ pub(crate) fn write_path(path: &[PathCmd]) -> Vec<u8> {
     let mut y = 0.0f64;
     for cmd in path {
         match *cmd {
-            PathCmd::MoveTo { x: nx, y: ny } => {
+            PathCmd::Move { x: nx, y: ny } => {
                 emit_operands(&mut out, &[nx - x, ny - y]);
                 out.push(21);
                 x = nx;
                 y = ny;
             }
-            PathCmd::LineTo { x: nx, y: ny } => {
+            PathCmd::Line { x: nx, y: ny } => {
                 emit_operands(&mut out, &[nx - x, ny - y]);
                 out.push(5);
                 x = nx;
                 y = ny;
             }
-            PathCmd::CurveTo {
+            PathCmd::Curve {
                 x1,
                 y1,
                 x2,
@@ -945,7 +945,7 @@ pub(crate) fn path_bounds(path: &[PathCmd]) -> Option<[f64; 4]> {
     let mut cy = 0.0f64;
     for cmd in path {
         match *cmd {
-            PathCmd::MoveTo { x, y } | PathCmd::LineTo { x, y } => {
+            PathCmd::Move { x, y } | PathCmd::Line { x, y } => {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -953,7 +953,7 @@ pub(crate) fn path_bounds(path: &[PathCmd]) -> Option<[f64; 4]> {
                 cx = x;
                 cy = y;
             }
-            PathCmd::CurveTo {
+            PathCmd::Curve {
                 x1,
                 y1,
                 x2,
@@ -1044,8 +1044,8 @@ mod tests {
     fn points(path: &[PathCmd]) -> Vec<(f64, f64)> {
         path.iter()
             .map(|c| match *c {
-                PathCmd::MoveTo { x, y } | PathCmd::LineTo { x, y } => (x, y),
-                PathCmd::CurveTo { x, y, .. } => (x, y),
+                PathCmd::Move { x, y } | PathCmd::Line { x, y } => (x, y),
+                PathCmd::Curve { x, y, .. } => (x, y),
             })
             .collect()
     }
@@ -1130,8 +1130,8 @@ mod tests {
     #[test]
     fn bounds_of_a_curve_match_ruby() {
         let path = vec![
-            PathCmd::MoveTo { x: 0.0, y: 0.0 },
-            PathCmd::CurveTo {
+            PathCmd::Move { x: 0.0, y: 0.0 },
+            PathCmd::Curve {
                 x1: 0.0,
                 y1: 100.0,
                 x2: 100.0,
