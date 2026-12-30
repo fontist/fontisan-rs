@@ -665,43 +665,47 @@ fn check_glyph_component_refs(
         ));
     }
     let contours = i16::from_be_bytes([g[0], g[1]]);
-    if contours == -1 {
-        let mut p = 10usize;
-        loop {
-            let h = g.get(p..p + 4).ok_or_else(|| {
-                format!("{label}: composite glyph {gid} component header runs past its data")
-            })?;
-            let flags = u16::from_be_bytes([h[0], h[1]]);
-            let comp = usize::from(u16::from_be_bytes([h[2], h[3]]));
-            if comp >= num_glyphs {
-                return Err(format!(
-                    "{label}: composite glyph {gid} references glyph {comp} >= numGlyphs {num_glyphs}"
-                ));
-            }
-            p += 4;
-            p += if flags & 0x0001 != 0 { 4 } else { 2 };
-            p += if flags & 0x0080 != 0 {
-                8
-            } else if flags & 0x0040 != 0 {
-                4
-            } else if flags & 0x0008 != 0 {
-                2
-            } else {
-                0
-            };
-            if p > g.len() {
-                return Err(format!(
-                    "{label}: composite glyph {gid} component record runs past its data"
-                ));
-            }
-            if flags & 0x0020 == 0 {
-                break;
+    match contours.cmp(&-1) {
+        std::cmp::Ordering::Equal => {
+            let mut p = 10usize;
+            loop {
+                let h = g.get(p..p + 4).ok_or_else(|| {
+                    format!("{label}: composite glyph {gid} component header runs past its data")
+                })?;
+                let flags = u16::from_be_bytes([h[0], h[1]]);
+                let comp = usize::from(u16::from_be_bytes([h[2], h[3]]));
+                if comp >= num_glyphs {
+                    return Err(format!(
+                        "{label}: composite glyph {gid} references glyph {comp} >= numGlyphs {num_glyphs}"
+                    ));
+                }
+                p += 4;
+                p += if flags & 0x0001 != 0 { 4 } else { 2 };
+                p += if flags & 0x0080 != 0 {
+                    8
+                } else if flags & 0x0040 != 0 {
+                    4
+                } else if flags & 0x0008 != 0 {
+                    2
+                } else {
+                    0
+                };
+                if p > g.len() {
+                    return Err(format!(
+                        "{label}: composite glyph {gid} component record runs past its data"
+                    ));
+                }
+                if flags & 0x0020 == 0 {
+                    break;
+                }
             }
         }
-    } else if contours < -1 {
-        return Err(format!(
-            "{label}: glyph {gid} has invalid numberOfContours {contours}"
-        ));
+        std::cmp::Ordering::Less => {
+            return Err(format!(
+                "{label}: glyph {gid} has invalid numberOfContours {contours}"
+            ));
+        }
+        std::cmp::Ordering::Greater => {}
     }
     Ok(())
 }
