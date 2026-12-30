@@ -1378,14 +1378,14 @@ impl<'a> Shaper<'a> {
                 let mut x = sat_add(self.glyphs[i].x_offset, parent_x);
                 let mut y = self.glyphs[i].y_offset;
                 if j < i {
-                    for k in j..i {
-                        x = sat_sub(x, self.glyphs[k].x_advance);
-                        y = sat_sub(y, self.glyphs[k].y_advance);
+                    for glyph in &self.glyphs[j..i] {
+                        x = sat_sub(x, glyph.x_advance);
+                        y = sat_sub(y, glyph.y_advance);
                     }
                 } else {
-                    for k in i..j {
-                        x = sat_add(x, self.glyphs[k].x_advance);
-                        y = sat_add(y, self.glyphs[k].y_advance);
+                    for glyph in &self.glyphs[i..j] {
+                        x = sat_add(x, glyph.x_advance);
+                        y = sat_add(y, glyph.y_advance);
                     }
                 }
                 self.glyphs[i].x_offset = x;
