@@ -1,28 +1,39 @@
-//! Static instancing of gvar variable fonts (card 1i-instance): a port of
-//! Ruby's `Variation::Instancing::TrueTypeInstancer` and the
+//! Static instancing of variable fonts: a port of Ruby's
+//! `Variation::Instancing` (`TrueTypeInstancer`, `Cff2Instancer`,
+//! `LayoutInstancer`, `MvarApplier`, `CvarReader`) and the
 //! `Variable::Instancer#instance` wrapper, float arithmetic and all.
 //!
 //! Like the Ruby reference this applies gvar (with IUP) to glyf, HVAR (or the
-//! phantom points) to hmtx, rewrites OS/2 wght/wdth and the name table, and
-//! drops fvar/gvar/avar/HVAR/VVAR/MVAR/STAT/cvar/DSIG. It does NOT apply MVAR,
-//! cvar or GPOS/GDEF variations and leaves their (now dangling) store
-//! references alone, which is why Ruby's outputs fail OTS.
+//! phantom points) to hmtx, cvar to cvt, MVAR to OS/2/hhea/post metrics,
+//! resolves GDEF/GPOS variation data and GSUB/GPOS FeatureVariations, and
+//! instances CFF2 charstrings, Private DICTs and HVAR metrics. It drops
+//! fvar/gvar/avar/HVAR/VVAR/MVAR/STAT/cvar/DSIG (and the CFF2 variation
+//! store), leaving a static font.
 
 mod axis;
 mod bytes;
+mod cff2;
+mod feature_variations;
+mod gdef;
+mod gpos;
 pub(crate) mod gvar;
 mod hvar;
+mod layout;
+mod mvar;
 mod name;
 pub(crate) mod outline;
+mod tuple;
 
 use crate::convert::{ConvertError, Tables, tables_of, write_font};
 use crate::sfnt::{self, Format};
 use axis::{AxisSpace, named_instances, tag_str};
 use bytes::*;
 use gvar::{Gvar, Tuple};
-use hvar::Hvar;
+use hvar::ItemVariationStore;
+use mvar::MvarApplier;
 use name::NameRewriter;
 use outline::Outline;
+use tuple::{CvarReader, tuple_scalar};
 
 const DROPPED: [&[u8; 4]; 9] = [
     b"fvar", b"gvar", b"avar", b"HVAR", b"VVAR", b"MVAR", b"STAT", b"cvar", b"DSIG",
@@ -30,7 +41,7 @@ const DROPPED: [&[u8; 4]; 9] = [
 const WIDTH_CLASSES: [f64; 9] = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0];
 
 const MISSING_CLASS: &str = "Fontisan::MissingVariationTableError";
-const NO_GVAR: &str = "Static instancing needs TrueType outlines with gvar (CFF2 variable fonts are not supported yet)";
+const NO_GVAR: &str = "Static instancing needs TrueType outlines with gvar";
 
 /// `Variable::Instancer#instance`: the static sfnt for the user location
 /// `coords` (axis tag, value; axes left out take their default).
@@ -99,7 +110,13 @@ fn finish_instance(tables: Tables, coords: &[([u8; 4], f64)]) -> Result<Vec<u8>,
             "Font is not a variable font (missing fvar table)",
         ));
     }
-    Ok(write_font(&instance_tables(&tables, coords)?, 0x0001_0000))
+    let out = instance_tables(&tables, coords)?;
+    let version = if out.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2") {
+        0x4F54_544F
+    } else {
+        0x0001_0000
+    };
+    Ok(write_font(&out, version))
 }
 
 fn get<'a>(t: &'a Tables, tag: &[u8; 4]) -> Option<&'a Vec<u8>> {
@@ -135,6 +152,9 @@ pub(crate) fn instance_tables(
             "Missing required variation table: fvar",
         ));
     };
+    if get(tables, b"CFF2").is_some() {
+        return cff2::instance_tables_cff2(tables, coords);
+    }
     let (Some(gvar_data), Some(glyf)) = (get(tables, b"gvar"), get(tables, b"glyf")) else {
         return Err(ConvertError::new(MISSING_CLASS, NO_GVAR));
     };
@@ -186,7 +206,9 @@ pub(crate) fn instance_tables(
             .collect()
     };
     let gvar = Gvar::new(gvar_data)?;
-    let hvar = get(tables, b"HVAR").map(|h| Hvar::new(h)).transpose()?;
+    let hvar = get(tables, b"HVAR")
+        .map(|h| ItemVariationStore::new_hvar(h))
+        .transpose()?;
 
     let raw_glyph = |gid: usize| -> &[u8] {
         let start = loca_vals.get(gid).copied().unwrap_or(0);
@@ -211,7 +233,7 @@ pub(crate) fn instance_tables(
         let pp1x = xmin - lsbs[gid];
         let mut total = vec![[0.0f64; 2]; n + 4];
         for t in gvar.tuples_for(gid, n + 4)? {
-            let s = tuple_scalar(&t, &norm);
+            let s = tuple_scalar(&t.peak, t.start.as_deref(), t.end.as_deref(), &norm);
             if s == 0.0 {
                 continue;
             }
@@ -250,6 +272,11 @@ pub(crate) fn instance_tables(
         .filter(|(t, _)| !DROPPED.contains(&t))
         .cloned()
         .collect();
+    apply_cvar(&mut out, tables, &space, &norm)?;
+    if let Some(mvar) = get(tables, b"MVAR") {
+        MvarApplier::new(mvar).apply(&mut out, &norm)?;
+    }
+    layout::resolve_layout(&mut out, &norm)?;
     write_glyf_loca(&mut out, &glyphs)?;
     let lsb_of = |gid: usize, g: &Glyph| -> i64 {
         if g.outline.is_empty() {
@@ -265,33 +292,36 @@ pub(crate) fn instance_tables(
     Ok(out)
 }
 
-fn tuple_scalar(t: &Tuple, norm: &[f64]) -> f64 {
-    let mut scalar = 1.0f64;
-    for (i, &peak) in t.peak.iter().enumerate() {
-        if peak == 0.0 {
-            continue;
-        }
-        let v = norm.get(i).copied().unwrap_or(0.0);
-        if v == peak {
-            continue;
-        }
-        let (lo, hi) = match (&t.start, &t.end) {
-            (Some(s), Some(e)) => (s[i], e[i]),
-            _ => (0.0f64.min(peak), 0.0f64.max(peak)),
-        };
-        if lo > peak || peak > hi || (lo < 0.0 && hi > 0.0) {
-            continue;
-        }
-        if v <= lo || hi <= v {
-            return 0.0;
-        }
-        scalar *= if v < peak {
-            (v - lo) / (peak - lo)
-        } else {
-            (hi - v) / (hi - peak)
-        };
+/// `TrueTypeInstancer#apply_cvar`.
+fn apply_cvar(out: &mut Tables, tables: &Tables, space: &AxisSpace, norm: &[f64]) -> R<()> {
+    let Some(cvar) = get(tables, b"cvar") else {
+        return Ok(());
+    };
+    let Some(cvt) = get(out, b"cvt ") else {
+        return Ok(());
+    };
+    if cvt.is_empty() {
+        return Ok(());
     }
-    scalar
+    let count = cvt.len() / 2;
+    let mut values: Vec<i64> = cvt
+        .chunks_exact(2)
+        .map(|c| i64::from(i16::from_be_bytes([c[0], c[1]])))
+        .collect();
+    let deltas = CvarReader::new(cvar, space.axes.len()).deltas(norm, count)?;
+    for (i, value) in values.iter_mut().enumerate() {
+        let delta = deltas.get(i).copied().unwrap_or(0.0);
+        if delta == 0.0 {
+            continue;
+        }
+        *value = clamp_i16(*value + round(delta));
+    }
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    for v in values {
+        bytes.extend((v as i16).to_be_bytes());
+    }
+    put(out, b"cvt ", bytes);
+    Ok(())
 }
 
 /// Per-point delta arrays of length n + 4, IUP applied when only some points
@@ -667,5 +697,66 @@ mod tests {
             assert_eq!(e.class, "Fontisan::MissingTableError", "{gone}");
             assert_eq!(e.message, format!("Font missing required {gone} table"));
         }
+    }
+
+    #[test]
+    fn apply_cvar_rounds_scaled_deltas_and_drops_odd_bytes() {
+        // fvar: one wght axis, default 400, range 100..900.
+        let mut fvar = Vec::new();
+        fvar.extend(1u16.to_be_bytes());
+        fvar.extend(0u16.to_be_bytes());
+        fvar.extend(16u16.to_be_bytes());
+        fvar.extend(2u16.to_be_bytes());
+        fvar.extend(1u16.to_be_bytes());
+        fvar.extend(20u16.to_be_bytes());
+        fvar.extend(0u16.to_be_bytes());
+        fvar.extend(4u16.to_be_bytes());
+        fvar.extend(b"wght");
+        let fixed = |v: f64| ((v * 65536.0) as i32).to_be_bytes();
+        fvar.extend(fixed(100.0));
+        fvar.extend(fixed(400.0));
+        fvar.extend(fixed(900.0));
+        fvar.extend(0u16.to_be_bytes());
+        fvar.extend(256u16.to_be_bytes());
+
+        let space = AxisSpace::new(&fvar, None).unwrap();
+        let norm = space.normalize(&[650.0]);
+        assert_eq!(norm.as_slice(), &[0.5]);
+
+        // cvar: one all-points tuple peaking at 1.0 with int16 deltas
+        // [25, -25, 15, 100]; at 0.5 the rounded deltas are 13, -12, 8, 50.
+        let mut cvar = Vec::new();
+        cvar.extend(1u16.to_be_bytes());
+        cvar.extend(0u16.to_be_bytes());
+        cvar.extend(1u16.to_be_bytes());
+        cvar.extend(14u16.to_be_bytes());
+        cvar.extend(10u16.to_be_bytes());
+        cvar.extend(0xA000u16.to_be_bytes());
+        cvar.extend(16_384i16.to_be_bytes());
+        cvar.push(0); // shared point count 0 = all CVT entries
+        cvar.push(0x43); // word deltas, run length 4
+        for d in [25i16, -25, 15, 100] {
+            cvar.extend(d.to_be_bytes());
+        }
+
+        let mut out: Tables = vec![
+            (
+                *b"cvt ",
+                [100i16, 200, 300, 400]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ),
+            (*b"cvar", cvar),
+        ];
+        let tables = out.clone();
+        apply_cvar(&mut out, &tables, &space, &norm).unwrap();
+
+        let cvt = &out.iter().find(|(t, _)| t == b"cvt ").unwrap().1;
+        let values: Vec<i16> = cvt
+            .chunks_exact(2)
+            .map(|c| i16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(values.as_slice(), &[113i16, 188, 308, 450]);
     }
 }
