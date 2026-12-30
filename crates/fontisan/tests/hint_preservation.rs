@@ -56,10 +56,7 @@ fn truetype_instructions_survive_read_and_same_outline_write() {
 
     let out = convert(&bytes, Target::Ttf, HintLoss::Error).expect("same-outline conversion");
     assert_eq!(
-        Font::from_bytes(&out)
-            .unwrap()
-            .table_data("glyf")
-            .unwrap(),
+        Font::from_bytes(&out).unwrap().table_data("glyf").unwrap(),
         font.table_data("glyf").unwrap()
     );
     let round = Font::from_bytes(&out).unwrap();
@@ -119,10 +116,7 @@ fn cff_hints_survive_same_outline_conversion() {
     assert_eq!(charstrings[1], plain);
     assert_eq!(charstrings[2], hinted);
     let private = parsed.private_dict(0).unwrap();
-    assert_eq!(
-        cff_numbers(private.get(6).unwrap()),
-        [-20, 0, 700, 720]
-    );
+    assert_eq!(cff_numbers(private.get(6).unwrap()), [-20, 0, 700, 720]);
     assert_eq!(cff_numbers(private.get(7).unwrap()), [-200, -180]);
     assert_eq!(cff_numbers(private.get(10).unwrap()), [80]);
     assert_eq!(cff_numbers(private.get(11).unwrap()), [90]);
@@ -146,7 +140,7 @@ fn cff_hints_survive_subsetting() {
         None,
     );
     let bytes = cff_font(3, &[".notdef", "g1", "g2"], cff);
-    let out = subset(&bytes, &[0, 1], "pdf").expect("cff subset");
+    let out = subset(&bytes, &[0, 1], "web").expect("cff subset");
     let font = Font::from_bytes(&out).unwrap();
     let parsed = font.cff().unwrap().unwrap();
     let charstrings = parsed.charstrings_index(0).unwrap().unwrap();
@@ -157,10 +151,7 @@ fn cff_hints_survive_subsetting() {
     assert!(charstrings[0].contains(&0x80));
 
     let private = parsed.private_dict(0).unwrap();
-    assert_eq!(
-        cff_numbers(private.get(6).unwrap()),
-        [-20, 0, 700, 720]
-    );
+    assert_eq!(cff_numbers(private.get(6).unwrap()), [-20, 0, 700, 720]);
     assert_eq!(cff_numbers(private.get(7).unwrap()), [-200, -180]);
     assert_eq!(cff_numbers(private.get(10).unwrap()), [80]);
     assert_eq!(cff_numbers(private.get(11).unwrap()), [90]);
@@ -181,7 +172,7 @@ fn cff_local_and_global_subrs_survive_subsetting() {
         Some(&local),
     );
     let bytes = cff_font(2, &[".notdef", "g1"], cff);
-    let out = subset(&bytes, &[0, 1], "pdf").expect("cff subset");
+    let out = subset(&bytes, &[0, 1], "web").expect("cff subset");
     let parsed = Font::from_bytes(&out).unwrap().cff().unwrap().unwrap();
     let charstrings = parsed.charstrings_index(0).unwrap().unwrap();
     assert_eq!(charstrings[0], hinted);

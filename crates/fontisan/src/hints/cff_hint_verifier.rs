@@ -55,10 +55,6 @@ impl VErr {
         }
     }
 
-    fn corrupted(message: impl Into<String>) -> Self {
-        Self::new("Fontisan::CorruptedTableError", message)
-    }
-
     fn argument(message: impl Into<String>) -> Self {
         Self::new("ArgumentError", message)
     }
@@ -162,7 +158,10 @@ impl CffHintVerifier {
             Ok(()) => {}
             Err(e) => self.add_finding(
                 Severity::Error,
-                format!("CFF table could not be verified: {}: {}", e.class, e.message),
+                format!(
+                    "CFF table could not be verified: {}: {}",
+                    e.class, e.message
+                ),
                 "CFF".to_string(),
             ),
         }
@@ -172,11 +171,8 @@ impl CffHintVerifier {
         let cff = Cff::parse(raw).map_err(VErr::from_sfnt)?;
         self.validate_cff1_private_dicts(&cff);
 
-        let global_subr_refs: Vec<&[u8]> = cff
-            .global_subr_index()
-            .iter()
-            .map(Vec::as_slice)
-            .collect();
+        let global_subr_refs: Vec<&[u8]> =
+            cff.global_subr_index().iter().map(Vec::as_slice).collect();
         let charstrings = cff.charstrings_index(0).map_err(VErr::from_sfnt)?;
         let Some(charstrings) = charstrings else {
             self.add_finding(
@@ -241,7 +237,7 @@ impl CffHintVerifier {
                 }
             }
         } else {
-            let info = cff.top_dicts().get(0).and_then(|top| top.get(18));
+            let info = cff.top_dicts().first().and_then(|top| top.get(18));
             let source = cff.private_source(info).map_err(VErr::from_sfnt)?;
             if let Some(source) = source {
                 self.validate_private_dict(&source.private, "CFF Private DICT");
@@ -315,24 +311,9 @@ impl CffHintVerifier {
     // ------------------------------------------------------------------
 
     fn validate_private_dict(&mut self, priv_dict: &CffPrivateDict, label: &str) {
-        self.check_pairs(
-            decode_deltas(priv_dict.get(6)),
-            label,
-            "BlueValues",
-            14,
-        );
-        self.check_pairs(
-            decode_deltas(priv_dict.get(7)),
-            label,
-            "OtherBlues",
-            10,
-        );
-        self.check_pairs(
-            decode_deltas(priv_dict.get(8)),
-            label,
-            "FamilyBlues",
-            14,
-        );
+        self.check_pairs(decode_deltas(priv_dict.get(6)), label, "BlueValues", 14);
+        self.check_pairs(decode_deltas(priv_dict.get(7)), label, "OtherBlues", 10);
+        self.check_pairs(decode_deltas(priv_dict.get(8)), label, "FamilyBlues", 14);
         self.check_pairs(
             decode_deltas(priv_dict.get(9)),
             label,
@@ -407,10 +388,7 @@ impl CffHintVerifier {
         if values.len() > 12 {
             self.add_finding(
                 Severity::Error,
-                format!(
-                    "{label}: {name} has {} entries (maximum 12)",
-                    values.len()
-                ),
+                format!("{label}: {name} has {} entries (maximum 12)", values.len()),
                 loc.clone(),
             );
         }
@@ -528,11 +506,7 @@ impl CffHintVerifier {
         global_subrs: Option<&'a [&'a [u8]]>,
         region_count: usize,
     ) {
-        let max_stack = if cff2 {
-            MAX_STACK_CFF2
-        } else {
-            MAX_STACK_CFF1
-        };
+        let max_stack = if cff2 { MAX_STACK_CFF2 } else { MAX_STACK_CFF1 };
         let mut state = RunState {
             stack: Vec::new(),
             stems: 0,
@@ -671,7 +645,6 @@ impl CffHintVerifier {
                 frames,
                 frame_idx,
                 opcode,
-                max_stack,
                 start_pos,
                 local_subrs,
                 global_subrs,
@@ -687,7 +660,6 @@ impl CffHintVerifier {
         frames: &mut Vec<Frame<'a>>,
         frame_idx: usize,
         opcode: u8,
-        max_stack: usize,
         start_pos: usize,
         local_subrs: Option<&'a [&'a [u8]]>,
         global_subrs: Option<&'a [&'a [u8]]>,
@@ -793,9 +765,7 @@ impl CffHintVerifier {
             let loc = self.location(state, frame, Some(start_pos));
             self.add_finding(
                 Severity::Error,
-                format!(
-                    "stem operator {name} has {count} coordinate operand(s) (must be pairs)"
-                ),
+                format!("stem operator {name} has {count} coordinate operand(s) (must be pairs)"),
                 loc,
             );
             return 0;
@@ -840,7 +810,7 @@ impl CffHintVerifier {
             );
             return;
         }
-        let mask_bytes = (state.stems + 7) / 8;
+        let mask_bytes = state.stems.div_ceil(8);
         if frame.pos + mask_bytes > frame.bytes.len() {
             let loc = self.location(state, frame, Some(start_pos));
             self.add_finding(
@@ -998,12 +968,7 @@ impl CffHintVerifier {
         state.width_seen = true;
     }
 
-    fn finish_charstring(
-        &mut self,
-        state: &mut RunState,
-        frame: &Frame<'_>,
-        start_pos: usize,
-    ) {
+    fn finish_charstring(&mut self, state: &mut RunState, frame: &Frame<'_>, start_pos: usize) {
         let count = state.stack.len();
         state.stack.clear();
         if state.cff2 {
@@ -1197,13 +1162,16 @@ fn cff_sources<'a>(cff: &'a Cff) -> Result<CffSources<'a>, VErr> {
         for fd in &fds {
             sources.push(cff.private_source(fd.get(18)).map_err(VErr::from_sfnt)?);
         }
-        let fd_select = cff.fd_select(0).map_err(VErr::from_sfnt)?.unwrap_or_default();
+        let fd_select = cff
+            .fd_select(0)
+            .map_err(VErr::from_sfnt)?
+            .unwrap_or_default();
         Ok(CffSources::Cid {
             fds: sources,
             fd_select,
         })
     } else {
-        let info = cff.top_dicts().get(0).and_then(|top| top.get(18));
+        let info = cff.top_dicts().first().and_then(|top| top.get(18));
         let source = cff.private_source(info).map_err(VErr::from_sfnt)?;
         Ok(CffSources::Single(source))
     }
@@ -1327,10 +1295,7 @@ fn read_number(bytes: &[u8], pos: usize) -> Option<(T2Value, usize)> {
                 return None;
             }
             let next = i64::from(bytes[pos + 1]);
-            Some((
-                T2Value::Int((i64::from(byte) - 247) * 256 + next + 108),
-                2,
-            ))
+            Some((T2Value::Int((i64::from(byte) - 247) * 256 + next + 108), 2))
         }
         251..=254 => {
             if pos + 2 > bytes.len() {

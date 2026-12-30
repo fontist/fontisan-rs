@@ -126,9 +126,7 @@ pub(super) fn instructions(glyph: &[u8], glyph_id: usize) -> Result<Vec<u8>, Err
         flags.push(f);
         if f & 0x08 != 0 {
             let repeat = *glyph.get(p).ok_or_else(|| {
-                corrupted(format!(
-                    "Missing repeat count for simple glyph {glyph_id}"
-                ))
+                corrupted(format!("Missing repeat count for simple glyph {glyph_id}"))
             })?;
             p += 1;
             for _ in 0..usize::from(repeat) {

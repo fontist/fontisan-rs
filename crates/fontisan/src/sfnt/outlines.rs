@@ -8,7 +8,7 @@
 mod cff;
 mod cff2;
 
-pub(crate) use cff2::{Cff2HintData, Cff2PrivateSource, cff2_hint_data};
+pub(crate) use cff2::cff2_hint_data;
 mod charstring;
 mod glyf;
 mod points;

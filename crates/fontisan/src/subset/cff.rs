@@ -41,7 +41,7 @@ fn extract_preservation(data: &[u8]) -> Option<Preserved> {
     if cff.is_cid(0) {
         return None;
     }
-    let top = cff.top_dicts().get(0)?;
+    let top = cff.top_dicts().first()?;
     let info = top.get(18)?;
     let CffValue::Array(values) = info else {
         return None;
@@ -69,9 +69,9 @@ fn extract_preservation(data: &[u8]) -> Option<Preserved> {
         .filter(|(op, _)| *op != 19 && dict_builder_operator_bytes(*op).is_some())
         .collect();
     let local_subrs_bytes = match priv_dict.get(19) {
-        Some(CffValue::Scalar(CffNumber::Int(s))) if *s >= 0 => cff
-            .local_subr_index_bytes(start, *s)
-            .map(<[u8]>::to_vec),
+        Some(CffValue::Scalar(CffNumber::Int(s))) if *s >= 0 => {
+            cff.local_subr_index_bytes(start, *s).map(<[u8]>::to_vec)
+        }
         _ => None,
     };
     Some(Preserved {

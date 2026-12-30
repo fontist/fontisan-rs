@@ -5,8 +5,8 @@
 //! CFF2 INDEXes count with uint32 (unlike CFF1's uint16). Top DICT operators:
 //! 17 CharStrings, 24 VariationStore, [12, 36] FDArray, [12, 37] FDSelect.
 //! Private DICTs use operators 22 (vsindex) and 23 (blend).
-use super::cff::{CffState, FontSource};
 use super::super::cff::{CffNumber, CffPrivateDict, CffValue};
+use super::cff::{CffState, FontSource};
 use crate::sfnt::error::{Error, ErrorClass};
 
 fn corrupted(msg: impl Into<String>) -> Error {
@@ -564,7 +564,6 @@ pub(super) fn private_dict(data: &[u8], font_index: usize) -> Result<Option<Cff2
     parse_dict(bytes, state.var_store.as_ref()).map(Some)
 }
 
-
 // ---------------------------------------------------------------------------
 // Hint verification model (Ruby `Tables::Cff2` + `Cff::PrivateDict(cff2: true)`)
 // ---------------------------------------------------------------------------
@@ -576,7 +575,7 @@ pub(crate) struct Cff2HintData<'a> {
     /// `None` when the Top DICT carries no CharStrings operator.
     pub charstrings: Option<Vec<&'a [u8]>>,
     pub global_subrs: Vec<&'a [u8]>,
-   /// Font DICTs as `parse_dict` produced them (operator 1200+second for
+    /// Font DICTs as `parse_dict` produced them (operator 1200+second for
     /// escaped operators, operands as floats).
     pub font_dicts: Vec<Vec<(u32, Vec<f64>)>>,
     pub fd_select: Option<Vec<u16>>,
@@ -899,11 +898,7 @@ impl StackItem {
     }
 }
 
-fn blended_base_value(
-    base: OpNum,
-    operand: &BlendOperand,
-    index: usize,
-) -> Result<OpNum, Error> {
+fn blended_base_value(base: OpNum, operand: &BlendOperand, index: usize) -> Result<OpNum, Error> {
     let row = operand
         .deltas
         .get(index)
@@ -951,7 +946,7 @@ fn cff2_private_blend(
     let needed_usize = usize::try_from(needed).map_err(|_| corrupted("integer overflow"))?;
     let operands = stack.split_off(stack.len() - needed_usize);
     let count_usize = usize::try_from(count).map_err(|_| corrupted("integer overflow"))?;
-    let regions_usize = usize::from(regions);
+    let regions_usize = usize::try_from(regions).map_err(|_| corrupted("integer overflow"))?;
     let mut bases = Vec::with_capacity(count_usize);
     for item in operands.iter().take(count_usize) {
         bases.push(
@@ -1009,11 +1004,10 @@ fn cff2_operator_value(name: &str, items: &[StackItem]) -> Result<CffValue, Erro
             for item in items {
                 match item {
                     StackItem::Blend(op) => {
-                        let first = op
-                            .bases
-                            .first()
-                            .copied()
-                            .ok_or_else(|| corrupted("no implicit conversion of nil into Float"))?;
+                        let first =
+                            op.bases.first().copied().ok_or_else(|| {
+                                corrupted("no implicit conversion of nil into Float")
+                            })?;
                         values.push(blended_base_value(first, op, 0)?.to_cff());
                     }
                     StackItem::Num(n) => values.push(n.to_cff()),

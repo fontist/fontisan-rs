@@ -178,10 +178,7 @@ pub fn truetype_with_simple_and_composite(
             (b"hhea", hhea(3)),
             (b"maxp", maxp_truetype(3)),
             (b"hmtx", hmtx(3)),
-            (
-                b"post",
-                post_v2(&[".notdef", "g1", "g2"]),
-            ),
+            (b"post", post_v2(&[".notdef", "g1", "g2"])),
             (b"loca", loca_short(&glyphs)),
             (b"glyf", glyf),
         ],
@@ -419,11 +416,7 @@ pub fn hintmask_endchar() -> &'static [u8] {
 
 /// An OpenType/CFF font with `head`, `hhea`, `maxp`, `hmtx`, a `post` naming
 /// the glyphs, and the given CFF table.
-pub fn cff_font(
-    num_glyphs: u16,
-    names: &[&str],
-    cff: Vec<u8>,
-) -> Vec<u8> {
+pub fn cff_font(num_glyphs: u16, names: &[&str], cff: Vec<u8>) -> Vec<u8> {
     sfnt(
         *b"OTTO",
         &[

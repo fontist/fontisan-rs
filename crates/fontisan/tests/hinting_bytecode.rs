@@ -84,11 +84,7 @@ fn truncated_push_encodings_are_structured_errors() {
         let findings = verify_glyph(bytes, default_options());
         assert_eq!(
             triples(&findings),
-            [(
-                Severity::Error,
-                message,
-                "glyf[1]@0x0000"
-            )]
+            [(Severity::Error, message, "glyf[1]@0x0000")]
         );
     }
 }
@@ -98,11 +94,7 @@ fn unknown_opcode_is_reported() {
     let findings = verify_glyph(&[0x8F], default_options());
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "unknown opcode 0x8F",
-            "glyf[1]@0x0000"
-        )]
+        [(Severity::Error, "unknown opcode 0x8F", "glyf[1]@0x0000")]
     );
 }
 
@@ -229,9 +221,11 @@ fn max_zones_must_be_one_or_two() {
 fn fdef_definitions_and_limits_are_checked() {
     let fpgm_ok = [0xB0, 0x01, 0x2C, 0x2D];
     let mut verifier = BytecodeVerifier::new(default_options());
-    assert!(verifier
-        .verify(Some(&fpgm_ok), None, &[(1, &[0xB0, 0x01, 0x2B])])
-        .is_empty());
+    assert!(
+        verifier
+            .verify(Some(&fpgm_ok), None, &[(1, &[0xB0, 0x01, 0x2B])])
+            .is_empty()
+    );
 
     let findings = verifier.verify(Some(&fpgm_ok), None, &[(1, &[0xB0, 0x02, 0x2B])]);
     assert_eq!(
@@ -246,11 +240,7 @@ fn fdef_definitions_and_limits_are_checked() {
     let findings = verifier.verify(Some(&[0xB0, 0x01, 0x2C]), None, &[]);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "unterminated FDEF",
-            "fpgm@0x0002"
-        )]
+        [(Severity::Error, "unterminated FDEF", "fpgm@0x0002")]
     );
 
     let findings = verifier.verify(None, None, &[(1, &[0xB0, 0x01, 0x2C, 0x2D])]);
@@ -301,18 +291,20 @@ fn fdef_definitions_and_limits_are_checked() {
 fn if_else_eif_structure_is_validated() {
     let mut verifier = BytecodeVerifier::new(default_options());
     // PUSHB 1; IF; PUSHB 2; ELSE; EIF
-    assert!(verifier
-        .verify(None, None, &[(1, &[0xB0, 0x01, 0x58, 0xB0, 0x02, 0x1B, 0x59])])
-        .is_empty());
+    assert!(
+        verifier
+            .verify(
+                None,
+                None,
+                &[(1, &[0xB0, 0x01, 0x58, 0xB0, 0x02, 0x1B, 0x59])]
+            )
+            .is_empty()
+    );
 
     let findings = verifier.verify(None, None, &[(1, &[0xB0, 0x01, 0x58])]);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "unterminated IF",
-            "glyf[1]@0x0002"
-        )]
+        [(Severity::Error, "unterminated IF", "glyf[1]@0x0002")]
     );
 
     let findings = verifier.verify(None, None, &[(1, &[0x1B])]);
@@ -328,21 +320,13 @@ fn if_else_eif_structure_is_validated() {
     let findings = verifier.verify(None, None, &[(1, &[0x59])]);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "EIF without matching IF",
-            "glyf[1]@0x0000"
-        )]
+        [(Severity::Error, "EIF without matching IF", "glyf[1]@0x0000")]
     );
 
     let findings = verifier.verify(None, None, &[(1, &[0xB0, 0x01, 0x58, 0x1B, 0x1B, 0x59])]);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "duplicate ELSE for IF",
-            "glyf[1]@0x0004"
-        )]
+        [(Severity::Error, "duplicate ELSE for IF", "glyf[1]@0x0004")]
     );
 }
 
@@ -452,9 +436,18 @@ fn miap_cvt_and_getvariation_limits_are_checked() {
 fn ws_rs_and_unknown_opcode_idef_are_handled() {
     let mut verifier = BytecodeVerifier::new(default_options());
     // PUSHB 1; PUSHB 5; WS; PUSHW 2 -5; RS; POP
-    assert!(verifier
-        .verify(None, None, &[(1, &[0xB0, 0x01, 0xB0, 0x05, 0x42, 0xB1, 0x02, 0xFB, 0x43, 0x21])])
-        .is_empty());
+    assert!(
+        verifier
+            .verify(
+                None,
+                None,
+                &[(
+                    1,
+                    &[0xB0, 0x01, 0xB0, 0x05, 0x42, 0xB1, 0x02, 0xFB, 0x43, 0x21]
+                )]
+            )
+            .is_empty()
+    );
 
     // IDEF for an otherwise unknown opcode 0x88
     let fpgm = [0xB0, 0x88, 0x89, 0x2D];
@@ -591,7 +584,9 @@ fn build_cff1(
 ) -> Vec<u8> {
     let name = cff_index(&[b"TestCFF"]);
     let strings = cff_index(&[]);
-    let gsubrs = global_subrs.map(<[u8]>::to_vec).unwrap_or_else(|| cff_index(&[]));
+    let gsubrs = global_subrs
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| cff_index(&[]));
     let charset = if charstrings.len() > 1 {
         let mut c = vec![0u8];
         c.resize(1 + 2 * (charstrings.len() - 1), 0);
@@ -660,13 +655,12 @@ fn build_cff2(
     top.push(17);
 
     let mut tail = Vec::new();
-    let mut private_off = 0usize;
     if let Some(ops) = private_ops {
         let private = private_dict(ops, false);
         let fd_dict_len = 11; // [size, offset] five-byte operands + op 18
         let fd_index_len = 4 + 1 + 2 + fd_dict_len;
         let fd_array_off = charstrings_off + charstrings_index.len();
-        private_off = fd_array_off + fd_index_len;
+        let private_off = fd_array_off + fd_index_len;
 
         dict_long_int(&mut top, fd_array_off as i64);
         dict_op(&mut top, 0x0C24); // FDArray (12 36)
@@ -717,11 +711,18 @@ fn cff1_reports_truncated_hintmask() {
     let findings = verifier.verify_cff1_raw(&raw);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "truncated hintmask: needs 1 mask byte(s), got 0",
-            "CFF glyph[0]@0x0003"
-        )]
+        [
+            (
+                Severity::Error,
+                "truncated hintmask: needs 1 mask byte(s), got 0",
+                "CFF glyph[0]@0x0003"
+            ),
+            (
+                Severity::Warning,
+                "charstring ends without endchar",
+                "CFF glyph[0]@0x0004"
+            )
+        ]
     );
 }
 
@@ -815,7 +816,13 @@ fn cff1_private_dict_hint_parameters_are_validated() {
 
     let raw = build_cff1(
         &[endchar, endchar],
-        &[(6, vec![-20, 0, 700, 720]), (7, vec![-200, -180]), (10, vec![80]), (11, vec![90]), (0x0C0C, vec![70, 80])],
+        &[
+            (6, vec![-20, 0, 700, 720]),
+            (7, vec![-200, 20]),
+            (10, vec![80]),
+            (11, vec![90]),
+            (0x0C0C, vec![70, 80]),
+        ],
         None,
         None,
     );
@@ -834,10 +841,22 @@ fn cff1_private_dict_hint_parameters_are_validated() {
         None,
     );
     let issues = messages(&verifier.verify_cff1_raw(&raw)).join("\n");
-    assert!(issues.contains("BlueValues pair [10, -10] is not ascending"), "{issues}");
-    assert!(issues.contains("BlueScale must be positive (got 0)"), "{issues}");
-    assert!(issues.contains("LanguageGroup must be 0 or 1 (got 2)"), "{issues}");
-    assert!(issues.contains("StemSnapH contains non-positive width"), "{issues}");
+    assert!(
+        issues.contains("BlueValues pair [10, -10] is not ascending"),
+        "{issues}"
+    );
+    assert!(
+        issues.contains("BlueScale must be positive (got 0)"),
+        "{issues}"
+    );
+    assert!(
+        issues.contains("LanguageGroup must be 0 or 1 (got 2)"),
+        "{issues}"
+    );
+    assert!(
+        issues.contains("StemSnapH contains non-positive width"),
+        "{issues}"
+    );
 }
 
 #[test]
@@ -851,13 +870,17 @@ fn cff1_local_subrs_and_global_subrs_are_followed() {
     let findings = verifier.verify_cff1_raw(&raw);
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Global subr call with no global subrs.
+    // Global subr call with an empty global subr INDEX: the 0-count INDEX is
+    // present, so the call resolves against bias 107 and is out of range.
     let raw = build_cff1(&[&[32, 29, 14], cs], &[], None, None);
     let findings = verifier.verify_cff1_raw(&raw);
-    assert!(
-        messages(&findings).iter().any(|m| *m == "callgsubr used but global subrs are missing"
-            || m.contains("callgsubr used but global subrs are missing")),
-        "{findings:?}"
+    assert_eq!(
+        triples(&findings),
+        [(
+            Severity::Error,
+            "global subr index -107 out of range (0 global subrs, bias 107)",
+            "CFF glyph[0]@0x0001"
+        )]
     );
 }
 
@@ -873,11 +896,18 @@ fn cff2_accepts_well_formed_hintmask_and_reports_truncation() {
     let findings = verifier.verify_cff2_raw(&raw);
     assert_eq!(
         triples(&findings),
-        [(
-            Severity::Error,
-            "truncated hintmask: needs 1 mask byte(s), got 0",
-            "CFF2 glyph[0]@0x0003"
-        )]
+        [
+            (
+                Severity::Error,
+                "truncated hintmask: needs 1 mask byte(s), got 0",
+                "CFF2 glyph[0]@0x0003"
+            ),
+            (
+                Severity::Warning,
+                "charstring ends without endchar",
+                "CFF2 glyph[0]@0x0004"
+            )
+        ]
     );
 }
 
@@ -1000,9 +1030,11 @@ fn truetype_with_instructions(instructions: &[u8]) -> Vec<u8> {
 fn hinting_bytecode_check_and_profile_are_registered() {
     assert!(check_by_code("hinting_bytecode").is_some());
     assert!(fontisan::validation::is_profile("hint_bytecode"));
-    assert!(fontisan::validation::profile_names()
-        .unwrap()
-        .contains(&"hint_bytecode"));
+    assert!(
+        fontisan::validation::profile_names()
+            .unwrap()
+            .contains(&"hint_bytecode")
+    );
 
     let profile = fontisan::validation::profile("hint_bytecode").unwrap();
     assert_eq!(profile.name, "hint_bytecode");
@@ -1025,9 +1057,9 @@ fn hinting_bytecode_check_reports_glyph_stack_underflow() {
     assert!(!issues.is_empty());
     assert!(issues.iter().all(|i| i.category == "hinting_bytecode"));
     assert!(
-        issues
-            .iter()
-            .any(|i| i.message == "stack underflow at POP: needs 1 operand(s), stack has 0" && i.severity == Severity::Error),
+        issues.iter().any(|i| i.message
+            == "stack underflow at POP: needs 1 operand(s), stack has 0"
+            && i.severity == Severity::Error),
         "{issues:?}"
     );
 }
@@ -1059,7 +1091,8 @@ fn hinting_bytecode_check_reports_cff_hintmask_issues() {
     let issues = fontisan::validation::validate(&font, "hint_bytecode").unwrap();
     assert!(
         issues.iter().any(|i| i.category == "hinting_bytecode"
-            && i.message.contains("truncated hintmask: needs 1 mask byte(s), got 0")),
+            && i.message
+                .contains("truncated hintmask: needs 1 mask byte(s), got 0")),
         "{issues:?}"
     );
 }

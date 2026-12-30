@@ -48,7 +48,7 @@ impl Default for BytecodeLimits {
 
 /// Parameters for [`BytecodeVerifier`]. `None` disables a `maxp` limit,
 /// matching the Ruby verifier's nil arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BytecodeVerifierOptions {
     pub max_stack: Option<i64>,
     pub cvt_count: usize,
@@ -57,20 +57,6 @@ pub struct BytecodeVerifierOptions {
     pub max_instruction_defs: Option<i64>,
     pub axis_count: usize,
     pub limits: BytecodeLimits,
-}
-
-impl Default for BytecodeVerifierOptions {
-    fn default() -> Self {
-        Self {
-            max_stack: None,
-            cvt_count: 0,
-            max_zones: None,
-            max_function_defs: None,
-            max_instruction_defs: None,
-            axis_count: 0,
-            limits: BytecodeLimits::default(),
-        }
-    }
 }
 
 /// TrueType instruction set: `(base opcode, variant count, name, pops, pushes)`.
@@ -497,7 +483,9 @@ impl BytecodeVerifier {
             else {
                 break;
             };
-            program.by_offset.insert(instruction.offset, program.instructions.len());
+            program
+                .by_offset
+                .insert(instruction.offset, program.instructions.len());
             let step = instruction.byte_length;
             program.instructions.push(instruction);
             pos += step;
@@ -838,11 +826,7 @@ impl BytecodeVerifier {
                 _ => None,
             };
             if let Some(message) = message {
-                self.add_finding(
-                    Severity::Error,
-                    message,
-                    self.location(&name, ins.offset),
-                );
+                self.add_finding(Severity::Error, message, self.location(&name, ins.offset));
             }
         }
     }
@@ -989,7 +973,10 @@ impl BytecodeVerifier {
                     stack.clear();
                     continue;
                 }
-                if matches!(ins.name.as_deref(), Some("JMPR") | Some("JROT") | Some("JROF")) {
+                if matches!(
+                    ins.name.as_deref(),
+                    Some("JMPR") | Some("JROT") | Some("JROF")
+                ) {
                     let offset = if ins.name.as_deref() == Some("JMPR") {
                         stack.last().cloned()
                     } else {
@@ -1001,12 +988,7 @@ impl BytecodeVerifier {
                         }
                     };
                     if let Some(Value::Int(offset)) = offset {
-                        self.validate_jump_target(
-                            &program,
-                            region_idx,
-                            ins.offset,
-                            offset,
-                        );
+                        self.validate_jump_target(&program, region_idx, ins.offset, offset);
                     }
                 }
                 apply_declaration_effect(&mut stack, ins);
@@ -1138,15 +1120,7 @@ impl BytecodeVerifier {
         let frames = state
             .frames
             .iter()
-            .map(|f| {
-                (
-                    f.program,
-                    f.ip,
-                    f.remaining,
-                    f.func_id,
-                    f.unknown_after,
-                )
-            })
+            .map(|f| (f.program, f.ip, f.remaining, f.func_id, f.unknown_after))
             .collect();
         let region_label = self.programs[state.program]
             .regions
@@ -1193,8 +1167,16 @@ impl BytecodeVerifier {
             return Status::Stop;
         };
 
-        if name == "NPUSHB" || name == "NPUSHW" || name.starts_with("PUSHB") || name.starts_with("PUSHW") {
-            let values: Vec<Value> = ins.operands.iter().map(|&v| Value::Int(i128::from(v))).collect();
+        if name == "NPUSHB"
+            || name == "NPUSHW"
+            || name.starts_with("PUSHB")
+            || name.starts_with("PUSHW")
+        {
+            let values: Vec<Value> = ins
+                .operands
+                .iter()
+                .map(|&v| Value::Int(i128::from(v)))
+                .collect();
             self.push_values(state, &values, ins);
             state.ip += 1;
         } else if matches!(name, "SHP" | "ALIGNRP" | "IP" | "FLIPPT") {
@@ -1266,7 +1248,12 @@ impl BytecodeVerifier {
         Status::Continue
     }
 
-    fn execute_idef(&mut self, state: &mut State, definition: &Definition, ins: &Instruction) -> Status {
+    fn execute_idef(
+        &mut self,
+        state: &mut State,
+        definition: &Definition,
+        ins: &Instruction,
+    ) -> Status {
         if state.frames.len() >= self.options.limits.call_depth {
             self.add_finding(
                 Severity::Warning,
@@ -1333,9 +1320,7 @@ impl BytecodeVerifier {
             let len = stack.len();
             self.add_finding(
                 Severity::Error,
-                format!(
-                    "stack underflow at {op_name}: needs {count} operand(s), stack has {len}"
-                ),
+                format!("stack underflow at {op_name}: needs {count} operand(s), stack has {len}"),
                 self.location(&self.programs[state.program].name, ins.offset),
             );
             state.stack = None;
@@ -1371,7 +1356,8 @@ impl BytecodeVerifier {
                 let stack_len = state.stack.as_ref().map(Vec::len);
                 if let (Some(k), Some(len)) = (k.as_int(), stack_len) {
                     if k > 0 && k <= len as i128 {
-                        let value = state.stack.as_ref().unwrap()[(len as i128 - k) as usize].clone();
+                        let value =
+                            state.stack.as_ref().unwrap()[(len as i128 - k) as usize].clone();
                         self.push_values(state, &[value], ins);
                         return;
                     }
@@ -1544,7 +1530,9 @@ impl BytecodeVerifier {
             }
         }
         if let Some(stack) = state.stack.as_mut() {
-            let keep = stack.len().saturating_sub(need.min(usize::MAX as i128) as usize);
+            let keep = stack
+                .len()
+                .saturating_sub(need.min(usize::MAX as i128) as usize);
             stack.truncate(keep);
         }
         state.ip += 1;
@@ -1569,7 +1557,12 @@ impl BytecodeVerifier {
         Status::Continue
     }
 
-    fn handle_jrot(&mut self, state: &mut State, ins: &Instruction, states: &mut Vec<State>) -> Status {
+    fn handle_jrot(
+        &mut self,
+        state: &mut State,
+        ins: &Instruction,
+        states: &mut Vec<State>,
+    ) -> Status {
         let args = self.pop_values(state, 2, ins);
         let offset = args[0].clone();
         let condition = args[1].clone();
@@ -1618,9 +1611,17 @@ impl BytecodeVerifier {
         );
     }
 
-    fn handle_if(&mut self, state: &mut State, ins: &Instruction, states: &mut Vec<State>) -> Status {
+    fn handle_if(
+        &mut self,
+        state: &mut State,
+        ins: &Instruction,
+        states: &mut Vec<State>,
+    ) -> Status {
         let condition = self.pop_values(state, 1, ins)[0].clone();
-        let pair = self.programs[state.program].if_matches.get(&state.ip).cloned();
+        let pair = self.programs[state.program]
+            .if_matches
+            .get(&state.ip)
+            .cloned();
         let false_target = match pair {
             Some(pair) => match pair.else_idx {
                 Some(else_idx) => else_idx + 1,
@@ -1667,14 +1668,7 @@ impl BytecodeVerifier {
             state.stopped = true;
             return;
         };
-        self.enter_definition(
-            state,
-            &definition,
-            ins,
-            0,
-            false,
-            false,
-        );
+        self.enter_definition(state, &definition, ins, 0, false, false);
     }
 
     fn handle_loopcall(&mut self, state: &mut State, ins: &Instruction) {
@@ -1840,11 +1834,7 @@ impl BytecodeVerifier {
     fn handle_rs(&mut self, state: &mut State, ins: &Instruction) {
         let index = self.pop_values(state, 1, ins)[0].clone();
         let value = match index.as_int() {
-            Some(index) => state
-                .storage
-                .get(&index)
-                .cloned()
-                .unwrap_or(Value::Unknown),
+            Some(index) => state.storage.get(&index).cloned().unwrap_or(Value::Unknown),
             None => Value::Unknown,
         };
         self.push_values(state, &[value], ins);

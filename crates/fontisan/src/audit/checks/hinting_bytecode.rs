@@ -26,11 +26,7 @@ fn verify_truetype(font: &Font<'_>) -> Vec<Issue> {
     let fpgm = font.fpgm().map(|program| program.instructions);
     let prep = font.hint_prep_bytes();
     let cvt_count = font.cvt().map_or(0, |cvt| cvt.values.len());
-    let axis_count = font
-        .fvar()
-        .ok()
-        .flatten()
-        .map_or(0, |fvar| fvar.axes.len());
+    let axis_count = font.fvar().ok().flatten().map_or(0, |fvar| fvar.axes.len());
     let (max_stack, max_zones, max_function_defs, max_instruction_defs) = match &maxp {
         Some(maxp) => (
             Some(maxp.v1.map_or(0, |v| i64::from(v[9]))),

@@ -5,7 +5,7 @@
 //! hintmask/cntrmask + Private DICT hint parameters cannot be represented in
 //! the other outline format; conversion may approximate them at best.
 
-use crate::convert::{ConvertError, HintLoss, Tables, HINT_LOSS_ERROR_CLASS};
+use crate::convert::{ConvertError, HINT_LOSS_ERROR_CLASS, HintLoss, Tables};
 use crate::sfnt::cff::{CffNumber, CffPrivateDict};
 use crate::sfnt::{Cff, CffValue, Head, Maxp, OutlineKind, Outlines, cff2_hint_data, glyf_slices};
 
@@ -132,17 +132,17 @@ fn cff_private_hints(private: Option<&CffPrivateDict>) -> bool {
         return false;
     };
     for op in [
-        6u16,     // blue_values
-        7,        // other_blues
-        8,        // family_blues
-        9,        // family_other_blues
-        10,       // std_hw
-        11,       // std_vw
-        0x0C0C,   // stem_snap_h
-        0x0C0D,   // stem_snap_v
-        0x0C09,   // blue_scale
-        0x0C0A,   // blue_shift
-        0x0C0B,   // blue_fuzz
+        6u16,   // blue_values
+        7,      // other_blues
+        8,      // family_blues
+        9,      // family_other_blues
+        10,     // std_hw
+        11,     // std_vw
+        0x0C0C, // stem_snap_h
+        0x0C0D, // stem_snap_v
+        0x0C09, // blue_scale
+        0x0C0A, // blue_shift
+        0x0C0B, // blue_fuzz
     ] {
         match private.get(op) {
             Some(CffValue::Array(values)) => {
@@ -168,7 +168,7 @@ fn cff1_hints_present(tables: &Tables) -> bool {
         return false;
     };
     // Ruby `cff.private_dict(0)`.
-    let info = cff.top_dicts().get(0).and_then(|top| top.get(18));
+    let info = cff.top_dicts().first().and_then(|top| top.get(18));
     let private = match info {
         None => None,
         Some(CffValue::Array(values)) if values.len() >= 2 => {
@@ -234,9 +234,7 @@ fn cff2_hints_present(tables: &Tables) -> bool {
             return true;
         }
     }
-    data.global_subrs
-        .iter()
-        .any(|bytes| type2_hints(bytes))
+    data.global_subrs.iter().any(|bytes| type2_hints(bytes))
 }
 
 /// Lightweight Type 2 scan for hint operators (skips operand bytes).

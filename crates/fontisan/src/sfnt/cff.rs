@@ -626,15 +626,17 @@ impl Cff {
                 "Failed to parse CharStrings INDEX: negative seek",
             )
         })?;
-        let ix = index(&self.data, start).map_err(|m| {
+        let mut io = Io {
+            data: &self.data,
+            pos: 0,
+        };
+        let items = index(&mut io, start).map_err(|m| {
             Error::new(
                 ErrorClass::CorruptedTable,
                 format!("Failed to parse CharStrings INDEX: {m}"),
             )
         })?;
-        Ok(Some(
-            ix.items.iter().map(|&(s, e)| &self.data[s..e]).collect(),
-        ))
+        Ok(Some(items))
     }
 
     /// The FDArray (Font DICTs) of Top DICT `top_index`; empty when the font
@@ -658,16 +660,20 @@ impl Cff {
                 "Failed to parse FDArray: negative seek",
             )
         })?;
-        let ix = index(&self.data, start).map_err(|m| {
+        let mut io = Io {
+            data: &self.data,
+            pos: 0,
+        };
+        let items = index(&mut io, start).map_err(|m| {
             Error::new(
                 ErrorClass::CorruptedTable,
                 format!("Failed to parse FDArray: {m}"),
             )
         })?;
-        ix.items
-            .iter()
-            .map(|&(s, e)| {
-                dict(&self.data[s..e]).map_err(|m| {
+        items
+            .into_iter()
+            .map(|bytes| {
+                dict(bytes).map_err(|m| {
                     Error::new(
                         ErrorClass::CorruptedTable,
                         format!("Failed to parse FDArray: {m}"),
@@ -763,23 +769,27 @@ impl Cff {
         }
         let end = start.saturating_add(size).min(self.data.len());
         let bytes = &self.data[start..end];
-        let private = CffPrivateDict::parse(bytes)?;
+        let private = Cff::parse_private_dict(bytes)?;
         let mut local_subrs = None;
-        match private.get(19) {
-            None => {}
-            Some(CffValue::Scalar(CffNumber::Int(v))) if *v > 0 => {
-                let abs = start.saturating_add(usize::try_from(*v).unwrap_or(usize::MAX));
-                if let Ok(ix) = index(&self.data, abs) {
-                    local_subrs =
-                        Some(ix.items.iter().map(|&(s, e)| &self.data[s..e]).collect());
+        if let Some(value) = private.get(19) {
+            match value.scalar() {
+                Some(CffNumber::Int(v)) if v > 0 => {
+                    let abs = start.saturating_add(usize::try_from(v).unwrap_or(usize::MAX));
+                    let mut io = Io {
+                        data: &self.data,
+                        pos: 0,
+                    };
+                    if let Ok(items) = index(&mut io, abs) {
+                        local_subrs = Some(items);
+                    }
                 }
-            }
-            Some(CffValue::Scalar(_)) => {}
-            Some(CffValue::Array(_)) => {
-                return Err(Error::new(
-                    ErrorClass::NoMethod,
-                    "undefined method 'positive?' for an instance of Array",
-                ));
+                Some(_) => {}
+                None => {
+                    return Err(Error::new(
+                        ErrorClass::NoMethod,
+                        "undefined method 'positive?' for an instance of Array",
+                    ));
+                }
             }
         }
         Ok(Some(CffPrivateSource {
@@ -801,11 +811,15 @@ impl Cff {
             return None;
         }
         let abs = private_offset.checked_add(usize::try_from(subrs_offset).ok()?)?;
-        let ix = index(&self.data, abs).ok()?;
-        if ix.items.is_empty() {
+        let mut io = Io {
+            data: &self.data,
+            pos: 0,
+        };
+        let items = index(&mut io, abs).ok()?;
+        if items.is_empty() {
             return None;
         }
-        self.data.get(abs..ix.end)
+        self.data.get(abs..io.pos)
     }
 }
 
@@ -866,7 +880,12 @@ fn private_info(info: &CffValue) -> Option<(i64, i64)> {
 }
 
 fn parse_fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> Result<Vec<u16>, Error> {
-    let wrap = |m: String| Error::new(ErrorClass::CorruptedTable, format!("Failed to parse FDSelect: {m}"));
+    let wrap = |m: String| {
+        Error::new(
+            ErrorClass::CorruptedTable,
+            format!("Failed to parse FDSelect: {m}"),
+        )
+    };
     let slice = |pos: usize, n: usize| -> Result<&[u8], Error> {
         pos.checked_add(n)
             .and_then(|end| data.get(pos..end))
@@ -882,9 +901,7 @@ fn parse_fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> Result<Vec<
             .collect()),
         3 => {
             let mut pos = offset + 1;
-            let count = usize::from(u16::from_be_bytes(
-                slice(pos, 2)?.try_into().unwrap(),
-            ));
+            let count = usize::from(u16::from_be_bytes(slice(pos, 2)?.try_into().unwrap()));
             pos += 2;
             let mut ranges = Vec::with_capacity(count);
             for _ in 0..count {
@@ -895,9 +912,7 @@ fn parse_fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> Result<Vec<
                 ));
                 pos += 3;
             }
-            let sentinel = usize::from(u16::from_be_bytes(
-                slice(pos, 2)?.try_into().unwrap(),
-            ));
+            let sentinel = usize::from(u16::from_be_bytes(slice(pos, 2)?.try_into().unwrap()));
             Ok(expand_ranges(num_glyphs, &ranges, sentinel))
         }
         4 => {
