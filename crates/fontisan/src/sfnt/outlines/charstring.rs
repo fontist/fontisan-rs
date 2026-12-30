@@ -147,6 +147,14 @@ impl<'a> Interpreter<'a> {
         );
     }
 
+    /// Discard the optional width operand a move operator leaves at the
+    /// bottom of the stack (widths sit below the operator's arguments).
+    fn drop_width(&mut self) {
+        if !self.stack.is_empty() {
+            self.stack.remove(0);
+        }
+    }
+
     /// Alternating h/v lines: `horizontal` says what the first operand is.
     fn alternating_lines(&mut self, args: &[f64], mut horizontal: bool) {
         for arg in args {
@@ -265,14 +273,17 @@ impl<'a> Interpreter<'a> {
                 }
                 4 => {
                     let [dy] = self.pop()?;
+                    self.drop_width();
                     self.move_to(0.0, dy);
                 }
                 21 => {
                     let [dx, dy] = self.pop()?;
+                    self.drop_width();
                     self.move_to(dx, dy);
                 }
                 22 => {
                     let [dx] = self.pop()?;
+                    self.drop_width();
                     self.move_to(dx, 0.0);
                 }
                 5 => {
@@ -800,6 +811,23 @@ mod tests {
         let outline = decode_glyph(&program, &state, 0).unwrap().unwrap();
         let points = &outline.contours[0].points;
         assert_eq!((points[1].x, points[1].y), (30, 0));
+    }
+
+    #[test]
+    fn width_operand_does_not_leak_into_the_next_operator() {
+        // 500 450 hmoveto 750 -400 -750 vlineto endchar: the width stays
+        // out of the vlineto operands.
+        let program = [
+            28, 0x01, 0xf4, 28, 0x01, 0xc2, 22, 28, 0x02, 0xee, 28, 0xfe, 0x70, 28, 0xfd, 0x12, 7,
+            14,
+        ];
+        let outline = decode_glyph(&program, &state(), 0).unwrap().unwrap();
+        let pts: Vec<(i32, i32)> = outline.contours[0]
+            .points
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect();
+        assert_eq!(pts, vec![(450, 0), (450, 750), (50, 750), (50, 0)]);
     }
 
     #[test]
