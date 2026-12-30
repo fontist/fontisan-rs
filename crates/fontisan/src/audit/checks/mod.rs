@@ -16,6 +16,7 @@ pub mod format_round_trip;
 pub mod glyf;
 pub mod glyph_name;
 pub mod hinting;
+pub mod hinting_bytecode;
 pub mod naming_consistency;
 pub mod opentype_conformance;
 pub mod os2;

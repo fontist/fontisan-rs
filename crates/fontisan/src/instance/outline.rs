@@ -286,4 +286,50 @@ mod tests {
         let bytes = [0x8E, 0x8E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(Outline::parse(&bytes).is_err());
     }
+
+    #[test]
+    fn simple_glyph_instructions_round_trip() {
+        let instructions = [0xB0u8, 0x01, 0x21];
+        let mut glyph = Vec::new();
+        for v in [1i16, 0, 0, 100, 100] {
+            glyph.extend(v.to_be_bytes());
+        }
+        glyph.extend(1u16.to_be_bytes());
+        glyph.extend((instructions.len() as u16).to_be_bytes());
+        glyph.extend(instructions);
+        glyph.extend([0x01u8, 0x01]);
+        for v in [0i16, 100] {
+            glyph.extend(v.to_be_bytes());
+        }
+        for v in [0i16, 100] {
+            glyph.extend(v.to_be_bytes());
+        }
+        let outline = Outline::parse(&glyph).unwrap();
+        assert_eq!(outline.instructions, instructions);
+        let serialized = outline.serialize(&[(0, 0), (100, 100)], [0, 0, 100, 100]);
+        let reparsed = Outline::parse(&serialized).unwrap();
+        assert_eq!(reparsed.instructions, instructions);
+    }
+
+    #[test]
+    fn composite_glyph_instruction_trailer_round_trips() {
+        let instructions = [0xB0u8, 0x02, 0x20];
+        let mut glyph = Vec::new();
+        for v in [-1i16, 0, 0, 100, 100] {
+            glyph.extend(v.to_be_bytes());
+        }
+        glyph.extend(0x0102u16.to_be_bytes()); // ARGS_ARE_XY | WE_HAVE_INSTRUCTIONS
+        glyph.extend(0u16.to_be_bytes());
+        glyph.extend([0u8, 0]);
+        glyph.extend((instructions.len() as u16).to_be_bytes());
+        glyph.extend(instructions);
+        let outline = Outline::parse(&glyph).unwrap();
+        let mut expected_trailer = Vec::new();
+        expected_trailer.extend((instructions.len() as u16).to_be_bytes());
+        expected_trailer.extend(instructions);
+        assert_eq!(outline.trailer, expected_trailer);
+        let serialized = outline.serialize(&[(0, 0)], [0, 0, 100, 100]);
+        let reparsed = Outline::parse(&serialized).unwrap();
+        assert_eq!(reparsed.trailer, expected_trailer);
+    }
 }

@@ -12,6 +12,7 @@ mod cffread;
 pub mod convert;
 pub mod dfont;
 mod error_kind;
+pub mod hints;
 pub use error_kind::ErrorKind;
 pub mod indexability;
 pub mod instance;

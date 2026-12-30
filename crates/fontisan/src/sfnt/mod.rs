@@ -2,7 +2,7 @@
 //! head, hhea, maxp, OS/2, post, name and cmap, with the loading modes and the
 //! Ruby reference's lazy failure points. [`Font::from_bytes`] is the entry the
 //! WOFF/WOFF2 decoders (1e) feed with decoded sfnt bytes.
-mod cff;
+pub(crate) mod cff;
 pub(crate) mod cmap;
 mod colr;
 mod cpal;
@@ -10,6 +10,7 @@ mod cursor;
 mod error;
 mod font;
 mod gdef;
+mod hints;
 mod hmtx;
 mod layout;
 mod outlines;
@@ -39,6 +40,7 @@ pub use gdef::{
     AttachList, AttachPoint, CaretValue, ClassDef, Coverage, Gdef, LigCaretList, LigGlyph,
     MarkGlyphSets,
 };
+pub use hints::{Cvt, Fpgm};
 pub use hmtx::{Hmtx, LongHorMetric};
 pub use layout::{
     FeatureList, FeatureRecord, FeatureTable, LangSys, LangSysRecord, LayoutTable, Lookup,
@@ -50,6 +52,7 @@ pub use outlines::{
     OutlineHashes, OutlineKind, OutlineSummary, Outlines, Point, outline_hashes,
     outline_hashes_for,
 };
+pub(crate) use outlines::{cff2_hint_data, glyf_slices};
 pub use prep::Prep;
 pub use shape::{
     DEFAULT_FEATURES, FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimit, ShapeLimits,

@@ -5,6 +5,7 @@
 //! CFF2 INDEXes count with uint32 (unlike CFF1's uint16). Top DICT operators:
 //! 17 CharStrings, 24 VariationStore, [12, 36] FDArray, [12, 37] FDSelect.
 //! Private DICTs use operators 22 (vsindex) and 23 (blend).
+use super::super::cff::{CffNumber, CffPrivateDict, CffValue};
 use super::cff::{CffState, FontSource};
 use crate::sfnt::error::{Error, ErrorClass};
 
@@ -196,6 +197,11 @@ impl VarStore {
         self.item_region_indices
             .get(store_index)
             .map_or(0, Vec::len)
+    }
+
+    /// Number of axes in the first region (Ruby `regions.first&.length.to_i`).
+    pub(crate) fn region_axis_count(&self) -> usize {
+        self.regions.first().map_or(0, Vec::len)
     }
 
     pub(crate) fn scalars(&self, store_index: usize) -> Vec<f64> {
@@ -564,6 +570,627 @@ pub(super) fn private_dict(data: &[u8], font_index: usize) -> Result<Option<Cff2
         return Ok(None);
     };
     parse_dict(bytes, state.var_store.as_ref()).map(Some)
+}
+
+// ---------------------------------------------------------------------------
+// Hint verification model (Ruby `Tables::Cff2` + `Cff::PrivateDict(cff2: true)`)
+// ---------------------------------------------------------------------------
+
+/// The CFF2 structures the hint verifier and hint-loss policy read.
+#[derive(Clone, Debug)]
+pub(crate) struct Cff2HintData<'a> {
+    pub raw: &'a [u8],
+    /// `None` when the Top DICT carries no CharStrings operator.
+    pub charstrings: Option<Vec<&'a [u8]>>,
+    pub global_subrs: Vec<&'a [u8]>,
+    /// Font DICTs as `parse_dict` produced them (operator 1200+second for
+    /// escaped operators, operands as floats).
+    pub font_dicts: Vec<Vec<(u32, Vec<f64>)>>,
+    pub fd_select: Option<Vec<u16>>,
+    pub var_store: Option<VarStore>,
+}
+
+/// One CFF2 Font DICT's Private DICT and Local Subr INDEX.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cff2PrivateSource<'a> {
+    pub private: Option<CffPrivateDict>,
+    pub local_subrs: Option<Vec<&'a [u8]>>,
+}
+
+impl<'a> Cff2HintData<'a> {
+    pub(crate) fn region_axis_count(&self) -> usize {
+        self.var_store
+            .as_ref()
+            .map_or(0, VarStore::region_axis_count)
+    }
+
+    /// Ruby `cff2_sources`: parse each Font DICT's Private DICT and Local
+    /// Subrs; any error collapses to a single empty source.
+    pub(crate) fn private_sources(&self) -> Vec<Cff2PrivateSource<'a>> {
+        let mut out = Vec::with_capacity(self.font_dicts.len());
+        for fd in &self.font_dicts {
+            match self.private_source_for_fd(fd) {
+                Ok(source) => out.push(source),
+                Err(_) => return vec![Cff2PrivateSource::default()],
+            }
+        }
+        out
+    }
+
+    /// Ruby `Tables::Cff2#private_dict(index)`: the parsed Private DICT of
+    /// Font DICT `index`, or `None` when absent/unreadable.
+    pub(crate) fn private_dict(&self, index: usize) -> Result<Option<CffPrivateDict>, Error> {
+        let Some(fd) = self.font_dicts.get(index) else {
+            return Ok(None);
+        };
+        Ok(self.private_source_for_fd(fd)?.private)
+    }
+
+    fn private_source_for_fd(
+        &self,
+        fd: &[(u32, Vec<f64>)],
+    ) -> Result<Cff2PrivateSource<'a>, Error> {
+        let info = fd
+            .iter()
+            .find(|(op, _)| *op == 18)
+            .map(|(_, operands)| operands.clone());
+        let Some(values) = info.filter(|v| v.len() == 2) else {
+            return Ok(Cff2PrivateSource::default());
+        };
+        let (size, offset) = (values[0], values[1]);
+        if size <= 0.0 || offset < 0.0 {
+            return Ok(Cff2PrivateSource::default());
+        }
+        if size.fract() != 0.0 || offset.fract() != 0.0 {
+            return Err(corrupted("no implicit conversion into Integer"));
+        }
+        let offset_usize = offset as usize;
+        if offset_usize > self.raw.len() {
+            return Ok(Cff2PrivateSource::default());
+        }
+        let size_usize = size as usize;
+        let end = offset_usize.saturating_add(size_usize).min(self.raw.len());
+        let bytes = &self.raw[offset_usize..end];
+        let private = parse_cff2_private_dict(bytes, self.var_store.as_ref())?;
+        let mut local_subrs = None;
+        match private.get(19) {
+            Some(CffValue::Scalar(CffNumber::Int(v))) if *v > 0 => {
+                if let Some(abs) = offset_usize.checked_add(*v as usize) {
+                    if let Ok(ix) = index(self.raw, abs) {
+                        local_subrs =
+                            Some(ix.items.iter().map(|&(s, e)| &self.raw[s..e]).collect());
+                    }
+                }
+            }
+            Some(CffValue::Scalar(_)) => {}
+            Some(CffValue::Array(_)) => {
+                return Err(corrupted(
+                    "undefined method 'positive?' for an instance of Array",
+                ));
+            }
+            None => {}
+        }
+        Ok(Cff2PrivateSource {
+            private: Some(private),
+            local_subrs,
+        })
+    }
+}
+
+/// Parse the CFF2 table into the hint-verifier model, with the same parse
+/// order and error messages as Ruby's `Tables::Cff2.read`.
+pub(crate) fn cff2_hint_data(data: &[u8]) -> Result<Cff2HintData<'_>, Error> {
+    if data.is_empty() {
+        return Err(corrupted("Failed to parse CFF2 table: empty data"));
+    }
+    if data.len() < 5 {
+        return Err(corrupted(format!(
+            "Failed to parse CFF2 header: need 5 bytes, got {}",
+            data.len()
+        )));
+    }
+    let header = &data[..5];
+    let (major, minor, header_size, top_len) = (
+        header[0],
+        header[1],
+        usize::from(header[2]),
+        usize::from(be16(&header[3..5])),
+    );
+    if major != 2 || minor != 0 {
+        return Err(corrupted(format!("Invalid CFF2 version: {major}.{minor}")));
+    }
+    if header_size < 5 {
+        return Err(corrupted(format!(
+            "Invalid CFF2 header size: {header_size}"
+        )));
+    }
+    let top_end = header_size
+        .checked_add(top_len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| corrupted("CFF2 Top DICT runs past the table"))?;
+    let top_bytes = &data[header_size..top_end];
+    let top_ops = parse_dict(top_bytes, None)
+        .map_err(|e| corrupted(format!("Failed to parse CFF2 Top DICT: {}", e.message)))?;
+    let charstrings_offset = operand(&top_ops, 17).and_then(|v| v.last().copied());
+    let vstore_offset = operand(&top_ops, 24).and_then(|v| v.last().copied());
+    let fd_array_offset = operand(&top_ops, 1236).and_then(|v| v.last().copied());
+    let fd_select_offset = operand(&top_ops, 1237).and_then(|v| v.last().copied());
+
+    let gsubrs = index(data, header_size + top_len)?;
+    let global_subrs: Vec<&[u8]> = gsubrs.items.iter().map(|&(s, e)| &data[s..e]).collect();
+
+    let var_store = match vstore_offset {
+        Some(offset) => {
+            let raw = offset as i64;
+            let offset = usize::try_from(raw).map_err(|_| {
+                corrupted(format!(
+                    "Failed to parse CFF2 variation store: Invalid CFF2 variation store offset: {raw}"
+                ))
+            })?;
+            Some(VarStore::read(data, offset).map_err(|e| {
+                corrupted(format!(
+                    "Failed to parse CFF2 variation store: {}",
+                    e.message
+                ))
+            })?)
+        }
+        None => None,
+    };
+
+    let charstrings: Option<Vec<&[u8]>> = match charstrings_offset {
+        Some(offset) => {
+            let offset = usize::try_from(offset as i64)
+                .map_err(|_| corrupted("Failed to parse CharStrings INDEX: negative seek"))?;
+            let ix = index(data, offset).map_err(|e| {
+                corrupted(format!("Failed to parse CharStrings INDEX: {}", e.message))
+            })?;
+            Some(ix.items.iter().map(|&(s, e)| &data[s..e]).collect())
+        }
+        None => None,
+    };
+
+    let mut font_dicts = Vec::new();
+    if let Some(offset) = fd_array_offset {
+        let offset = usize::try_from(offset as i64)
+            .map_err(|_| corrupted("Failed to parse FDArray: negative seek"))?;
+        let fd_index = index(data, offset)
+            .map_err(|e| corrupted(format!("Failed to parse FDArray: {}", e.message)))?;
+        for &(s, e) in &fd_index.items {
+            let ops = parse_dict(&data[s..e], var_store.as_ref())
+                .map_err(|e| corrupted(format!("Failed to parse FDArray: {}", e.message)))?;
+            font_dicts.push(ops);
+        }
+    }
+
+    let fd_select = match fd_select_offset {
+        Some(offset) => {
+            let offset = usize::try_from(offset as i64)
+                .map_err(|_| corrupted("Failed to parse FDSelect: negative seek"))?;
+            let count = charstrings.as_ref().map_or(0, Vec::len);
+            Some(
+                super::cff::fd_select(data, offset, count)
+                    .map_err(|e| corrupted(format!("Failed to parse FDSelect: {}", e.message)))?,
+            )
+        }
+        None => None,
+    };
+
+    Ok(Cff2HintData {
+        raw: data,
+        charstrings,
+        global_subrs,
+        font_dicts,
+        fd_select,
+        var_store,
+    })
+}
+
+fn cff2_operator_name(op: u16) -> Option<&'static str> {
+    Some(match op {
+        0 => "version",
+        1 => "notice",
+        2 => "full_name",
+        3 => "family_name",
+        4 => "weight",
+        6 => "blue_values",
+        7 => "other_blues",
+        8 => "family_blues",
+        9 => "family_other_blues",
+        10 => "std_hw",
+        11 => "std_vw",
+        19 => "subrs",
+        20 => "default_width_x",
+        21 => "nominal_width_x",
+        0x0C00 => "copyright",
+        0x0C01 => "is_fixed_pitch",
+        0x0C02 => "italic_angle",
+        0x0C03 => "underline_position",
+        0x0C04 => "underline_thickness",
+        0x0C05 => "paint_type",
+        0x0C06 => "charstring_type",
+        0x0C07 => "font_matrix",
+        0x0C08 => "stroke_width",
+        0x0C09 => "blue_scale",
+        0x0C0A => "blue_shift",
+        0x0C0B => "blue_fuzz",
+        0x0C0C => "stem_snap_h",
+        0x0C0D => "stem_snap_v",
+        0x0C0E => "force_bold",
+        0x0C11 => "language_group",
+        0x0C12 => "expansion_factor",
+        0x0C13 => "initial_random_seed",
+        0x0C14 => "synthetic_base",
+        0x0C15 => "postscript",
+        0x0C16 => "base_font_name",
+        0x0C17 => "base_font_blend",
+        _ => return None,
+    })
+}
+
+fn is_cff2_delta_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "blue_values"
+            | "other_blues"
+            | "family_blues"
+            | "family_other_blues"
+            | "stem_snap_h"
+            | "stem_snap_v"
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OpNum {
+    Int(i64),
+    Real(f64),
+}
+
+impl OpNum {
+    fn to_f64(self) -> f64 {
+        match self {
+            Self::Int(i) => i as f64,
+            Self::Real(r) => r,
+        }
+    }
+
+    fn to_i(self) -> i64 {
+        match self {
+            Self::Int(i) => i,
+            Self::Real(r) => {
+                if r.is_finite() {
+                    r.trunc() as i64
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn to_cff(self) -> CffNumber {
+        match self {
+            Self::Int(i) => CffNumber::Int(i),
+            Self::Real(r) => CffNumber::Real(r),
+        }
+    }
+
+    fn add(self, other: Self) -> Result<Self, Error> {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a
+                .checked_add(b)
+                .map(Self::Int)
+                .ok_or_else(|| corrupted("integer overflow")),
+            _ => Ok(Self::Real(self.to_f64() + other.to_f64())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BlendOperand {
+    bases: Vec<OpNum>,
+    deltas: Vec<Vec<OpNum>>,
+    scalars: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+enum StackItem {
+    Num(OpNum),
+    Blend(BlendOperand),
+}
+
+impl StackItem {
+    fn num(&self) -> Option<OpNum> {
+        match self {
+            Self::Num(n) => Some(*n),
+            Self::Blend(_) => None,
+        }
+    }
+}
+
+fn blended_base_value(base: OpNum, operand: &BlendOperand, index: usize) -> Result<OpNum, Error> {
+    let row = operand
+        .deltas
+        .get(index)
+        .ok_or_else(|| corrupted("Blend operand delta row is missing"))?;
+    let mut delta = 0.0f64;
+    for (r, d) in row.iter().enumerate() {
+        let scalar = operand.scalars.get(r).copied().unwrap_or(0.0);
+        delta += d.to_f64() * scalar;
+    }
+    Ok(OpNum::Real(base.to_f64() + delta))
+}
+
+fn cff2_private_blend(
+    stack: &mut Vec<StackItem>,
+    vsindex: usize,
+    var_store: Option<&VarStore>,
+) -> Result<(), Error> {
+    let Some(store) = var_store else {
+        return Err(corrupted("Blend operator used without a variation store"));
+    };
+    if stack.is_empty() {
+        return Ok(());
+    }
+    let count = match stack.pop().unwrap() {
+        StackItem::Num(n) => n.to_i(),
+        StackItem::Blend(_) => {
+            return Err(corrupted(
+                "undefined method 'to_i' for an instance of Fontisan::Tables::Cff::Dict::BlendOperand",
+            ));
+        }
+    };
+    if count <= 0 {
+        return Ok(());
+    }
+    let regions = store.region_count(vsindex) as i128;
+    let needed = (count as i128)
+        .checked_mul(regions + 1)
+        .ok_or_else(|| corrupted("integer overflow"))?;
+    if (stack.len() as i128) < needed {
+        return Err(corrupted(format!(
+            "Blend operator requires {needed} operands, got {}",
+            stack.len()
+        )));
+    }
+    let needed_usize = usize::try_from(needed).map_err(|_| corrupted("integer overflow"))?;
+    let operands = stack.split_off(stack.len() - needed_usize);
+    let count_usize = usize::try_from(count).map_err(|_| corrupted("integer overflow"))?;
+    let regions_usize = usize::try_from(regions).map_err(|_| corrupted("integer overflow"))?;
+    let mut bases = Vec::with_capacity(count_usize);
+    for item in operands.iter().take(count_usize) {
+        bases.push(
+            item.num()
+                .ok_or_else(|| corrupted("Blend operand used as a base value"))?,
+        );
+    }
+    let mut deltas = Vec::with_capacity(count_usize);
+    for i in 0..count_usize {
+        let start = count_usize + i * regions_usize;
+        let mut row = Vec::with_capacity(regions_usize);
+        for r in 0..regions_usize {
+            let item = operands
+                .get(start + r)
+                .ok_or_else(|| corrupted("Blend operand delta is missing"))?;
+            row.push(
+                item.num()
+                    .ok_or_else(|| corrupted("Blend operand used as a delta value"))?,
+            );
+        }
+        deltas.push(row);
+    }
+    let scalars = store.scalars(vsindex);
+    stack.push(StackItem::Blend(BlendOperand {
+        bases,
+        deltas,
+        scalars,
+    }));
+    Ok(())
+}
+
+fn cff2_operator_value(name: &str, items: &[StackItem]) -> Result<CffValue, Error> {
+    let delta_op = is_cff2_delta_operator(name);
+    let any_blend = items.iter().any(|i| matches!(i, StackItem::Blend(_)));
+    if any_blend {
+        if delta_op {
+            let mut values = Vec::new();
+            for item in items {
+                match item {
+                    StackItem::Blend(op) => {
+                        let mut previous = OpNum::Int(0);
+                        for (i, raw_base) in op.bases.iter().enumerate() {
+                            let base = previous.add(*raw_base)?;
+                            previous = base;
+                            let value = blended_base_value(base, op, i)?;
+                            values.push(value.to_cff());
+                        }
+                    }
+                    StackItem::Num(n) => values.push(n.to_cff()),
+                }
+            }
+            Ok(CffValue::Array(values))
+        } else {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    StackItem::Blend(op) => {
+                        let first =
+                            op.bases.first().copied().ok_or_else(|| {
+                                corrupted("no implicit conversion of nil into Float")
+                            })?;
+                        values.push(blended_base_value(first, op, 0)?.to_cff());
+                    }
+                    StackItem::Num(n) => values.push(n.to_cff()),
+                }
+            }
+            if values.len() == 1 {
+                Ok(CffValue::Scalar(values[0]))
+            } else {
+                Ok(CffValue::Array(values))
+            }
+        }
+    } else if delta_op {
+        let mut total = OpNum::Int(0);
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            let StackItem::Num(n) = item else {
+                return Err(corrupted("Blend operand used as a delta value"));
+            };
+            total = total.add(*n)?;
+            values.push(total.to_cff());
+        }
+        Ok(CffValue::Array(values))
+    } else {
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            let StackItem::Num(n) = item else {
+                return Err(corrupted("Blend operand used as a value"));
+            };
+            values.push(n.to_cff());
+        }
+        if values.len() == 1 {
+            Ok(CffValue::Scalar(values[0]))
+        } else {
+            Ok(CffValue::Array(values))
+        }
+    }
+}
+
+fn set_dict_entry(entries: &mut Vec<(u16, CffValue)>, op: u16, value: CffValue) {
+    if let Some(slot) = entries.iter_mut().find(|(o, _)| *o == op) {
+        slot.1 = value;
+    } else {
+        entries.push((op, value));
+    }
+}
+
+fn cff2_dict_number(data: &[u8], pos: usize) -> Result<(OpNum, usize), Error> {
+    let lead = *data
+        .get(pos)
+        .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
+    let mut p = pos + 1;
+    match lead {
+        28 => {
+            let b = dict_bytes(data, p, 2)?;
+            Ok((
+                OpNum::Int(i64::from(i16::from_be_bytes([b[0], b[1]]))),
+                p + 2,
+            ))
+        }
+        29 => {
+            let b = dict_bytes(data, p, 4)?;
+            Ok((
+                OpNum::Int(i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))),
+                p + 4,
+            ))
+        }
+        30 => {
+            let mut nibbles = Vec::new();
+            loop {
+                let byte = *data
+                    .get(p)
+                    .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
+                p += 1;
+                let high = byte >> 4;
+                let low = byte & 0x0F;
+                if high == 0x0F {
+                    break;
+                }
+                nibbles.push(high);
+                if low == 0x0F {
+                    break;
+                }
+                nibbles.push(low);
+            }
+            let mut text = String::new();
+            for nibble in nibbles {
+                match nibble {
+                    0..=9 => text.push(char::from(b'0' + nibble)),
+                    0x0A => text.push('.'),
+                    0x0B => text.push('e'),
+                    0x0C => text.push_str("e-"),
+                    0x0E => text.push('-'),
+                    _ => {}
+                }
+            }
+            Ok((OpNum::Real(text.parse::<f64>().unwrap_or(0.0)), p))
+        }
+        32..=246 => Ok((OpNum::Int(i64::from(i32::from(lead) - 139)), p)),
+        247..=250 => {
+            let b = *data
+                .get(p)
+                .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
+            Ok((
+                OpNum::Int((i64::from(lead) - 247) * 256 + i64::from(b) + 108),
+                p + 1,
+            ))
+        }
+        251..=254 => {
+            let b = *data
+                .get(p)
+                .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
+            Ok((
+                OpNum::Int(-(i64::from(lead) - 251) * 256 - i64::from(b) - 108),
+                p + 1,
+            ))
+        }
+        other => Err(corrupted(format!("Invalid DICT operand byte: {other}"))),
+    }
+}
+
+/// Ruby `Tables::Cff::PrivateDict.new(data, cff2: true, var_store:)`: parse a
+/// CFF2 Private DICT, applying blends and the cumulative-delta decoding the
+/// Ruby DICT class performs for CFF2 delta operators.
+pub(crate) fn parse_cff2_private_dict(
+    data: &[u8],
+    var_store: Option<&VarStore>,
+) -> Result<CffPrivateDict, Error> {
+    let mut entries: Vec<(u16, CffValue)> = Vec::new();
+    let mut stack: Vec<StackItem> = Vec::new();
+    let mut vsindex = 0usize;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let lead = data[pos];
+        pos += 1;
+        if lead <= 27 {
+            let mut op = u16::from(lead);
+            if lead == 12 {
+                let second = *data
+                    .get(pos)
+                    .ok_or_else(|| corrupted("Unexpected end of DICT"))?;
+                pos += 1;
+                op = 0x0C00 | u16::from(second);
+            }
+            if lead == 22 {
+                let value = match stack.pop() {
+                    Some(StackItem::Num(n)) => n.to_i(),
+                    Some(StackItem::Blend(_)) => {
+                        return Err(corrupted(
+                            "undefined method 'to_i' for an instance of Fontisan::Tables::Cff::Dict::BlendOperand",
+                        ));
+                    }
+                    None => 0,
+                };
+                vsindex = if value < 0 {
+                    0
+                } else {
+                    usize::try_from(value).unwrap_or(usize::MAX)
+                };
+                stack.clear();
+            } else if lead == 23 {
+                cff2_private_blend(&mut stack, vsindex, var_store)?;
+            } else {
+                if let Some(name) = cff2_operator_name(op) {
+                    let value = cff2_operator_value(name, &stack)?;
+                    set_dict_entry(&mut entries, op, value);
+                }
+                stack.clear();
+            }
+        } else {
+            let (value, next) = cff2_dict_number(data, pos - 1)?;
+            pos = next;
+            stack.push(StackItem::Num(value));
+        }
+    }
+    Ok(CffPrivateDict::from_entries(entries))
 }
 
 #[cfg(test)]

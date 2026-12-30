@@ -34,6 +34,8 @@ pub(crate) use writer::write_font_ordered;
 
 /// Ruby `Fontisan::Error` as it surfaces from `Fontisan.convert`.
 pub const ERROR_CLASS: &str = "Fontisan::Error";
+/// Ruby `Fontisan::HintLossError`, raised by the strict hint-loss policy.
+pub const HINT_LOSS_ERROR_CLASS: &str = "Fontisan::HintLossError";
 /// Not a Ruby class: this card cannot produce the output.
 pub const UNSUPPORTED_CLASS: &str = "fontisan::Unsupported";
 
@@ -73,6 +75,43 @@ impl fmt::Display for ConvertError {
 }
 
 impl std::error::Error for ConvertError {}
+
+/// Ruby `OutlineConverter`'s `hint_loss` policy for cross-outline conversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintLoss {
+    /// Print `Warning: ...` to stderr (Ruby's default `warn`).
+    #[default]
+    Warn,
+    /// Raise `Fontisan::HintLossError` when source hints would be lost.
+    Error,
+    /// Convert silently.
+    Ignore,
+}
+
+impl HintLoss {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            "ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+/// Conversion options (the Rust surface of Ruby's `OutlineConverter` options).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConvertOptions {
+    pub hint_loss: HintLoss,
+}
 
 /// Target format. Codes are the C ABI codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +267,17 @@ pub fn convert(
     source: SourceType,
     timestamp: i64,
 ) -> Result<Vec<u8>, ConvertError> {
+    convert_with_options(input, target, source, timestamp, &ConvertOptions::default())
+}
+
+/// [`convert`] with explicit options (the explicit hint-loss policy).
+pub fn convert_with_options(
+    input: &[u8],
+    target: Target,
+    source: SourceType,
+    timestamp: i64,
+    options: &ConvertOptions,
+) -> Result<Vec<u8>, ConvertError> {
     let format = sfnt::detect_format(input);
     // 1h-coll: collection sources (ttcf, or a WOFF2 with the ttcf flavor).
     let woff2_collection = input.starts_with(b"wOF2") && input.get(4..8) == Some(b"ttcf");
@@ -322,6 +372,31 @@ pub fn convert(
     // blends); Svg and Type1 cannot, so they go through static instancing at
     // the default location first (`:instance` strategy).
     let is_variable = has(&tables, b"fvar");
+    // Ruby `OutlineConverter#apply_hint_loss_policy`: cross-outline
+    // conversions cannot represent the source hinting; enforce the policy
+    // before any conversion work.
+    if matches!(target, Target::Ttf | Target::Otf) {
+        if let Some(source_format) = crate::hints::hint_loss::source_format(&tables) {
+            let target_format = if target == Target::Ttf {
+                crate::hints::hint_loss::OutlineSource::Ttf
+            } else if source_format == crate::hints::hint_loss::OutlineSource::Cff2 {
+                // OpenType target is the same CFF2 outline container: Rust's
+                // `Target::Otf` covers both CFF1 and CFF2 sources, and the
+                // same-outline path passes the CFF2 table through unchanged.
+                crate::hints::hint_loss::OutlineSource::Cff2
+            } else {
+                crate::hints::hint_loss::OutlineSource::Otf
+            };
+            if source_format != target_format {
+                crate::hints::hint_loss::apply_hint_loss_policy(
+                    &tables,
+                    source_format,
+                    target_format.upper(),
+                    options.hint_loss,
+                )?;
+            }
+        }
+    }
     let has_gvar = has(&tables, b"gvar");
     let variation_gvar = is_variable && has_gvar;
     let variation_cff2 = is_variable && !has_gvar && has(&tables, b"CFF2");
