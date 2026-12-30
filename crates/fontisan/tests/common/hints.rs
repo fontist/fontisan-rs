@@ -141,6 +141,16 @@ fn loca_short(glyphs: &[Vec<u8>]) -> Vec<u8> {
     d
 }
 
+/// Minimal valid cmap (format 4 subtable with only the 0xFFFF sentinel
+/// segment) so fail-closed subset output validation finds a cmap table.
+pub fn minimal_cmap() -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12];
+    out.extend_from_slice(&[
+        0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 1, 0, 0,
+    ]);
+    out
+}
+
 /// A two-glyph TrueType font: an empty `.notdef` and one simple glyph with the
 /// given instruction stream.
 pub fn truetype_with_instructions(instructions: &[u8]) -> Vec<u8> {
@@ -153,6 +163,7 @@ pub fn truetype_with_instructions(instructions: &[u8]) -> Vec<u8> {
             (b"hhea", hhea(2)),
             (b"maxp", maxp_truetype(2)),
             (b"hmtx", hmtx(2)),
+            (b"cmap", minimal_cmap()),
             (b"loca", loca_short(&glyphs)),
             (b"glyf", glyf),
         ],
@@ -179,6 +190,7 @@ pub fn truetype_with_simple_and_composite(
             (b"maxp", maxp_truetype(3)),
             (b"hmtx", hmtx(3)),
             (b"post", post_v2(&[".notdef", "g1", "g2"])),
+            (b"cmap", minimal_cmap()),
             (b"loca", loca_short(&glyphs)),
             (b"glyf", glyf),
         ],
@@ -425,6 +437,7 @@ pub fn cff_font(num_glyphs: u16, names: &[&str], cff: Vec<u8>) -> Vec<u8> {
             (b"maxp", maxp_truetype(num_glyphs)),
             (b"hmtx", hmtx(num_glyphs)),
             (b"post", post_v2(names)),
+            (b"cmap", minimal_cmap()),
             (b"CFF ", cff),
         ],
     )
