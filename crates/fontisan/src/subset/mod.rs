@@ -19,7 +19,7 @@ mod variation;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::convert::{Tables, tables_of_lenient, write_font};
+use crate::convert::{Tables, tables_of_lenient, write_font, write_font_ordered};
 use crate::sfnt::{self, Format};
 
 pub use crate::convert::UNSUPPORTED_CLASS;
@@ -69,19 +69,17 @@ const PDF: [&str; 19] = [
 const MINIMAL: [&str; 8] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
 ];
-const WEB: [&str; 24] = [
+const WEB: [&str; 36] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
-    "GSUB", "GPOS", "CBDT", "CBLC", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
+    "GSUB", "GPOS", "GDEF", "CBDT", "CBLC", "BASE", "JSTF", "VORG", "MATH", "COLR", "CPAL", "SVG ",
+    "sbix", "kern", "vhea", "vmtx", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
 ];
-const WEB_LAYOUT: [&str; 25] = [
-    "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "CFF ", "CFF2",
-    "GSUB", "GPOS", "GDEF", "CBDT", "CBLC", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR",
-    "STAT",
-];
-const FULL: [&str; 33] = [
+const WEB_LAYOUT: [&str; 36] = WEB;
+const FULL: [&str; 38] = [
     "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "loca", "glyf", "cvt", "fpgm",
     "prep", "gasp", "GSUB", "GPOS", "GDEF", "BASE", "JSTF", "CFF ", "CFF2", "VORG", "kern", "vhea",
-    "vmtx", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR", "MVAR", "STAT",
+    "vmtx", "MATH", "COLR", "CPAL", "SVG ", "sbix", "fvar", "avar", "gvar", "cvar", "HVAR", "VVAR",
+    "MVAR", "STAT",
 ];
 
 /// `Options#validate!` then `Profile.for_name`.
@@ -342,7 +340,8 @@ fn build(
     }
     let is_cff = out.iter().any(|(t, _)| t == b"CFF " || t == b"CFF2");
     let version = if is_cff { 0x4F54_544F } else { 0x0001_0000 };
-    Ok(write_font(&out, version))
+    let alphabetical = out.iter().any(|(t, _)| t == b"fvar");
+    Ok(write_font_ordered(&out, version, alphabetical))
 }
 
 /// The parse `font.table(tag)` does for the profile tables the builder does not otherwise
@@ -865,11 +864,27 @@ mod tests {
         }
         let gpos = web.iter().position(|t| *t == "GPOS").unwrap();
         assert_eq!(web[gpos + 1], "GDEF");
-        assert!(!web_legacy.contains(&"GDEF"));
+        assert!(web_legacy.contains(&"GDEF"));
+        for tag in [
+            "BASE", "JSTF", "VORG", "MATH", "COLR", "CPAL", "SVG ", "sbix", "kern", "vhea", "vmtx",
+        ] {
+            assert!(web.contains(&tag), "web missing {tag}");
+            assert!(web_legacy.contains(&tag), "web legacy missing {tag}");
+        }
         let cblc = web.iter().position(|t| *t == "CBLC").unwrap();
-        assert_eq!(&web[cblc + 1..], &variation);
+        assert_eq!(
+            &web[cblc + 1..cblc + 12],
+            &[
+                "BASE", "JSTF", "VORG", "MATH", "COLR", "CPAL", "SVG ", "sbix", "kern", "vhea",
+                "vmtx"
+            ]
+        );
+        assert_eq!(&web[web.len() - variation.len()..], &variation);
         assert!(full.contains(&"CFF "));
         assert!(full.contains(&"CFF2"));
+        for tag in ["MATH", "COLR", "CPAL", "SVG ", "sbix"] {
+            assert!(full.contains(&tag), "full missing {tag}");
+        }
         // Ruby's %w[cvt] quirk: a three-letter tag never matches a table.
         assert!(full.contains(&"cvt"));
         assert_eq!(

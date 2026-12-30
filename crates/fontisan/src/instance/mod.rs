@@ -201,6 +201,13 @@ pub(crate) fn instance_tables(
     for gid in 0..num_glyphs {
         let rg = raw_glyph(gid);
         let outline = Outline::parse(rg)?;
+        if outline
+            .components
+            .iter()
+            .any(|c| usize::from(c.gid) >= num_glyphs)
+        {
+            return Err(bad());
+        }
         let orig = outline.points.clone();
         let n = orig.len();
         let xmin = if outline.is_empty() {

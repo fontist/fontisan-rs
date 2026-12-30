@@ -366,10 +366,10 @@ impl<'a> Cff<'a> {
                 .and_then(|s| s.get(gid))
                 .copied()
                 .unwrap_or(0);
-            match self.fd_privates.get(fd as usize).and_then(|p| p.as_ref()) {
-                Some(p) => Some(p.local_subrs.as_deref()),
-                None => None,
-            }
+            self.fd_privates
+                .get(fd as usize)
+                .and_then(|p| p.as_ref())
+                .map(|p| p.local_subrs.as_deref())
         } else if self.has_private {
             Some(self.local_subrs.as_deref())
         } else {

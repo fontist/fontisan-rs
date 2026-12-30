@@ -1,8 +1,7 @@
 //! Port of Ruby's `Tables::Cff::CharString` interpreter, quirks included:
 //! shift/pop based operand handling, `endchar` that does not stop, and
-//! `hintmask`/`cntrmask` that skip their mask bytes only inside subroutines
-//! (Ruby's `@io` is nil at top level, so the main charstring parses the mask
-//! bytes as operators and numbers).
+//! `hintmask`/`cntrmask` counting implicit vstem hints, skipping mask bytes
+//! and consuming a leading width operand.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Seg {
@@ -191,7 +190,7 @@ impl<'a> Interp<'a> {
                     // In a subroutine width_parsed is already true.
                     width_parsed = true;
                 }
-                if op == Op::Mask && sub {
+                if op == Op::Mask {
                     pos = (pos + self.stems.div_ceil(8)).min(data.len());
                 }
             } else {
@@ -391,7 +390,16 @@ impl<'a> Interp<'a> {
                 self.stems += self.stack.len() / 2;
                 self.stack.clear();
             }
-            Op::Mask => self.stack.clear(),
+            Op::Mask => {
+                if !width_parsed && !self.width_set {
+                    if self.stack.len() % 2 == 1 {
+                        self.stack.remove(0);
+                    }
+                    self.width_set = true;
+                }
+                self.stems += self.stack.len() / 2;
+                self.stack.clear();
+            }
             Op::Callsubr | Op::Callgsubr => {
                 if let Some(num) = self.stack.pop() {
                     let (list, b) = if op == Op::Callsubr {
@@ -579,12 +587,22 @@ mod tests {
     }
 
     #[test]
-    fn main_hintmask_does_not_skip_mask_bytes() {
-        // Ruby's `@io` is nil at top level: the mask byte (number 10) stays
-        // on the stack and becomes the dx of the rlineto.
+    fn main_hintmask_skips_mask_bytes() {
+        // The main charstring shares the hintmask skipping path with
+        // subroutines: the mask byte is consumed, leaving only one operand
+        // for rlineto.
         let mut it = Interp::new(&[], None);
         it.run_main(&prog(149)).unwrap();
-        assert_eq!(it.path, vec![Seg::Line(10.0, 5.0)]);
+        assert!(it.path.is_empty());
+        assert_eq!(it.ops_used(), 6);
+    }
+
+    #[test]
+    fn hintmask_skips_mask_bytes_and_keeps_following_operands() {
+        // 10 20 hstemhm | hintmask <mask> | 5 11 rlineto
+        let mut it = Interp::new(&[], None);
+        it.run_main(&[149, 159, 18, 19, 125, 144, 150, 5]).unwrap();
+        assert_eq!(it.path, vec![Seg::Line(5.0, 11.0)]);
     }
 
     #[test]

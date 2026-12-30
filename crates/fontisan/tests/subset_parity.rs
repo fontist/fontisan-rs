@@ -204,43 +204,43 @@ fn sfnt_table(font: &[u8], tag: &[u8; 4]) -> Option<Vec<u8>> {
 fn subset_axes_matches_ruby_oracle() {
     let Some(corpus) = corpus() else { return };
     // Hashes of Reference.subset(..., profile: "web", axes: ...) from the
-    // Ruby tier at fontisan#545.
+    // Ruby tier at fontisan#545/#549 (alphabetical variable tables).
     let cases = [
         (
             "NotoSans[wdth,wght].ttf",
             "Hamburgefonstiv 0123",
             &["wght"][..],
-            "3df73f81490bc72736ff6dab53729f709b4c7e062055cb4e98884ce3f46a5a00",
+            "fa2f2a8ba4c4b33e376f6febec7d5a4ad18f3ecc6ff2c3bbeaf3df5da6d453f3",
         ),
         (
             "NotoSans[wdth,wght].ttf",
             "Hamburgefonstiv 0123",
             &["wdth"][..],
-            "e84731853a046ba63c1834f5480d5b8405c5d276eb9c8c02053ced02ffbae63a",
+            "1b2ed9ae846fc9f4c61660030c21904e2a8ca7b1e48c3e5b8e2cf27438f4a3fa",
         ),
         (
             "MonaSansVF[wdth,wght,opsz,ital].ttf",
             "Hamburgefonstiv 0123",
             &["wght"][..],
-            "b3967d46a00825e26d9ddd2feb80fdaf39726b49a635ebf6e5280aac9b4be232",
+            "9f658f019c4e03cf956c52c30f43eaae974c27d8caf7c6823cabb8138a26858c",
         ),
         (
             "MonaSansVF[wdth,wght,opsz,ital].ttf",
             "Hamburgefonstiv 0123",
             &["wdth", "wght"][..],
-            "96d37ecedadde1519c49944283fb08b71ec1b8999a5710c5de2874fb92f5c7b5",
+            "35e2937ae6f66f2ec33696e58bb697fe8be85b254aaea3dd51b51579045f1a3b",
         ),
         (
             "SourceSans3VF-Upright.ttf",
             "Hamburgefonstiv 0123",
             &["wght"][..],
-            "8631aa5f32c0bd78a74d5e14aa0a10806afbfc3bcc7b96eb42ec8e77279e5e5e",
+            "36ac4349ba570eb847d699bd6e50a0fc0b019ac1dee9e834ccc2decbb7b0b5b8",
         ),
         (
             "SourceSans3VF-Upright.otf",
             "Hamburgefonstiv 0123",
             &["wght"][..],
-            "9034ff5e82ee7aeb5a08380d07e6dc16c8a724a652bf215690b6e2ecd8f100af",
+            "8aec7b9da35ba0293888f2017253e7415e2dcd9f3fbec41bbde34df57fcf042f",
         ),
     ];
     for (file, text, axes, want) in cases {
