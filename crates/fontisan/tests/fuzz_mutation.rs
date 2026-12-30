@@ -849,33 +849,18 @@ fn instance_property_accepts_zero_glyph_crash_input() {
 }
 
 #[test]
-fn instance_property_accepts_inherited_gdef_variation_store_crash_input() {
+fn instance_property_rejects_inherited_gdef_variation_store_crash_input() {
     // The exact cargo-fuzz crash artifact: mutated vf-mini whose GDEF v1.3
-    // ItemVariationStore is malformed and copied through unchanged because the
-    // Rust instancer does not resolve GDEF variation stores yet.
+    // ItemVariationStore is malformed. Static instancing resolves GDEF
+    // variation stores now, so the malformed source must fail closed rather
+    // than being copied through to the output.
     let raw = seed("malformed-gdef-dangling-itemvar.ttf");
     bodies::ffi_instance(&raw);
     let font = &raw[..raw.len() - 1]; // ffi_instance reads the font from the body
-    let out = fontisan::instance::instance(font, &[]).expect("the instancer accepts the font");
-    bodies::check_instance_output(font, &out)
-        .expect("inherited GDEF ItemVariationStore must not fail the property");
-
-    // A mutated GDEF variation store that differs from the source is still
-    // checked and rejected.
-    let mut tables = sfnt_tables(&out);
-    let mut mutated = false;
-    for (tag, data) in tables.iter_mut() {
-        if tag == b"GDEF" && data.len() >= 18 {
-            data[14..18].copy_from_slice(&0xFFFFu32.to_be_bytes());
-            mutated = true;
-        }
-    }
-    assert!(mutated, "instanced output kept GDEF");
-    let bad = fix_checksums(assemble(&out, &tables));
-    let err = bodies::check_instance_output(font, &bad)
-        .expect_err("a modified GDEF variation store must fail");
+    let err = fontisan::instance::instance(font, &[])
+        .expect_err("a malformed GDEF variation store must be rejected");
     assert!(
-        err.contains("dangling") || err.contains("ItemVariationStore"),
+        err.message.contains("truncated or malformed"),
         "unexpected error: {err}"
     );
 }

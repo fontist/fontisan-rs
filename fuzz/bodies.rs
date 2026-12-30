@@ -287,8 +287,14 @@ fn call_raw_full(req: *const FontisanRequest, with_out: bool, capture: bool) -> 
         assert_eq!(status, FontisanStatus::NullPointer as i32, "null out");
         return (status, Vec::new());
     }
+    take_result(status, out, capture)
+}
+
+/// Check every invariant of a result block returned by a C ABI entry point,
+/// touch its payload, and free it. `out` must be non-null.
+fn take_result(status: i32, out: *mut FontisanResult, capture: bool) -> (i32, Vec<u8>) {
     assert!(!out.is_null(), "result block missing (status {status})");
-    // SAFETY: `out` is a live block returned by `fontisan_call`, freed once below.
+    // SAFETY: `out` is a live block returned by the ABI, freed once below.
     let r = unsafe { &*out };
     let message = if r.error.message_len == 0 {
         Vec::new()
@@ -297,7 +303,7 @@ fn call_raw_full(req: *const FontisanRequest, with_out: bool, capture: bool) -> 
     };
     let text = String::from_utf8_lossy(&message).into_owned();
     assert_ne!(status, FontisanStatus::Panic as i32, "engine panic: {text}");
-    assert!((0..=10).contains(&status), "status {status} out of range");
+    assert!((0..=11).contains(&status), "status {status} out of range");
     assert_eq!(r.status, status, "result status");
     assert_eq!(r.error.code, status, "error code");
     assert_eq!(
@@ -2455,12 +2461,215 @@ pub fn ffi_header(data: &[u8]) {
     }
 }
 
+/// Opaque handle ABI: open over derived font bytes, run one derived request,
+/// close; plus the null-options, null-handle and null-out_handle contracts.
+pub fn ffi_handle(data: &[u8]) {
+    const HANDLE_OPS: [u32; 11] = [
+        ffi::OP_READ,
+        ffi::OP_OUTLINE_HASHES,
+        ffi::OP_GLYPH_IDS,
+        ffi::OP_AUDIT,
+        ffi::OP_CONVERT,
+        ffi::OP_SUBSET,
+        ffi::OP_INSTANCE,
+        ffi::OP_ECHO,
+        ffi::OP_SCAN,
+        ffi::OP_AUDIT_DIR,
+        99,
+    ];
+    let (raw, s, rest) = split(data, 2);
+    let selector = sel(s, 0);
+    let op_selector = sel(s, 1);
+    let open_flags = u32::from((selector >> 2) & 3);
+    // Face 0 most of the time (single fonts and collections), with 1..=3 mixed in
+    // to exercise collection selection and out-of-range rejection.
+    let face_index = if selector % 7 == 0 {
+        1 + u32::from((selector / 7) % 3)
+    } else {
+        0
+    };
+    let op = HANDLE_OPS[usize::from(op_selector) % HANDLE_OPS.len()];
+    let request_flags = match op {
+        ffi::OP_READ => open_flags,
+        ffi::OP_AUDIT => u32::from((op_selector >> 4) & 3),
+        ffi::OP_SUBSET => u32::from((op_selector >> 4) & 3),
+        _ => 0,
+    };
+    let input: Vec<u8> = if let Some(raw) = raw {
+        raw.to_vec()
+    } else {
+        match op {
+            ffi::OP_READ | ffi::OP_OUTLINE_HASHES => Vec::new(),
+            ffi::OP_GLYPH_IDS => {
+                let name = b"fuzz.ttf";
+                let mut v = be32(name.len() as u32).to_vec();
+                v.extend_from_slice(name);
+                v.extend_from_slice(&be32(3));
+                v.extend_from_slice(&be32(0x41));
+                v.extend_from_slice(&be32(0x20));
+                v.extend_from_slice(&be32(0x30));
+                v
+            }
+            ffi::OP_AUDIT => {
+                let name = b"fuzz.ttf";
+                let mut v = be32(name.len() as u32).to_vec();
+                v.extend_from_slice(name);
+                v
+            }
+            ffi::OP_CONVERT => {
+                // target 0 (ttf), source hint 0, epoch timestamp; the handle supplies the font.
+                let mut v = be32(0).to_vec();
+                v.extend_from_slice(&be32(0));
+                v.extend_from_slice(&0i64.to_be_bytes());
+                v
+            }
+            ffi::OP_SUBSET => {
+                // profile 1 (web), one glyph (gid 0), no retained axes, 4 reserved bytes.
+                let mut v = be32(1).to_vec();
+                v.extend_from_slice(&be32(1));
+                v.extend_from_slice(&be32(0));
+                v.extend_from_slice(&[0; 4]);
+                v.extend_from_slice(&be32(0));
+                v
+            }
+            ffi::OP_INSTANCE => be32(0).to_vec(),
+            _ => rest[..rest.len().min(64)].to_vec(),
+        }
+    };
+    let options = ffi::FontisanHandleOptions {
+        header: FontisanHeader::current::<ffi::FontisanHandleOptions>(),
+        source: rest.as_ptr(),
+        source_len: rest.len(),
+        face_index,
+        flags: open_flags,
+    };
+    let req = FontisanRequest {
+        header: FontisanHeader::current::<FontisanRequest>(),
+        op,
+        flags: request_flags,
+        input: input.as_ptr(),
+        input_len: input.len(),
+    };
+
+    let mut handle: *mut ffi::FontisanHandle = std::ptr::null_mut();
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let open_status = unsafe { ffi::fontisan_handle_open(&options, &mut handle, &mut out) };
+    let (open_status, _) = take_result(open_status, out, false);
+    if open_status == 0 {
+        assert!(
+            !handle.is_null(),
+            "handle open succeeded with a null handle"
+        );
+    } else {
+        assert!(handle.is_null(), "handle open failed but returned a handle");
+    }
+
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let call_status = unsafe { ffi::fontisan_handle_call(handle, &req, &mut out) };
+    let (call_status, _) = take_result(call_status, out, false);
+    if open_status != 0 {
+        assert_ne!(call_status, 0, "a null handle call must fail");
+    }
+
+    // A null handle is rejected without dereferencing; closing null is a no-op.
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_handle_call(std::ptr::null(), &req, &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_ne!(status, 0, "a null handle call must fail");
+    unsafe { ffi::fontisan_handle_close(handle) };
+    unsafe { ffi::fontisan_handle_close(std::ptr::null_mut()) };
+
+    // Null options and null out_handle are contract errors reported through out_result.
+    let mut unused = std::ptr::null_mut();
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_handle_open(std::ptr::null(), &mut unused, &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_eq!(status, FontisanStatus::NullPointer as i32);
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_handle_open(&options, std::ptr::null_mut(), &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_eq!(status, FontisanStatus::NullPointer as i32);
+}
+
+/// Bounded parallel batch ABI: `fontisan_batch` over a scratch directory with
+/// derived op, flags, and worker count; plus null options, null out, null input
+/// and header rejection.
+pub fn ffi_batch(data: &[u8]) {
+    let (_, s, rest) = split(data, 3);
+    let scratch = Scratch::new(rest, sel(s, 0), sel(s, 1));
+    let control = sel(s, 2);
+    let path = match control % 3 {
+        0 => scratch.0.clone(),
+        1 => scratch.0.join("sub"),
+        _ => scratch.0.join("missing"),
+    };
+    let op = if (control >> 2) & 1 == 0 {
+        ffi::OP_SCAN
+    } else {
+        ffi::OP_AUDIT_DIR
+    };
+    let flags = if op == ffi::OP_AUDIT_DIR {
+        u32::from((control >> 5) & 3)
+    } else {
+        0
+    };
+    let workers = if control & 0x40 != 0 {
+        ffi::MAX_BATCH_WORKERS + 5
+    } else {
+        u32::from((control >> 3) & 7)
+    };
+    let path_text = path.to_string_lossy().into_owned();
+    let options = ffi::FontisanBatchOptions {
+        header: FontisanHeader::current::<ffi::FontisanBatchOptions>(),
+        op,
+        flags,
+        workers,
+        reserved: 0,
+        input: path_text.as_ptr(),
+        input_len: path_text.len(),
+    };
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_batch(&options, &mut out) };
+    take_result(status, out, false);
+
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_batch(std::ptr::null(), &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_eq!(status, FontisanStatus::NullPointer as i32);
+    let status = unsafe { ffi::fontisan_batch(&options, std::ptr::null_mut()) };
+    assert_eq!(status, FontisanStatus::NullPointer as i32);
+
+    let bad_input = ffi::FontisanBatchOptions {
+        input: std::ptr::null(),
+        input_len: 4,
+        ..options
+    };
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_batch(&bad_input, &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_eq!(status, FontisanStatus::InvalidArgument as i32);
+
+    let mut bad_header = options;
+    bad_header.header.magic = 0;
+    let mut out: *mut FontisanResult = std::ptr::null_mut();
+    let status = unsafe { ffi::fontisan_batch(&bad_header, &mut out) };
+    let (status, _) = take_result(status, out, false);
+    assert_eq!(status, FontisanStatus::BadMagic as i32);
+}
+
 /// Every `extern "C"` function in the crate and the targets that call it. A test
 /// compares this with the sources, so a new symbol cannot be added unfuzzed.
 pub const EXTERN_SYMBOLS: &[(&str, &[&str])] = &[
     ("fontisan_abi_version", &["ffi_header"]),
+    ("fontisan_batch", &["ffi_batch"]),
     ("fontisan_call", &["ffi_header"]),
-    ("fontisan_result_free", &["ffi_header"]),
+    ("fontisan_handle_call", &["ffi_handle"]),
+    ("fontisan_handle_close", &["ffi_handle"]),
+    ("fontisan_handle_open", &["ffi_handle"]),
+    (
+        "fontisan_result_free",
+        &["ffi_header", "ffi_handle", "ffi_batch"],
+    ),
 ];
 
 /// Every `OP_*` constant, its value (from the crate, so a renumbering is followed)
@@ -2508,6 +2717,8 @@ pub const TARGETS: &[(&str, Body)] = &[
     ("ffi_scan", ffi_scan),
     ("ffi_audit_dir", ffi_audit_dir),
     ("ffi_header", ffi_header),
+    ("ffi_handle", ffi_handle),
+    ("ffi_batch", ffi_batch),
     ("ffi_glyph_ids", ffi_glyph_ids),
     ("ffi_outline_hashes", ffi_outline_hashes),
 ];
