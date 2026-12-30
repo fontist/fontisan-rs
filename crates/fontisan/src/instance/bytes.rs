@@ -12,6 +12,81 @@ pub(crate) fn bad() -> ConvertError {
     )
 }
 
+/// `Fontisan::CorruptedTableError` as the Ruby BinaryHelpers raise it.
+pub(crate) const CORRUPTED_CLASS: &str = "Fontisan::CorruptedTableError";
+
+pub(crate) fn corrupted(msg: impl Into<String>) -> ConvertError {
+    ConvertError::new(CORRUPTED_CLASS, msg)
+}
+
+pub(crate) fn table_end(pos: usize) -> ConvertError {
+    corrupted(format!("Unexpected end of table at {pos}"))
+}
+
+/// Ruby `BinaryHelpers.u16`: "Unexpected end of table at #{pos}" on a short read.
+pub(crate) fn bu16(d: &[u8], pos: usize) -> R<u16> {
+    let b = pos.checked_add(2).and_then(|e| d.get(pos..e));
+    match b {
+        Some(b) => Ok(u16::from_be_bytes([b[0], b[1]])),
+        None => Err(table_end(pos)),
+    }
+}
+
+pub(crate) fn bi16(d: &[u8], pos: usize) -> R<i16> {
+    Ok(bu16(d, pos)? as i16)
+}
+
+pub(crate) fn bu32(d: &[u8], pos: usize) -> R<u32> {
+    let b = pos.checked_add(4).and_then(|e| d.get(pos..e));
+    match b {
+        Some(b) => Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+        None => Err(table_end(pos)),
+    }
+}
+
+pub(crate) fn bf2dot14(d: &[u8], pos: usize) -> R<f64> {
+    Ok(f64::from(bi16(d, pos)?) / 16384.0)
+}
+
+/// Ruby `BinaryHelpers.bytes`: the slice or "Unexpected end of table at #{pos}".
+pub(crate) fn bbytes(d: &[u8], pos: usize, len: usize) -> R<&[u8]> {
+    let end = pos.checked_add(len).ok_or_else(|| table_end(pos))?;
+    d.get(pos..end).ok_or_else(|| table_end(pos))
+}
+
+pub(crate) fn clamp_i16(value: i64) -> i64 {
+    value.clamp(-32_768, 32_767)
+}
+
+pub(crate) fn clamp_u16(value: i64) -> i64 {
+    value.clamp(0, 65_535)
+}
+
+/// Ruby `BinaryHelpers.ot_round`.
+pub(crate) fn ot_round(value: f64) -> i64 {
+    (value + 0.5).floor() as i64
+}
+
+pub(crate) fn class_def_length(d: &[u8], pos: usize) -> R<usize> {
+    match bu16(d, pos)? {
+        1 => Ok(6 + usize::from(bu16(d, pos + 2)?) * 2),
+        2 => Ok(4 + usize::from(bu16(d, pos + 2)?) * 6),
+        _ => Err(corrupted("Unsupported ClassDef format")),
+    }
+}
+
+pub(crate) fn coverage_length(d: &[u8], pos: usize) -> R<usize> {
+    match bu16(d, pos)? {
+        1 => Ok(4 + usize::from(bu16(d, pos + 2)?) * 2),
+        2 => Ok(4 + usize::from(bu16(d, pos + 2)?) * 6),
+        _ => Err(corrupted("Unsupported Coverage format")),
+    }
+}
+
+pub(crate) fn byte_at(d: &[u8], pos: usize) -> R<u8> {
+    d.get(pos).copied().ok_or_else(|| table_end(pos))
+}
+
 pub(crate) fn sl(d: &[u8], pos: usize, len: usize) -> R<&[u8]> {
     let end = pos.checked_add(len).ok_or_else(bad)?;
     d.get(pos..end).ok_or_else(bad)

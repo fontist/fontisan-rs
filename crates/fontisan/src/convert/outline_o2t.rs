@@ -183,10 +183,10 @@ pub(crate) fn convert(tables: &Tables) -> Result<Tables, ConvertError> {
     let mut total_ops = crate::t2interp::MAX_TOTAL_OPS;
     for (gid, cs) in cff.charstrings.iter().enumerate() {
         offsets.push(glyf.len());
-        if !cff.has_private {
+        let Some(local_subrs) = cff.local_subrs_for(gid) else {
             continue; // Ruby: charstring_for_glyph is nil, the glyph is empty
-        }
-        let mut it = Interp::new(&cff.global_subrs, cff.local_subrs.as_deref());
+        };
+        let mut it = Interp::new(&cff.global_subrs, local_subrs);
         it.run_main(cs).map_err(|e| glyph_error(&e, gid))?;
         total_ops = total_ops
             .checked_sub(it.ops_used())

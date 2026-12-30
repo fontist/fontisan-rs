@@ -122,23 +122,23 @@ fn check_directory(
     if sfnt_source {
         for pair in entries.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if a.tag == b.tag {
-                sink.error(
+            match a.tag.cmp(&b.tag) {
+                std::cmp::Ordering::Equal => sink.error(
                     "directory.table_order",
                     format!(
                         "Duplicate table tag '{}' in table directory",
                         tag_str(&a.tag)
                     ),
-                );
-            } else if a.tag > b.tag {
-                sink.error(
+                ),
+                std::cmp::Ordering::Greater => sink.error(
                     "directory.table_order",
                     format!(
                         "Table directory is not sorted by tag: '{}' precedes '{}'",
                         tag_str(&a.tag),
                         tag_str(&b.tag)
                     ),
-                );
+                ),
+                std::cmp::Ordering::Less => {}
             }
         }
     }
@@ -662,7 +662,7 @@ struct CmapCtx<'a, 'b> {
     sink: &'b mut Sink,
 }
 
-impl<'a, 'b> CmapCtx<'a, 'b> {
+impl CmapCtx<'_, '_> {
     fn require_bounds(&self, offset: usize, length: usize) -> Result<(), String> {
         match offset.checked_add(length) {
             Some(end) if end <= self.data.len() => Ok(()),

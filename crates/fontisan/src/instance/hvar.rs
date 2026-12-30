@@ -1,42 +1,80 @@
-//! Port of `Variation::Instancing::ItemVariationStore` (HVAR advance deltas).
+//! Port of `Variation::Instancing::ItemVariationStore`: HVAR advance deltas
+//! plus the store-at-offset form used by MVAR, GDEF and GPOS.
 
 use super::bytes::*;
 
-pub(crate) struct Hvar<'a> {
-    hvar: &'a [u8],
-    store: &'a [u8],
+pub(crate) struct ItemVariationStore {
+    table: Vec<u8>,
+    store: Vec<u8>,
     advance_map_offset: usize,
     /// Per region, per axis: (start, peak, end).
     regions: Vec<Vec<(f64, f64, f64)>>,
     data_offsets: Vec<usize>,
 }
 
-impl<'a> Hvar<'a> {
-    pub fn new(hvar: &'a [u8]) -> R<Self> {
-        let store_offset = u32_(hvar, 4)? as usize;
-        let advance_map_offset = u32_(hvar, 8)? as usize;
-        let store = hvar.get(store_offset..).ok_or_else(bad)?;
-        let region_list_offset = u32_(store, 2)? as usize;
-        let data_count = usize::from(u16_(store, 6)?);
-        let axis_count = usize::from(u16_(store, region_list_offset)?);
-        let region_count = usize::from(u16_(store, region_list_offset + 2)?);
+impl ItemVariationStore {
+    /// `ItemVariationStore.new(hvar)`.
+    pub fn new_hvar(hvar: &[u8]) -> R<Self> {
+        Self::from_parts(hvar.to_vec(), 4, 8)
+    }
+
+    /// `ItemVariationStore.read(data, offset)`: the store is embedded in
+    /// `data` at `offset` (MVAR/GDEF carry it at a table offset).
+    pub fn read(data: &[u8], store_offset: usize) -> R<Self> {
+        let store = data.get(store_offset..).unwrap_or(&[]).to_vec();
+        let region_list_offset = u32_(store.as_slice(), 2)? as usize;
+        let data_count = usize::from(u16_(store.as_slice(), 6)?);
+        let axis_count = usize::from(u16_(store.as_slice(), region_list_offset)?);
+        let region_count = usize::from(u16_(store.as_slice(), region_list_offset + 2)?);
         let regions = (0..region_count)
             .map(|r| {
                 let pos = region_list_offset + 4 + r * axis_count * 6;
                 (0..axis_count)
                     .map(|a| {
                         let p = pos + a * 6;
-                        let f = |q| i16_(store, q).map(|v| f64::from(v) / 16384.0);
+                        let f = |q| i16_(store.as_slice(), q).map(|v| f64::from(v) / 16384.0);
                         Ok((f(p)?, f(p + 2)?, f(p + 4)?))
                     })
                     .collect::<R<Vec<_>>>()
             })
             .collect::<R<Vec<_>>>()?;
         let data_offsets = (0..data_count)
-            .map(|i| u32_(store, 8 + i * 4).map(|v| v as usize))
+            .map(|i| u32_(store.as_slice(), 8 + i * 4).map(|v| v as usize))
             .collect::<R<Vec<_>>>()?;
         Ok(Self {
-            hvar,
+            table: data.to_vec(),
+            store,
+            advance_map_offset: 0,
+            regions,
+            data_offsets,
+        })
+    }
+
+    fn from_parts(table: Vec<u8>, store_offset_at: usize, advance_map_at: usize) -> R<Self> {
+        let store_offset = u32_(&table, store_offset_at)? as usize;
+        let advance_map_offset = u32_(&table, advance_map_at)? as usize;
+        let store = table.get(store_offset..).unwrap_or(&[]).to_vec();
+        let region_list_offset = u32_(&store, 2)? as usize;
+        let data_count = usize::from(u16_(&store, 6)?);
+        let axis_count = usize::from(u16_(&store, region_list_offset)?);
+        let region_count = usize::from(u16_(&store, region_list_offset + 2)?);
+        let regions = (0..region_count)
+            .map(|r| {
+                let pos = region_list_offset + 4 + r * axis_count * 6;
+                (0..axis_count)
+                    .map(|a| {
+                        let p = pos + a * 6;
+                        let f = |q| i16_(&store, q).map(|v| f64::from(v) / 16384.0);
+                        Ok((f(p)?, f(p + 2)?, f(p + 4)?))
+                    })
+                    .collect::<R<Vec<_>>>()
+            })
+            .collect::<R<Vec<_>>>()?;
+        let data_offsets = (0..data_count)
+            .map(|i| u32_(&store, 8 + i * 4).map(|v| v as usize))
+            .collect::<R<Vec<_>>>()?;
+        Ok(Self {
+            table,
             store,
             advance_map_offset,
             regions,
@@ -54,28 +92,29 @@ impl<'a> Hvar<'a> {
             return Ok((0, gid));
         }
         let o = self.advance_map_offset;
-        let format = u8_(self.hvar, o)?;
-        let entry_format = u8_(self.hvar, o + 1)?;
+        let format = u8_(self.table.as_slice(), o)?;
+        let entry_format = u8_(self.table.as_slice(), o + 1)?;
         let (count, pos) = if format == 0 {
-            (usize::from(u16_(self.hvar, o + 2)?), o + 4)
+            (usize::from(u16_(self.table.as_slice(), o + 2)?), o + 4)
         } else {
-            (u32_(self.hvar, o + 2)? as usize, o + 6)
+            (u32_(self.table.as_slice(), o + 2)? as usize, o + 6)
         };
         let inner_bits = u32::from(entry_format & 0x0F) + 1;
         let size = usize::from((entry_format & 0x30) >> 4) + 1;
         let last = count.checked_sub(1).ok_or_else(bad)?;
         let entry_gid = gid.min(last);
-        let entry = sl(self.hvar, pos + entry_gid * size, size)?
+        let entry = sl(self.table.as_slice(), pos + entry_gid * size, size)?
             .iter()
             .fold(0usize, |a, &b| (a << 8) | usize::from(b));
         Ok((entry >> inner_bits, entry & ((1usize << inner_bits) - 1)))
     }
 
-    fn delta(&self, outer: usize, inner: usize, coords: &[f64]) -> R<f64> {
+    /// `ItemVariationStore#delta(outer, inner, coords)`.
+    pub fn delta(&self, outer: usize, inner: usize, coords: &[f64]) -> R<f64> {
         let Some(&offset) = self.data_offsets.get(outer) else {
             return Ok(0.0);
         };
-        let s = self.store;
+        let s = self.store.as_slice();
         let item_count = usize::from(u16_(s, offset)?);
         let word_field = u16_(s, offset + 2)?;
         let region_count = usize::from(u16_(s, offset + 4)?);

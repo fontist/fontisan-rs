@@ -3000,7 +3000,8 @@ fn opentype_xavgcharwidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let hmtx_present = font.has_table("hmtx");
     let hhea = font.hhea().map_err(check_error)?;
     let maxp = font.maxp().map_err(check_error)?;
-    let os2 = os2.ok_or_else(|| nil_method("version"))?;
+    // Ruby calls `hmtx.parsed?` before touching hhea/maxp/OS/2, so a missing
+    // hmtx reports `parsed?` even when the other tables are absent too.
     if !hmtx_present {
         return Err(nil_method("parsed?"));
     }
@@ -3009,6 +3010,7 @@ fn opentype_xavgcharwidth(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let hmtx = font
         .hmtx(hhea.number_of_h_metrics, maxp.num_glyphs)
         .map_err(check_error)?;
+    let os2 = os2.ok_or_else(|| nil_method("version"))?;
     let (rule, expected): (&str, i64) = if os2.version >= 3 {
         let mut sum: i64 = 0;
         let mut count: i64 = 0;
@@ -3712,20 +3714,18 @@ fn opentype_glyf_unused_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> 
         return Err(CheckError::new("RuntimeError", "Invalid loca table"));
     };
     let glyf_len = glyf.len() as u64;
-    if glyf_len > last_index {
-        Ok(vec![err(
+    match glyf_len.cmp(&last_index) {
+        std::cmp::Ordering::Greater => Ok(vec![err(
             "opentype/glyf_unused_data",
             "Unused data at the end of the glyf table",
             "glyf",
-        )])
-    } else if glyf_len < last_index {
-        Ok(vec![err(
+        )]),
+        std::cmp::Ordering::Less => Ok(vec![err(
             "opentype/glyf_unused_data",
             "Missing data at the end of the glyf table",
             "glyf",
-        )])
-    } else {
-        Ok(vec![])
+        )]),
+        std::cmp::Ordering::Equal => Ok(vec![]),
     }
 }
 

@@ -434,6 +434,57 @@ fn handle_ops_match_stateless_results_byte_for_byte() {
     assert!(read_cases >= 8 && op_cases >= 16, "{read_cases}/{op_cases}");
 }
 
+fn subset_axes_prefix(profile: u32, gids: &[u32], axes: &[&[u8; 4]]) -> Vec<u8> {
+    let mut v = profile.to_be_bytes().to_vec();
+    v.extend_from_slice(&(gids.len() as u32).to_be_bytes());
+    v.extend_from_slice(&(axes.len() as u32).to_be_bytes());
+    v.extend_from_slice(&[0u8; 4]);
+    for gid in gids {
+        v.extend_from_slice(&gid.to_be_bytes());
+    }
+    for tag in axes {
+        v.extend_from_slice(*tag);
+    }
+    v
+}
+
+#[test]
+fn subset_axes_payload_matches_stateless_and_handle() {
+    let Some(corpus) = corpus() else { return };
+    let Some(bytes) = corpus_font(&corpus, "NotoSans[wdth,wght].ttf") else {
+        return;
+    };
+    let gids = vec![0u32, 1, 2];
+    let tags: Vec<&[u8; 4]> = vec![b"wght"];
+    let mut input = subset_axes_prefix(1, &gids, &tags);
+    input.extend_from_slice(&bytes);
+    let want = call(OP_SUBSET, 0, &input);
+    assert_eq!(
+        want.status, 0,
+        "stateless subset axes failed: {}",
+        want.error
+    );
+    let expected =
+        fontisan::subset::subset_with_axes(&bytes, &gids, "web", true, &["wght".into()]).unwrap();
+    assert_eq!(want.payload, expected);
+
+    let handle = open_ok(&bytes, 0, 0);
+    let got = handle_call(handle, OP_SUBSET, 0, &subset_axes_prefix(1, &gids, &tags));
+    close(handle);
+    assert_same(&got, &want, "subset axes through handle");
+
+    let bad_tags: Vec<&[u8; 4]> = vec![b"xxxx"];
+    let mut bad = subset_axes_prefix(1, &gids, &bad_tags);
+    bad.extend_from_slice(&bytes);
+    let bad_out = call(OP_SUBSET, 0, &bad);
+    assert_eq!(bad_out.status, FontisanStatus::ConvertFailed as i32);
+    assert!(
+        bad_out.error.contains("None of the requested axes"),
+        "unexpected error: {}",
+        bad_out.error
+    );
+}
+
 #[test]
 fn variable_font_instance_matches_stateless_through_the_handle() {
     let Some(corpus) = corpus() else { return };

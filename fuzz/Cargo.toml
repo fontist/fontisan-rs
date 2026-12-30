@@ -168,3 +168,17 @@ path = "fuzz_targets/ffi_header.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ffi_handle"
+path = "fuzz_targets/ffi_handle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_batch"
+path = "fuzz_targets/ffi_batch.rs"
+test = false
+doc = false
+bench = false

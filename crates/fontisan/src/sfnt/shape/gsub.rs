@@ -315,9 +315,13 @@ impl<'a> Shaper<'a> {
         let mut components_so_far = comps[0];
         let mut last_num_running = comps[0];
         for i in 1..count {
-            for idx in (positions[i - 1] + 1)..positions[i] {
-                if is_ligature {
-                    let glyph = &mut self.glyphs[idx];
+            if is_ligature {
+                for glyph in self
+                    .glyphs
+                    .iter_mut()
+                    .take(positions[i])
+                    .skip(positions[i - 1] + 1)
+                {
                     let this_comp = if glyph.lig_comp == 0 {
                         last_num_running as u16
                     } else {
@@ -362,9 +366,15 @@ impl<'a> Shaper<'a> {
         for glyph in &self.glyphs[positions[0]..match_end] {
             min_cluster = min_cluster.min(glyph.cluster);
         }
-        for idx in (positions[0] + 1)..match_end {
+        for (idx, glyph) in self
+            .glyphs
+            .iter_mut()
+            .enumerate()
+            .take(match_end)
+            .skip(positions[0] + 1)
+        {
             if !positions.contains(&idx) {
-                self.glyphs[idx].cluster = min_cluster;
+                glyph.cluster = min_cluster;
             }
         }
 

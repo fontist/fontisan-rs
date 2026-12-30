@@ -210,13 +210,13 @@ impl<'a> Shaper<'a> {
                     let mid = lo + (hi - lo) / 2;
                     let at = mid * record_size;
                     let g = u16::from_be_bytes([records[at], records[at + 1]]);
-                    if g < second {
-                        lo = mid + 1;
-                    } else if g > second {
-                        hi = mid;
-                    } else {
-                        found = Some(at);
-                        break;
+                    match g.cmp(&second) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => {
+                            found = Some(at);
+                            break;
+                        }
                     }
                 }
                 let Some(at) = found else {

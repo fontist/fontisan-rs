@@ -1,8 +1,7 @@
 //! Port of Ruby's `Tables::Cff::CharString` interpreter, quirks included:
 //! shift/pop based operand handling, `endchar` that does not stop, and
-//! `hintmask`/`cntrmask` that skip their mask bytes only inside subroutines
-//! (Ruby's `@io` is nil at top level, so the main charstring parses the mask
-//! bytes as operators and numbers).
+//! `hintmask`/`cntrmask` counting implicit vstem hints, skipping mask bytes
+//! and consuming a leading width operand.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Seg {
@@ -27,6 +26,69 @@ pub(crate) const MAX_TOTAL_OPS: usize = 1 << 27;
 /// The error for a font whose charstrings exceed [`MAX_TOTAL_OPS`] together.
 pub(crate) const TOTAL_OPS_EXCEEDED: &str = "charstrings exceed the font-wide operation budget";
 
+/// The CFF2 blend state of one charstring run: the ItemVariationData
+/// region lists plus the active basis region (the Ruby
+/// `RegionBasisBlendState` for `Cff2ToTtf`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cff2Blend {
+    active_region: Option<usize>,
+    item_region_indices: Vec<Vec<u16>>,
+    store_index: usize,
+    used_store_indexes: Vec<usize>,
+}
+
+impl Cff2Blend {
+    pub fn new(item_region_indices: Vec<Vec<u16>>, active_region: Option<usize>) -> Self {
+        Self {
+            active_region,
+            item_region_indices,
+            store_index: 0,
+            used_store_indexes: Vec::new(),
+        }
+    }
+
+    fn record_used_store(&mut self) {
+        if !self.used_store_indexes.contains(&self.store_index) {
+            self.used_store_indexes.push(self.store_index);
+        }
+    }
+
+    fn set_store_index(&mut self, index: i64) {
+        self.store_index = if index < 0 { 0 } else { index as usize };
+        self.record_used_store();
+    }
+
+    fn region_indexes(&self) -> &[u16] {
+        self.item_region_indices
+            .get(self.store_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn region_count(&mut self) -> usize {
+        self.record_used_store();
+        self.region_indexes().len()
+    }
+
+    fn scalars(&mut self) -> Vec<f64> {
+        self.record_used_store();
+        self.region_indexes()
+            .iter()
+            .map(|&index| {
+                if Some(usize::from(index)) == self.active_region {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    pub fn used_store_indexes(&self) -> &[usize] {
+        &self.used_store_indexes
+    }
+}
+
 pub(crate) struct Interp<'a> {
     gsubrs: &'a [&'a [u8]],
     lsubrs: Option<&'a [&'a [u8]]>,
@@ -41,6 +103,9 @@ pub(crate) struct Interp<'a> {
     transient: Vec<f64>,
     depth: usize,
     ops: usize,
+    cff2: bool,
+    cff2_blend: Option<Cff2Blend>,
+    nonlinear: Vec<&'static str>,
 }
 
 fn bias(n: Option<usize>) -> usize {
@@ -84,14 +149,23 @@ enum Op {
     Put,
     Get,
     Flex(u8), // 0 hflex, 1 flex, 2 hflex1, 3 flex1
-    Nop,      // named by Ruby but not executed (and, or, not, eq, ifelse, random, index, roll)
+    Nonlinear(&'static str),
+    Nop, // index/roll: named by Ruby but not executed
     Unknown,
+    Vsindex,
+    Blend,
 }
 
 fn decode(b: u8, second: u8) -> Op {
     if b == 12 {
         return match second {
-            3 | 4 | 5 | 15 | 22 | 23 | 29 | 30 => Op::Nop,
+            3 => Op::Nonlinear("and"),
+            4 => Op::Nonlinear("or"),
+            5 => Op::Nonlinear("not"),
+            15 => Op::Nonlinear("eq"),
+            22 => Op::Nonlinear("ifelse"),
+            23 => Op::Nonlinear("random"),
+            29 | 30 => Op::Nop,
             9 => Op::Abs,
             10 => Op::Add,
             11 => Op::Sub,
@@ -151,7 +225,34 @@ impl<'a> Interp<'a> {
             transient: vec![],
             depth: 0,
             ops: 0,
+            cff2: false,
+            cff2_blend: None,
+            nonlinear: Vec::new(),
         }
+    }
+
+    /// Interpret charstrings as CFF2 (vsindex/blend operators, no width
+    /// operands, endchar ends the program) with a per-region basis blend
+    /// state.
+    pub fn enable_cff2(
+        &mut self,
+        active_region: Option<usize>,
+        item_region_indices: Vec<Vec<u16>>,
+    ) {
+        self.cff2 = true;
+        self.cff2_blend = Some(Cff2Blend::new(item_region_indices, active_region));
+    }
+
+    /// Nonlinear operators executed so far, in execution order (Ruby names).
+    pub fn nonlinear_operations(&self) -> &[&'static str] {
+        &self.nonlinear
+    }
+
+    /// ItemVariationData subtables the charstring selected or blended.
+    pub fn used_store_indexes(&self) -> &[usize] {
+        self.cff2_blend
+            .as_ref()
+            .map_or(&[], Cff2Blend::used_store_indexes)
     }
 
     /// Operators and operands executed so far by this interpreter.
@@ -166,7 +267,7 @@ impl<'a> Interp<'a> {
 
     fn run(&mut self, data: &[u8], sub: bool) -> R<()> {
         let mut pos = 0;
-        let mut width_parsed = sub;
+        let mut width_parsed = sub || self.cff2;
         while pos < data.len() {
             self.ops += 1;
             if self.ops > MAX_OPS {
@@ -182,17 +283,29 @@ impl<'a> Interp<'a> {
                 } else {
                     0
                 };
-                let op = decode(b, second);
+                let op = if self.cff2 && b == 15 {
+                    Op::Vsindex
+                } else if self.cff2 && b == 16 {
+                    Op::Blend
+                } else {
+                    decode(b, second)
+                };
                 if op == Op::Return && sub {
                     break;
+                }
+                if let Some(name) = nonlinear_name(op) {
+                    self.nonlinear.push(name);
                 }
                 let moved = self.exec(op, width_parsed)?;
                 if moved || op == Op::Stem {
                     // In a subroutine width_parsed is already true.
                     width_parsed = true;
                 }
-                if op == Op::Mask && sub {
+                if op == Op::Mask {
                     pos = (pos + self.stems.div_ceil(8)).min(data.len());
+                }
+                if self.cff2 && op == Op::Endchar && !sub {
+                    break;
                 }
             } else {
                 let (v, n) = number(data, pos - 1)?;
@@ -200,6 +313,57 @@ impl<'a> Interp<'a> {
                 self.stack.push(v);
             }
         }
+        Ok(())
+    }
+
+    fn blend_cff2(&mut self) -> R<()> {
+        if self.cff2_blend.is_none() {
+            return Err("Blend operator used without a variation store".into());
+        }
+        if self.stack.is_empty() {
+            return Ok(());
+        }
+        let count = self.pop()?;
+        let count_i = count as i64;
+        if count_i <= 0 {
+            return Ok(());
+        }
+        let count = usize::try_from(count_i).map_err(|_| "blend count out of range".to_string())?;
+        let regions = self
+            .cff2_blend
+            .as_mut()
+            .map(Cff2Blend::region_count)
+            .unwrap_or(0);
+        let needed = count
+            .checked_mul(regions + 1)
+            .ok_or_else(|| "blend operand count overflow".to_string())?;
+        if self.stack.len() < needed {
+            return Err(format!(
+                "Blend operator requires {needed} operands, got {}",
+                self.stack.len()
+            ));
+        }
+        let start = self.stack.len() - needed;
+        let operands: Vec<f64> = self.stack.drain(start..).collect();
+        let scalars = self
+            .cff2_blend
+            .as_mut()
+            .map(Cff2Blend::scalars)
+            .unwrap_or_default();
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut acc = operands[i];
+            for r in 0..regions {
+                let delta = operands
+                    .get(count + i * regions + r)
+                    .copied()
+                    .unwrap_or(0.0);
+                let scalar = scalars.get(r).copied().unwrap_or(0.0);
+                acc += delta * scalar;
+            }
+            values.push(acc);
+        }
+        self.stack.extend(values);
         Ok(())
     }
 
@@ -391,7 +555,16 @@ impl<'a> Interp<'a> {
                 self.stems += self.stack.len() / 2;
                 self.stack.clear();
             }
-            Op::Mask => self.stack.clear(),
+            Op::Mask => {
+                if !width_parsed && !self.width_set {
+                    if self.stack.len() % 2 == 1 {
+                        self.stack.remove(0);
+                    }
+                    self.width_set = true;
+                }
+                self.stems += self.stack.len() / 2;
+                self.stack.clear();
+            }
             Op::Callsubr | Op::Callgsubr => {
                 if let Some(num) = self.stack.pop() {
                     let (list, b) = if op == Op::Callsubr {
@@ -414,7 +587,14 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            Op::Return | Op::Nop => {}
+            Op::Vsindex => {
+                let index = self.stack.pop().map_or(0, |v| v as i64);
+                if let Some(blend) = self.cff2_blend.as_mut() {
+                    blend.set_store_index(index);
+                }
+            }
+            Op::Blend => self.blend_cff2()?,
+            Op::Return | Op::Nop | Op::Nonlinear(_) => {}
             Op::Add | Op::Sub | Op::Mul => {
                 if self.stack.len() >= 2 {
                     let b = self.pop()?;
@@ -529,6 +709,19 @@ impl<'a> Interp<'a> {
     }
 }
 
+/// The Ruby `Tables::Cff::CharString::NONLINEAR_OPERATORS` symbol name for
+/// an executed operator, if any.
+fn nonlinear_name(op: Op) -> Option<&'static str> {
+    match op {
+        Op::Mul => Some("mul"),
+        Op::Div => Some("div"),
+        Op::Abs => Some("abs"),
+        Op::Sqrt => Some("sqrt"),
+        Op::Nonlinear(name) => Some(name),
+        _ => None,
+    }
+}
+
 /// Reads the number starting at `pos`; returns (value, next position).
 fn number(data: &[u8], pos: usize) -> R<(f64, usize)> {
     let b = data[pos];
@@ -579,12 +772,52 @@ mod tests {
     }
 
     #[test]
-    fn main_hintmask_does_not_skip_mask_bytes() {
-        // Ruby's `@io` is nil at top level: the mask byte (number 10) stays
-        // on the stack and becomes the dx of the rlineto.
+    fn main_hintmask_skips_mask_bytes() {
+        // The main charstring shares the hintmask skipping path with
+        // subroutines: the mask byte is consumed, leaving only one operand
+        // for rlineto.
         let mut it = Interp::new(&[], None);
         it.run_main(&prog(149)).unwrap();
-        assert_eq!(it.path, vec![Seg::Line(10.0, 5.0)]);
+        assert!(it.path.is_empty());
+        assert_eq!(it.ops_used(), 6);
+    }
+
+    #[test]
+    fn hintmask_skips_mask_bytes_and_keeps_following_operands() {
+        // 10 20 hstemhm | hintmask <mask> | 5 11 rlineto
+        let mut it = Interp::new(&[], None);
+        it.run_main(&[149, 159, 18, 19, 125, 144, 150, 5]).unwrap();
+        assert_eq!(it.path, vec![Seg::Line(5.0, 11.0)]);
+    }
+
+    #[test]
+    fn cff2_blend_and_vsindex_apply_the_basis_scalars() {
+        // vsindex 0 selects regions [0, 1]; active region 1 gives scalar [0, 1].
+        let mut it = Interp::new(&[], None);
+        it.enable_cff2(Some(1), vec![vec![0, 1]]);
+        // 2 values, 2 regions: bases 10 20, deltas (0 0) (0 5), count 2.
+        let prog = [
+            139,
+            15, // 0 vsindex
+            139 + 10,
+            139 + 20,
+            139,
+            139,
+            139,
+            139 + 5,
+            139 + 2,
+            16, // blend
+            21, // rmoveto
+            139,
+            139 + 5,
+            5, // rlineto
+            14,
+        ];
+        it.run_main(&prog).unwrap();
+        assert_eq!(it.path[0], Seg::Move(10.0, 25.0));
+        assert_eq!(it.path[1], Seg::Line(10.0, 30.0));
+        assert_eq!(it.used_store_indexes(), &[0]);
+        assert!(it.nonlinear_operations().is_empty());
     }
 
     #[test]

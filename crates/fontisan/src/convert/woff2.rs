@@ -47,6 +47,7 @@ pub(crate) const MAC_EPOCH_OFFSET: i64 = 2_082_844_800;
 const SHORT_LOCA_GLYF_MAX: usize = 0x1FFFE;
 const CHECKSUM_ADJUSTMENT_MAGIC: u32 = 0xB1B0_AFBA;
 pub(crate) const HEAD_LEN: usize = 54;
+const HHEA_LEN: usize = 36;
 
 const KNOWN_TAGS: [&[u8; 4]; 63] = [
     b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm",
@@ -206,6 +207,11 @@ fn encode_tables(
                 tag_str(req)
             )));
         }
+    }
+    // The WOFF2 decoder always reads hhea.numberOfHMetrics to rebuild hmtx,
+    // so a short hhea can only produce an undecodable file.
+    if t[b"hhea"].len() < HHEA_LEN {
+        return Err(Error::new("hhea: table too short"));
     }
     let has_cff = t.contains_key(b"CFF ") || t.contains_key(b"CFF2");
     if !has_cff && !t.contains_key(b"glyf") {
@@ -376,4 +382,52 @@ pub(crate) fn brotli_font(data: &[u8], quality: u8) -> Result<Vec<u8>, Error> {
     brotli::BrotliCompress(&mut input, &mut out, &params)
         .map_err(|e| Error::new(format!("Brotli compression failed: {e}")))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sfnt(tables: &[(Tag, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0u8; 12 + 16 * tables.len()];
+        out[0..4].copy_from_slice(b"OTTO");
+        out[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        for (index, (tag, data)) in tables.iter().enumerate() {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            let offset = out.len();
+            out.extend_from_slice(data);
+            let entry = 12 + 16 * index;
+            out[entry..entry + 4].copy_from_slice(tag);
+            out[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            out[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn short_hhea_is_rejected_instead_of_encoding_an_undecodable_woff2() {
+        let head = [0u8; HEAD_LEN];
+        let maxp = [0u8; 6];
+        let cff = [1u8, 0, 4, 4];
+        let sfnt = test_sfnt(&[
+            (*b"head", &head),
+            (*b"hhea", &[0u8; HHEA_LEN]),
+            (*b"maxp", &maxp),
+            (*b"CFF ", &cff),
+            (*b"hhea", &[0u8; 32]),
+        ]);
+        let err = encode_woff2(&sfnt, Some(1_735_689_600)).expect_err("short hhea must fail");
+        assert_eq!(err.to_string(), "hhea: table too short");
+
+        let valid = test_sfnt(&[
+            (*b"head", &head),
+            (*b"hhea", &[0u8; HHEA_LEN]),
+            (*b"maxp", &maxp),
+            (*b"CFF ", &cff),
+        ]);
+        let encoded = encode_woff2(&valid, Some(1_735_689_600)).expect("valid sfnt encodes");
+        crate::woff::decode_woff2(&encoded).expect("encoded WOFF2 decodes");
+    }
 }

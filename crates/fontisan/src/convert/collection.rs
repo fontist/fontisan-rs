@@ -320,6 +320,13 @@ fn prepare(m: &Member, timestamp: i64) -> Result<Prepared, ConvertError> {
             (glyf, loca) = w2::canonical_long_loca(&glyf, &loca, num_glyphs).map_err(werr)?;
             long = true;
         }
+        // The decoder derives the loca table length from the glyf transform
+        // header's index format; a member whose loca length disagrees with the
+        // chosen format would round-trip into an undecodable collection.
+        let expected_loca_len = (if long { 4 } else { 2 }) * (num_glyphs + 1);
+        if loca.len() != expected_loca_len {
+            return Err(fail("loca length does not match head.indexToLocFormat"));
+        }
         // Write the loca layout actually emitted; this also repairs an invalid
         // source indexToLocFormat (> 1) instead of copying it through.
         for (t, d) in tables.iter_mut() {
@@ -552,5 +559,21 @@ mod first_face_tests {
         let (version, tables) = tables_of(&face).unwrap();
         assert_eq!(version, SFNT_TRUETYPE);
         assert_eq!(tables, vec![(*b"AAAA", vec![1, 2, 3, 4])]);
+    }
+
+    #[test]
+    fn malformed_loca_length_is_rejected_instead_of_reencoded() {
+        // Fuzz regression: head.indexToLocFormat and the decoded loca length
+        // disagree; the encoder must fail instead of emitting an undecodable
+        // WOFF2 collection.
+        let raw = include_bytes!("../../../../fuzz/seeds/woff2-collection-malformed-loca.woff2");
+        let ttc = crate::woff::decode_woff2_collection(raw).expect("decode collection");
+        let err = convert(&ttc, Source::Ttc, Target::Woff2, 0)
+            .expect_err("mismatched loca length must fail");
+        assert!(
+            err.message.contains("loca length does not match"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

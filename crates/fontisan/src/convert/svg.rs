@@ -149,11 +149,21 @@ pub fn generate(input: &[u8]) -> Result<Vec<u8>, ConvertError> {
     } else {
         None
     };
+    let cff2_outlines = if !has_cff && has_cff2 {
+        match font.outlines() {
+            Ok(Some(o)) if o.kind == OutlineKind::Cff2 => Some(o),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut glyphs: Vec<String> = Vec::new();
     for (gid, cps) in gid_to_cps.iter_mut().enumerate() {
         let contours = if has_cff {
             cff_contours(gid, &cff)
+        } else if has_cff2 {
+            cff2_glyph(gid, cff2_outlines.as_ref())
         } else {
             glyf_glyph(gid, glyf_slices.as_deref(), 0)
         };
@@ -298,21 +308,50 @@ fn component_matrix(c: &Component) -> (f64, f64, f64, f64, f64, f64) {
     }
 }
 
+/// CFF2 contours through `OutlineExtractor#extract_cff2_outline`: the
+/// interpreter's rounded contours, with any failure or empty path yielding
+/// a skipped glyph.
+fn cff2_glyph(gid: usize, outlines: Option<&crate::sfnt::Outlines<'_>>) -> Extracted {
+    let Some(o) = outlines else { return Err(()) };
+    match o.decode_points(gid) {
+        Err(_) => Err(()),
+        Ok(None) => Ok(None),
+        Ok(Some(glyph)) => {
+            let contours: Vec<Contour> = glyph
+                .contours
+                .iter()
+                .map(|c| {
+                    c.points
+                        .iter()
+                        .map(|p| (i64::from(p.x), i64::from(p.y), p.on_curve))
+                        .collect::<Contour>()
+                })
+                .filter(|c| !c.is_empty())
+                .collect();
+            if contours.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(contours))
+            }
+        }
+    }
+}
+
 /// CFF contours through the `charstring_for_glyph` semantics: no top-DICT
 /// Private entry (`has_private == false`) yields nil for every glyph;
 /// per-glyph interpretation failures are rescued to nil.
 fn cff_contours(gid: usize, cff: &Option<cffread::Cff>) -> Extracted {
     let Some(cff) = cff else { return Err(()) }; // the table parsed in Ruby; a parse failure is per-glyph
-    if !cff.has_private {
+    let Some(local_subrs) = cff.local_subrs_for(gid) else {
         return Ok(None);
-    }
+    };
     let Some(cs) = cff.charstrings.get(gid) else {
         return Ok(None); // Ruby: `charstring_at` nil for a missing INDEX entry
     };
     if cs.is_empty() {
         return Ok(None); // empty CharString → empty path → outline nil
     }
-    let mut it = Interp::new(&cff.global_subrs, cff.local_subrs.as_deref());
+    let mut it = Interp::new(&cff.global_subrs, local_subrs);
     if it.run_main(cs).is_err() {
         return Err(()); // the interpreter raise → glyph skipped
     }

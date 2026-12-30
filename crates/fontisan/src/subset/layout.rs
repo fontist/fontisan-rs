@@ -223,6 +223,19 @@ fn read_u16_array(data: &[u8], off: usize) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// `Layout.subset_lookup(data, mapping, is_gpos, {})`: standalone lookup
+/// subsetting with no lookup-reference remapping (used by the JSTF strategy).
+pub(crate) fn subset_lookup_standalone(
+    data: &[u8],
+    mapping: &Mapping,
+    is_gpos: bool,
+) -> Option<Vec<u8>> {
+    let refs = LookupRefs {
+        map: BTreeMap::new(),
+    };
+    subset_lookup(data, mapping, is_gpos, &refs)
+}
+
 pub(crate) fn subset_gsub(data: &[u8], mapping: &Mapping) -> Option<Vec<u8>> {
     subset_layout(data, mapping, false)
 }
@@ -3113,6 +3126,7 @@ fn build_gdef(
     Some(out)
 }
 
+#[cfg(test)]
 pub(crate) fn subset_post_v3(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
     p32(&mut out, 0x0003_0000);
@@ -3124,7 +3138,14 @@ pub(crate) fn subset_post_v3(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn subset_name(data: &[u8]) -> Vec<u8> {
+    subset_name_with_ids(data, &[])
+}
+
+/// `Layout.subset_name(data, keep_ids)`: name IDs 0-6 plus the kept variation
+/// names (fvar axis/instance names and STAT axis/value names).
+pub(crate) fn subset_name_with_ids(data: &[u8], keep_ids: &[u16]) -> Vec<u8> {
     if data.len() < 6 {
         return data.to_vec();
     }
@@ -3143,7 +3164,7 @@ pub(crate) fn subset_name(data: &[u8]) -> Vec<u8> {
     for i in 0..count {
         let rec = &data[6 + i * 12..6 + i * 12 + 12];
         let name_id = u16::from_be_bytes([rec[6], rec[7]]);
-        if name_id > 6 {
+        if name_id > 6 && !keep_ids.contains(&name_id) {
             continue;
         }
         let len = usize::from(u16::from_be_bytes([rec[8], rec[9]]));
@@ -4526,5 +4547,15 @@ mod tests {
         assert_eq!(u16be(&out, 14), Some(4));
         assert_eq!(u16be(&out, 16), Some(0));
         assert_eq!(&out[18..], b"Test");
+
+        // Variation-referenced name IDs stay (fontisan#534).
+        let out = subset_name_with_ids(&name, &[16]);
+        assert_eq!(u16be(&out, 2), Some(2));
+        assert_eq!(u16be(&out, 4), Some(30));
+        assert_eq!(u16be(&out, 12), Some(1));
+        assert_eq!(u16be(&out, 24), Some(16));
+        assert_eq!(u16be(&out, 26), Some(4));
+        assert_eq!(u16be(&out, 28), Some(4));
+        assert_eq!(&out[30..], b"TestTypo");
     }
 }

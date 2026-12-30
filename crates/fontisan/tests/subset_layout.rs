@@ -77,7 +77,9 @@ fn cff_otf_and_cjk_layout_subsets() {
     let otf = font_path(&c, "SourceSans3-Regular.otf");
     let out = subset_text(&otf, TEXT);
     let t = tables(&out);
-    assert!(out.len() <= 25_000, "OTF subset too large: {}", out.len());
+    // Native CFF subsetting preserves the source charstrings/subroutines.
+    assert!(out.len() <= 65_000, "OTF subset too large: {}", out.len());
+    assert!(t.contains_key("CFF"), "CFF table missing");
     assert!(t["GSUB"].1 < 4_000, "GSUB {}", t["GSUB"].1);
     assert!(t["GPOS"].1 < 5_000, "GPOS {}", t["GPOS"].1);
     assert_eq!(t["post"].1, 32);
@@ -126,7 +128,12 @@ fn ffi_layout_flag_matches_rust_api() {
         assert_eq!(got, want);
     }
 
-    let legacy_want = subset_with_layout(&data, &gids, "web", false).unwrap();
+    // With layout-aware subsetting disabled, a font carrying GSUB/GPOS/GDEF
+    // fails closed (the layout tables cannot be passed through with stale
+    // glyph IDs) — matching the Rust API and Ruby's SubsettingError.
+    let legacy = subset_with_layout(&data, &gids, "web", false)
+        .expect_err("layout_subset: false must fail closed on GSUB/GPOS");
+    assert_eq!(legacy.kind(), fontisan::ErrorKind::Subsetting);
     let req = FontisanRequest {
         header: FontisanHeader::current::<FontisanRequest>(),
         op: OP_SUBSET,
@@ -136,9 +143,13 @@ fn ffi_layout_flag_matches_rust_api() {
     };
     let mut out = std::ptr::null_mut();
     let status = unsafe { fontisan_call(&req, &mut out) };
-    assert_eq!(status, 0);
+    assert_ne!(status, 0);
     let r = unsafe { out.as_ref() }.expect("fontisan_call returned a null result");
-    let got = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) }.to_vec();
+    let m = unsafe { std::slice::from_raw_parts(r.error.message, r.error.message_len) };
+    let m = String::from_utf8(m.to_vec()).unwrap();
+    assert!(
+        m.contains("layout-aware subsetting is disabled"),
+        "unexpected error: {m}"
+    );
     unsafe { fontisan_result_free(out) };
-    assert_eq!(got, legacy_want);
 }

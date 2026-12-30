@@ -1,5 +1,6 @@
 //! Shared helpers for the 1b substrate spike tests (not production code).
 #![allow(dead_code)]
+pub mod hints;
 pub mod variation_json;
 
 use serde_json::Value;

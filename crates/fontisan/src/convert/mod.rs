@@ -14,6 +14,7 @@ mod t1_from_glyf;
 mod t1_from_sfnt;
 mod t1write;
 mod type1_to_sfnt;
+mod variation;
 mod woff1;
 mod writer;
 
@@ -28,9 +29,12 @@ pub(crate) use collection::first_face;
 pub(crate) use collection::member_tables;
 pub use extract::{Extracted, extract};
 pub use writer::write_font;
+pub(crate) use writer::write_font_alphabetical;
 
 /// Ruby `Fontisan::Error` as it surfaces from `Fontisan.convert`.
 pub const ERROR_CLASS: &str = "Fontisan::Error";
+/// Ruby `Fontisan::HintLossError`, raised by the strict hint-loss policy.
+pub const HINT_LOSS_ERROR_CLASS: &str = "Fontisan::HintLossError";
 /// Not a Ruby class: this card cannot produce the output.
 pub const UNSUPPORTED_CLASS: &str = "fontisan::Unsupported";
 
@@ -70,6 +74,43 @@ impl fmt::Display for ConvertError {
 }
 
 impl std::error::Error for ConvertError {}
+
+/// Ruby `OutlineConverter`'s `hint_loss` policy for cross-outline conversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintLoss {
+    /// Print `Warning: ...` to stderr (Ruby's default `warn`).
+    #[default]
+    Warn,
+    /// Raise `Fontisan::HintLossError` when source hints would be lost.
+    Error,
+    /// Convert silently.
+    Ignore,
+}
+
+impl HintLoss {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            "ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+/// Conversion options (the Rust surface of Ruby's `OutlineConverter` options).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConvertOptions {
+    pub hint_loss: HintLoss,
+}
 
 /// Target format. Codes are the C ABI codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +266,17 @@ pub fn convert(
     source: SourceType,
     timestamp: i64,
 ) -> Result<Vec<u8>, ConvertError> {
+    convert_with_options(input, target, source, timestamp, &ConvertOptions::default())
+}
+
+/// [`convert`] with explicit options (the explicit hint-loss policy).
+pub fn convert_with_options(
+    input: &[u8],
+    target: Target,
+    source: SourceType,
+    timestamp: i64,
+    options: &ConvertOptions,
+) -> Result<Vec<u8>, ConvertError> {
     let format = sfnt::detect_format(input);
     // 1h-coll: collection sources (ttcf, or a WOFF2 with the ttcf flavor).
     let woff2_collection = input.starts_with(b"wOF2") && input.get(4..8) == Some(b"ttcf");
@@ -313,18 +365,43 @@ pub fn convert(
     } else {
         tables_of(raw)?
     };
+    // Ruby's `FormatDetector#variation_type`: `:static` unless fvar is
+    // present; gvar wins over CFF2. A variable font preserves its variation
+    // when the target can carry it (format conversion converts gvar <-> CFF2
+    // blends); Svg and Type1 cannot, so they go through static instancing at
+    // the default location first (`:instance` strategy).
     let is_variable = has(&tables, b"fvar");
-
-    // 1i-instance: a variable font goes through instancing at its default
-    // location first, whatever the target (Ruby's `:instance` strategy).
-    // A variable font with neither gvar nor CFF2 is `:static` to Ruby's
-    // `FormatDetector#variation_type`: every table passes through untouched.
-    let tables = if is_variable && (has(&tables, b"gvar") || has(&tables, b"CFF2")) {
-        if has(&tables, b"CFF2") {
-            return Err(ConvertError::transform(
-                "Static instancing needs TrueType outlines with gvar (CFF2 variable fonts are not supported yet)",
-            ));
+    // Ruby `OutlineConverter#apply_hint_loss_policy`: cross-outline
+    // conversions cannot represent the source hinting; enforce the policy
+    // before any conversion work.
+    if matches!(target, Target::Ttf | Target::Otf) {
+        if let Some(source_format) = crate::hints::hint_loss::source_format(&tables) {
+            let target_format = if target == Target::Ttf {
+                crate::hints::hint_loss::OutlineSource::Ttf
+            } else if source_format == crate::hints::hint_loss::OutlineSource::Cff2 {
+                // OpenType target is the same CFF2 outline container: Rust's
+                // `Target::Otf` covers both CFF1 and CFF2 sources, and the
+                // same-outline path passes the CFF2 table through unchanged.
+                crate::hints::hint_loss::OutlineSource::Cff2
+            } else {
+                crate::hints::hint_loss::OutlineSource::Otf
+            };
+            if source_format != target_format {
+                crate::hints::hint_loss::apply_hint_loss_policy(
+                    &tables,
+                    source_format,
+                    target_format.upper(),
+                    options.hint_loss,
+                )?;
+            }
         }
+    }
+    let has_gvar = has(&tables, b"gvar");
+    let variation_gvar = is_variable && has_gvar;
+    let variation_cff2 = is_variable && !has_gvar && has(&tables, b"CFF2");
+    let variable = variation_gvar || variation_cff2;
+    let needs_instance = variable && matches!(target, Target::Svg | Target::Type1);
+    let tables = if needs_instance {
         crate::instance::instance_tables(&tables, &[])
             .map_err(|e| ConvertError::transform(e.message))?
     } else {
@@ -332,8 +409,8 @@ pub fn convert(
     };
 
     match target {
-        // After the variable-font gate: svg renders the static (default)
-        // instance, and a CFF2 variable font raised above like Ruby's.
+        // svg renders the static (default) instance; a CFF2 variable font
+        // raised in the instance step above like Ruby's.
         Target::Svg => svg::generate(&write_font(&tables, sfnt_version)),
         Target::Type1 => {
             if has(&tables, b"glyf") {
@@ -356,18 +433,41 @@ pub fn convert(
                 ));
             }
             if has(&tables, b"glyf") && !want_glyf {
-                // 1h-t2o: glyf -> CFF outline conversion.
+                // glyf -> CFF outline conversion: variable TrueType sources
+                // become CFF2 with blend charstrings, static ones CFF1.
                 if !has(&tables, b"loca") {
                     return Err(ConvertError::transform(
                         "TrueType font missing required glyf or loca table",
                     ));
                 }
                 require_core_tables(&tables)?;
+                if is_variable {
+                    let converted = variation::ttf_to_cff2(&tables, true)
+                        .map_err(|e| ConvertError::transform(e.message))?;
+                    validate_output_font(&converted, 0x4F54_544F)?;
+                    return Ok(write_font(&converted, 0x4F54_544F));
+                }
                 let converted = outline_t2o::convert_ttf_to_otf(&tables)?;
                 validate_output_font(&converted, 0x4F54_544F)?;
                 return Ok(write_font(&converted, 0x4F54_544F));
             }
-            // 1h-o2t: CFF -> glyf conversion.
+            // 1h-o2t: CFF/CFF2 -> glyf conversion. Ruby's OutlineConverter
+            // detects CFF2 before CFF1 and validates the CFF2 source first.
+            if want_glyf && !has(&tables, b"glyf") && has(&tables, b"CFF2") {
+                if let Some(data) = tables
+                    .iter()
+                    .find(|(t, _)| t == b"CFF2")
+                    .map(|(_, d)| d.as_slice())
+                {
+                    crate::sfnt::parse_cff2(data)
+                        .map_err(|e| ConvertError::transform(e.message))?;
+                }
+                require_core_tables(&tables)?;
+                let ttf = variation::cff2_to_ttf(&tables, true)
+                    .map_err(|e| ConvertError::transform(e.message))?;
+                validate_output_font(&ttf, 0x0001_0000)?;
+                return Ok(write_font(&ttf, 0x0001_0000));
+            }
             if want_glyf && !has(&tables, b"glyf") && has(&tables, b"CFF ") {
                 require_core_tables(&tables)?;
                 let ttf = outline_o2t::convert(&tables)?;
@@ -377,8 +477,7 @@ pub fn convert(
             // end 1h-o2t
             if has(&tables, b"glyf") != want_glyf {
                 // Only a CFF2-flavoured source reaches here (glyf wanted, none present,
-                // no CFF table). Ruby's CFF2 source check rejects it: the CFF2 table is
-                // absent or fails to parse.
+                // no CFF/CFF2 table). Ruby's source check rejects it.
                 return Err(ConvertError::transform(
                     "CFF2 font missing required CFF2 table",
                 ));
@@ -395,7 +494,8 @@ pub fn convert(
         }
         Target::Ttc | Target::Otc => unreachable!("handled above"),
         Target::Woff2 => {
-            // A variable source encodes its instanced tables, not the raw input.
+            // A variable source encodes its tables (variation preserved),
+            // not the raw input.
             let instanced;
             let src = if is_variable {
                 instanced = write_font(&tables, sfnt_version);
@@ -438,13 +538,15 @@ mod tests {
 
     #[test]
     fn cff2_source_without_loadable_cff2_to_ttf_matches_ruby() {
-        // Ruby's CFF2 source check: no internal planning id, no Unsupported class.
+        // Ruby's OutlineConverter validates the CFF2 source through
+        // `font.table("CFF2")`, whose parser error surfaces through the
+        // pipeline (fontist/fontisan#531/#546).
         let font = sfnt(core(), &[b"CFF2"]);
         let e = convert(&font, Target::Ttf, SourceType::Ttc, 0).expect_err("fails");
         assert_eq!(e.class, ERROR_CLASS);
         assert_eq!(
             e.message,
-            "Conversion failed: Transformation failed: CFF2 font missing required CFF2 table"
+            "Conversion failed: Transformation failed: Invalid CFF2 version: 0.0"
         );
     }
 
