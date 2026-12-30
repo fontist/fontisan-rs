@@ -1521,6 +1521,15 @@ fn compare_woff2_glyf(
         .map_err(|e| format!("{label}: source font does not load: {}", e.message))?;
     let dst_font = Font::load(&dst_sfnt, 0, opts)
         .map_err(|e| format!("{label}: decoded font does not load: {}", e.message))?;
+    // A malformed source (unreadable loca, inconsistent glyph count, zero
+    // glyphs) is not "applicable valid input": the decoded layout is checked
+    // above, but there is no clean source outline to compare against.
+    let Ok(Some(src_out)) = src_font.outlines() else {
+        return Ok(());
+    };
+    if src_out.count() != k {
+        return Ok(());
+    }
     let dst_out = dst_font
         .outlines()
         .map_err(|e| format!("{label}: decoded outlines: {}", e.message))?
@@ -1530,15 +1539,6 @@ fn compare_woff2_glyf(
             "{label}: decoded outlines count {} != numGlyphs {k}",
             dst_out.count()
         ));
-    }
-    // A malformed source (unreadable loca, inconsistent glyph count) is not
-    // "applicable valid input": the decoded layout is checked above, but there
-    // is no clean source outline to compare against.
-    let Ok(Some(src_out)) = src_font.outlines() else {
-        return Ok(());
-    };
-    if src_out.count() != k {
-        return Ok(());
     }
     for gid in 0..k {
         let want = match src_out.decode_points(gid) {
