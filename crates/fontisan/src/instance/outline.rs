@@ -50,7 +50,13 @@ impl Outline {
         if bytes.is_empty() {
             return Ok(o);
         }
-        o.header_contours = i16_(bytes, 0)?;
+        // OpenType reserves -1 for composite glyphs; other negative counts are
+        // malformed and would serialize to an invalid glyf.
+        let contours = i16_(bytes, 0)?;
+        if contours < -1 {
+            return Err(bad());
+        }
+        o.header_contours = contours;
         if o.header_contours >= 0 {
             o.parse_simple(bytes)?;
         } else {
@@ -267,4 +273,17 @@ fn read_coords(
         out.push(val);
     }
     Ok((out, pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_negative_contour_count_is_rejected() {
+        // numberOfContours -29042 (0x8E8E): malformed composite count must
+        // not reach the rebuilt glyf.
+        let bytes = [0x8E, 0x8E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(Outline::parse(&bytes).is_err());
+    }
 }

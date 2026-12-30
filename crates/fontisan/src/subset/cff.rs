@@ -54,9 +54,9 @@ pub(super) fn subset(
         }
         let width = metrics.as_ref().and_then(|m| m.get(gid)).map_or(0, |m| m.0);
         let mut path = Vec::new();
-        if cff.has_private {
+        if let Some(local_subrs) = cff.local_subrs_for(gid) {
             if let Some(cs) = cff.charstrings.get(gid) {
-                let mut it = Interp::new(&cff.global_subrs, cff.local_subrs.as_deref());
+                let mut it = Interp::new(&cff.global_subrs, local_subrs);
                 it.run_main(cs).map_err(|e| {
                     SubsetError::corrupted(format!(
                         "Failed to get CharString for glyph {gid}: Failed to parse CharString: {e}"

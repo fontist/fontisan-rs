@@ -15,30 +15,47 @@ const OPENTYPE_ORDER: [&[u8; 4]; 7] = [
 
 /// `FontWriter.write_font(tables, sfnt_version:)`.
 pub fn write_font(tables: &Tables, sfnt_version: u32) -> Vec<u8> {
-    let has = |t: &[u8; 4]| tables.iter().any(|(k, _)| k == t);
-    let is_cff = has(b"CFF ") || has(b"CFF2");
-    let mut order: Vec<[u8; 4]> = Vec::new();
-    let preferred: Vec<&[u8; 4]> = if is_cff {
-        let mut v: Vec<&[u8; 4]> = OPENTYPE_ORDER.to_vec();
-        v.push(b"CFF2");
-        v
+    write_font_ordered(tables, sfnt_version, false)
+}
+
+/// `FontWriter.write_font(tables, sfnt_version:, alphabetical:)`: variable
+/// subsets sort the table directory by tag so binary-search lookups work.
+pub(crate) fn write_font_ordered(
+    tables: &Tables,
+    sfnt_version: u32,
+    alphabetical: bool,
+) -> Vec<u8> {
+    let order: Vec<[u8; 4]> = if alphabetical {
+        let mut tags: Vec<[u8; 4]> = tables.iter().map(|(t, _)| *t).collect();
+        tags.sort();
+        tags
     } else {
-        let mut v: Vec<&[u8; 4]> = TRUETYPE_ORDER.to_vec();
-        v.push(b"DSIG");
-        v
-    };
-    for t in preferred {
-        if has(t) {
-            order.push(*t);
+        let has = |t: &[u8; 4]| tables.iter().any(|(k, _)| k == t);
+        let is_cff = has(b"CFF ") || has(b"CFF2");
+        let mut order: Vec<[u8; 4]> = Vec::new();
+        let preferred: Vec<&[u8; 4]> = if is_cff {
+            let mut v: Vec<&[u8; 4]> = OPENTYPE_ORDER.to_vec();
+            v.push(b"CFF2");
+            v
+        } else {
+            let mut v: Vec<&[u8; 4]> = TRUETYPE_ORDER.to_vec();
+            v.push(b"DSIG");
+            v
+        };
+        for t in preferred {
+            if has(t) {
+                order.push(*t);
+            }
         }
-    }
-    let mut rest: Vec<[u8; 4]> = tables
-        .iter()
-        .map(|(t, _)| *t)
-        .filter(|t| !order.contains(t))
-        .collect();
-    rest.sort();
-    order.extend(rest);
+        let mut rest: Vec<[u8; 4]> = tables
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| !order.contains(t))
+            .collect();
+        rest.sort();
+        order.extend(rest);
+        order
+    };
 
     let n = order.len();
     let mut max_power = 0u32;
@@ -113,6 +130,26 @@ pub(crate) fn set_checksum_adjustment(out: &mut Vec<u8>, at: usize) {
 #[cfg(test)]
 mod short_head_tests {
     use super::*;
+
+    #[test]
+    fn alphabetical_order_sorts_every_tag() {
+        let tables: Tables = vec![
+            (*b"name", vec![4, 4, 4, 4]),
+            (*b"fvar", vec![3, 3, 3, 3]),
+            (*b"cmap", vec![2, 2, 2, 2]),
+            (*b"CFF2", vec![1, 1, 1, 1]),
+        ];
+        let out = write_font_ordered(&tables, 0x4F54_544F, true);
+        let n = usize::from(u16::from_be_bytes([out[4], out[5]]));
+        let tags: Vec<&[u8]> = (0..n).map(|i| &out[12 + 16 * i..16 + 16 * i]).collect();
+        assert_eq!(tags, vec![b"CFF2", b"cmap", b"fvar", b"name"]);
+        let data = 12 + n * 16;
+        assert_eq!(&out[data..data + 4], &[1, 1, 1, 1]);
+        let preferred = write_font(&tables, 0x4F54_544F);
+        let pn = usize::from(u16::from_be_bytes([preferred[4], preferred[5]]));
+        assert_eq!(&preferred[12..16], b"name");
+        assert_eq!(pn, 4);
+    }
 
     #[test]
     fn head_shorter_than_twelve_bytes_is_grown_not_a_panic() {

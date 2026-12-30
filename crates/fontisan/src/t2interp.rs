@@ -1,8 +1,7 @@
 //! Port of Ruby's `Tables::Cff::CharString` interpreter, quirks included:
 //! shift/pop based operand handling, `endchar` that does not stop, and
-//! `hintmask`/`cntrmask` that skip their mask bytes only inside subroutines
-//! (Ruby's `@io` is nil at top level, so the main charstring parses the mask
-//! bytes as operators and numbers).
+//! `hintmask`/`cntrmask` counting implicit vstem hints, skipping mask bytes
+//! and consuming a leading width operand.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Seg {
@@ -105,10 +104,6 @@ pub(crate) struct Interp<'a> {
     depth: usize,
     ops: usize,
     cff2: bool,
-    /// Current Ruby CFF1 mask semantics (implicit vstem args, mask bytes
-    /// skipped at top level too), used for CID-keyed CFF converters whose
-    /// goldens were regenerated after Ruby's `@io` fix.
-    ruby_masks: bool,
     cff2_blend: Option<Cff2Blend>,
     nonlinear: Vec<&'static str>,
 }
@@ -231,7 +226,6 @@ impl<'a> Interp<'a> {
             depth: 0,
             ops: 0,
             cff2: false,
-            ruby_masks: false,
             cff2_blend: None,
             nonlinear: Vec::new(),
         }
@@ -247,13 +241,6 @@ impl<'a> Interp<'a> {
     ) {
         self.cff2 = true;
         self.cff2_blend = Some(Cff2Blend::new(item_region_indices, active_region));
-    }
-
-    /// Use Ruby's current hintmask/cntrmask semantics for a CFF1 charstring:
-    /// implicit vstem operands count toward the mask length and the mask
-    /// bytes are skipped in the main program as well as in subroutines.
-    pub fn enable_ruby_masks(&mut self) {
-        self.ruby_masks = true;
     }
 
     /// Nonlinear operators executed so far, in execution order (Ruby names).
@@ -314,9 +301,7 @@ impl<'a> Interp<'a> {
                     // In a subroutine width_parsed is already true.
                     width_parsed = true;
                 }
-                if op == Op::Mask && (self.cff2 || self.ruby_masks || sub) {
-                    // hintmask/cntrmask advance over their mask bytes in the
-                    // current program, like Ruby's `@io&.read`.
+                if op == Op::Mask {
                     pos = (pos + self.stems.div_ceil(8)).min(data.len());
                 }
                 if self.cff2 && op == Op::Endchar && !sub {
@@ -571,16 +556,13 @@ impl<'a> Interp<'a> {
                 self.stack.clear();
             }
             Op::Mask => {
-                if self.cff2 || self.ruby_masks {
-                    if !width_parsed && !self.width_set {
-                        if self.stack.len() % 2 == 1 {
-                            self.stack.remove(0);
-                        }
-                        self.width_set = true;
+                if !width_parsed && !self.width_set {
+                    if self.stack.len() % 2 == 1 {
+                        self.stack.remove(0);
                     }
-                    // Remaining operands are implicit vstem hints (Type 2 spec).
-                    self.stems += self.stack.len() / 2;
+                    self.width_set = true;
                 }
+                self.stems += self.stack.len() / 2;
                 self.stack.clear();
             }
             Op::Callsubr | Op::Callgsubr => {
@@ -790,23 +772,22 @@ mod tests {
     }
 
     #[test]
-    fn main_hintmask_keeps_the_legacy_mask_bytes_by_default() {
-        // Non-CID CFF1 conversion pins the pre-`@io` behaviour: the mask byte
-        // (number 10) stays on the stack and becomes the dx of the rlineto.
+    fn main_hintmask_skips_mask_bytes() {
+        // The main charstring shares the hintmask skipping path with
+        // subroutines: the mask byte is consumed, leaving only one operand
+        // for rlineto.
         let mut it = Interp::new(&[], None);
         it.run_main(&prog(149)).unwrap();
-        assert_eq!(it.path, vec![Seg::Line(10.0, 5.0)]);
+        assert!(it.path.is_empty());
+        assert_eq!(it.ops_used(), 6);
     }
 
     #[test]
-    fn ruby_masks_skip_main_hintmask_bytes() {
-        // CID-keyed CFF conversion uses the current Ruby semantics: the mask
-        // byte is skipped at top level and implicit vstem operands grow it.
+    fn hintmask_skips_mask_bytes_and_keeps_following_operands() {
+        // 10 20 hstemhm | hintmask <mask> | 5 11 rlineto
         let mut it = Interp::new(&[], None);
-        it.enable_ruby_masks();
-        // 10 20 hstemhm | hintmask <mask> | 5 5 rlineto
-        it.run_main(&[149, 159, 18, 19, 149, 144, 144, 5]).unwrap();
-        assert_eq!(it.path, vec![Seg::Line(5.0, 5.0)]);
+        it.run_main(&[149, 159, 18, 19, 125, 144, 150, 5]).unwrap();
+        assert_eq!(it.path, vec![Seg::Line(5.0, 11.0)]);
     }
 
     #[test]
