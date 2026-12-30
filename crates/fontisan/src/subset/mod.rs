@@ -1029,6 +1029,7 @@ mod tests {
             (b"hmtx", vec![0; 4]),
             (b"glyf", g),
             (b"loca", vec![0, 0, 0, 10]),
+            (b"cmap", cmap()),
             (tag, table),
         ])
     }
@@ -1133,6 +1134,7 @@ mod tests {
             (b"hmtx", vec![0; 4]),
             (b"glyf", g),
             (b"loca", vec![0, 0, 0, 10]),
+            (b"cmap", cmap()),
             (b"name", name),
             (b"fvar", fvar),
             (b"STAT", stat),
