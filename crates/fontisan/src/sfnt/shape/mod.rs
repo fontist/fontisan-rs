@@ -688,11 +688,11 @@ impl<'a> Shaper<'a> {
         Ok(None)
     }
 
-    fn next_matching<'m>(
+    fn next_matching(
         &mut self,
         from: usize,
         props: LookupProps,
-        matcher: &Matcher<'m>,
+        matcher: &Matcher<'_>,
     ) -> Result<Option<usize>, ShapeError> {
         let mut i = from + 1;
         while i < self.glyphs.len() {
@@ -710,11 +710,11 @@ impl<'a> Shaper<'a> {
         Ok(None)
     }
 
-    fn prev_matching<'m>(
+    fn prev_matching(
         &mut self,
         before: usize,
         props: LookupProps,
-        matcher: &Matcher<'m>,
+        matcher: &Matcher<'_>,
     ) -> Result<Option<usize>, ShapeError> {
         let mut i = before;
         while i > 0 {
@@ -734,11 +734,11 @@ impl<'a> Shaper<'a> {
 
     /// Match `values` after `start`; returns the matched absolute indices
     /// including `start` as index 0.
-    fn match_input_values<'m>(
+    fn match_input_values(
         &mut self,
         start: usize,
         props: LookupProps,
-        values: &[Matcher<'m>],
+        values: &[Matcher<'_>],
     ) -> Result<Option<Vec<usize>>, ShapeError> {
         let mut positions = Vec::with_capacity(values.len() + 1);
         positions.push(start);
@@ -753,11 +753,11 @@ impl<'a> Shaper<'a> {
         Ok(Some(positions))
     }
 
-    fn match_backtrack<'m>(
+    fn match_backtrack(
         &mut self,
         pos: usize,
         props: LookupProps,
-        values: &[Matcher<'m>],
+        values: &[Matcher<'_>],
     ) -> Result<bool, ShapeError> {
         let mut cursor = pos;
         for matcher in values {
@@ -769,11 +769,11 @@ impl<'a> Shaper<'a> {
         Ok(true)
     }
 
-    fn match_lookahead<'m>(
+    fn match_lookahead(
         &mut self,
         last_input: usize,
         props: LookupProps,
-        values: &[Matcher<'m>],
+        values: &[Matcher<'_>],
     ) -> Result<bool, ShapeError> {
         let mut cursor = last_input;
         for matcher in values {
@@ -1308,12 +1308,12 @@ impl<'a> Shaper<'a> {
         Ok(Some(end))
     }
 
-    fn apply_chain_rule<'m>(
+    fn apply_chain_rule(
         &mut self,
         kind: TableKind,
         props: LookupProps,
         pos: usize,
-        rule: &ChainRuleView<'m>,
+        rule: &ChainRuleView<'_>,
     ) -> Result<Option<usize>, ShapeError> {
         let Some(mut positions) = self.match_input_values(pos, props, &rule.input)? else {
             return Ok(None);

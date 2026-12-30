@@ -1155,7 +1155,7 @@ enum CffSources<'a> {
     Single(Option<CffPrivateSource<'a>>),
 }
 
-fn cff_sources<'a>(cff: &'a Cff) -> Result<CffSources<'a>, VErr> {
+fn cff_sources(cff: &Cff) -> Result<CffSources<'_>, VErr> {
     if cff.is_cid(0) {
         let fds = cff.font_dicts(0).map_err(VErr::from_sfnt)?;
         let mut sources = Vec::with_capacity(fds.len());

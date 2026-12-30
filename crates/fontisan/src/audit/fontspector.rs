@@ -3714,20 +3714,18 @@ fn opentype_glyf_unused_data(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> 
         return Err(CheckError::new("RuntimeError", "Invalid loca table"));
     };
     let glyf_len = glyf.len() as u64;
-    if glyf_len > last_index {
-        Ok(vec![err(
+    match glyf_len.cmp(&last_index) {
+        std::cmp::Ordering::Greater => Ok(vec![err(
             "opentype/glyf_unused_data",
             "Unused data at the end of the glyf table",
             "glyf",
-        )])
-    } else if glyf_len < last_index {
-        Ok(vec![err(
+        )]),
+        std::cmp::Ordering::Less => Ok(vec![err(
             "opentype/glyf_unused_data",
             "Missing data at the end of the glyf table",
             "glyf",
-        )])
-    } else {
-        Ok(vec![])
+        )]),
+        std::cmp::Ordering::Equal => Ok(vec![]),
     }
 }
 

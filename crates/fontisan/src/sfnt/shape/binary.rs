@@ -384,11 +384,11 @@ pub(super) struct LookupInfo<'a> {
 }
 
 /// Parse lookup `index` from the LookupList at `lookup_list_offset`.
-pub(super) fn parse_lookup<'a>(
-    layout: &'a [u8],
+pub(super) fn parse_lookup(
+    layout: &[u8],
     lookup_list_offset: u16,
     index: u16,
-) -> Option<LookupInfo<'a>> {
+) -> Option<LookupInfo<'_>> {
     if lookup_list_offset == 0 {
         return None;
     }

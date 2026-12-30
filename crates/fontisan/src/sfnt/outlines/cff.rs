@@ -177,7 +177,7 @@ impl<'a> CffState<'a> {
 }
 
 /// Parses the Private DICT at `(off, len)` and the local Subr INDEX it names.
-fn private_source<'a>(data: &'a [u8], off: i64, len: i64) -> Result<FontSource<'a>, Error> {
+fn private_source(data: &[u8], off: i64, len: i64) -> Result<FontSource<'_>, Error> {
     let start = usize::try_from(off)
         .map_err(|_| corrupted("Failed to parse Private DICT: negative seek"))?;
     let size = usize::try_from(len)

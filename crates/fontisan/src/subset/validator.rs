@@ -30,7 +30,7 @@ struct Validator<'a> {
     num_glyphs: u32,
 }
 
-impl<'a> Validator<'a> {
+impl Validator<'_> {
     fn run(&self) -> Result<(), SubsetError> {
         let tables = self.parse_directory()?;
         self.validate_glyph_count()?;

@@ -190,7 +190,7 @@ fn axis_factor(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
     }
 }
 
-fn parse_var_data<'a>(data: &'a [u8]) -> Option<VarData<'a>> {
+fn parse_var_data(data: &[u8]) -> Option<VarData<'_>> {
     let item_count = usize::from(u16_at(data, 0)?);
     let word_size_count = u16_at(data, 2)?;
     let long_words = word_size_count & 0x8000 != 0;

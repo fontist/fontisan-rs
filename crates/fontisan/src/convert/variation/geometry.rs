@@ -206,25 +206,25 @@ fn geometry_point_count(
         )));
     }
     let num_contours = i16::from_be_bytes([data[0], data[1]]);
-    if num_contours == 0 {
-        Ok(0)
-    } else if num_contours > 0 {
-        let n = num_contours as usize;
-        let start = 10usize;
-        let end = (start + n * 2).min(data.len());
-        if start >= end {
-            return Ok(0);
+    match num_contours.cmp(&0) {
+        std::cmp::Ordering::Equal => Ok(0),
+        std::cmp::Ordering::Greater => {
+            let n = num_contours as usize;
+            let start = 10usize;
+            let end = (start + n * 2).min(data.len());
+            if start >= end {
+                return Ok(0);
+            }
+            let end_pts: Vec<u16> = data[start..end]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            match end_pts.last() {
+                Some(last) => Ok(usize::from(*last) + 1),
+                None => Ok(0),
+            }
         }
-        let end_pts: Vec<u16> = data[start..end]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        match end_pts.last() {
-            Some(last) => Ok(usize::from(*last) + 1),
-            None => Ok(0),
-        }
-    } else {
-        Ok(count_components(data))
+        std::cmp::Ordering::Less => Ok(count_components(data)),
     }
 }
 
