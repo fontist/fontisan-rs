@@ -4,11 +4,18 @@
 pub mod checks;
 pub mod desired_glyph_data;
 pub mod fontspector;
+pub mod fontspector_wave18;
+pub mod fontspector_wave19;
+pub mod fontspector_wave20;
+pub mod fontspector_wave21;
+pub mod fontspector_wave22;
+pub mod fontspector_wave23;
 pub mod googlefonts_data;
 mod json;
 pub mod report;
 pub(crate) mod ruby;
 pub mod types;
+pub mod unicode17;
 pub mod unicode_categories;
 
 pub use json::{command_error_json, dir_row, dir_row_profile};

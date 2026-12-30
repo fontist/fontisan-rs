@@ -682,6 +682,15 @@ impl<'a> Font<'a> {
         ))
     }
 
+    /// Ruby's `font.table("CFF2")` parses the whole CFF2 table on first access
+    /// (header, Top DICT, Global Subr INDEX, VarStore, CharStrings INDEX,
+    /// FDArray and FDSelect) and raises `CorruptedTableError` when it is
+    /// malformed; the facade's table digest row records that class.
+    fn cff2_error(&self) -> Option<Error> {
+        let data = self.table_data("CFF2")?;
+        super::parse_cff2(data).err()
+    }
+
     pub fn table_summaries(&self) -> Vec<TableSummary> {
         self.entries
             .iter()
@@ -699,6 +708,7 @@ impl<'a> Font<'a> {
                             "name" => self.name().err(),
                             "cmap" => self.cmap().err(),
                             "CFF " => self.cff_header_error(),
+                            "CFF2" => self.cff2_error(),
                             _ => None,
                         };
                         match err {
@@ -804,6 +814,29 @@ mod tests {
         );
         // lazy skips the batched read, as Ruby does
         assert!(Font::load(&b, 0, Options { lazy: true, ..opts }).is_ok());
+    }
+
+    #[test]
+    fn table_summaries_records_a_cff2_parse_error_in_full_mode() {
+        // 28-byte header+directory, then a CFF2 table with a bad major version.
+        let b = font(&[(b"CFF2", 28, 5)], &[1, 0, 5, 0, 0]);
+        let full = Font::from_bytes(&b).unwrap();
+        let row = &full.table_summaries()[0];
+        assert_eq!(row.tag, "CFF2");
+        assert_eq!(row.length, None);
+        assert_eq!(row.error, Some(ErrorClass::CorruptedTable));
+        // metadata mode gates CFF2 out: no parse, no error.
+        let meta = Font::load(
+            &b,
+            0,
+            Options {
+                mode: LoadingMode::Metadata,
+                lazy: false,
+            },
+        )
+        .unwrap();
+        let row = &meta.table_summaries()[0];
+        assert_eq!((row.length, row.error), (None, None));
     }
 
     #[test]
