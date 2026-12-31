@@ -92,7 +92,7 @@ fn legacy_hint_keeps_the_ttc_repack() {
     assert_eq!(status, FontisanStatus::ConvertFailed as i32);
     let r = unsafe { out.as_ref().expect("error on failure") };
     assert!(
-        message(r).contains("Cannot detect font format"),
+        message(r).contains("Font has neither glyf nor CFF table"),
         "{}",
         message(r)
     );

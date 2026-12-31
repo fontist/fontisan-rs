@@ -592,9 +592,10 @@ pub(crate) fn convert(
             // Ruby's `detect_font_format` runs on every unpacked member: an
             // outline-less member (no glyf, CFF or CFF2) aborts the conversion.
             if members.iter().any(|m| !has_outlines(&m.tables)) {
+                // Ruby's CollectionConverter#detect_font_format (67f7b80).
                 return Err(ConvertError::new(
                     super::ERROR_CLASS,
-                    "Conversion failed: Cannot detect font format",
+                    "Conversion failed: Font has neither glyf nor CFF table",
                 ));
             }
             match target {
