@@ -116,3 +116,67 @@ fn extract_basename_follows_the_hint() {
         );
     }
 }
+
+/// A one-member `ttcf` whose member has the `head`/`maxp`/`glyf` tables the
+/// repack paths validate: the dfont target (code 8) serializes it.
+fn synthetic_ttc_with_outlines() -> Vec<u8> {
+    let tables: [(&[u8; 4], Vec<u8>); 3] = [
+        (b"head", vec![0u8; 54]),
+        (b"maxp", vec![0u8; 6]),
+        (b"glyf", vec![0u8; 8]),
+    ];
+    let mut member = Vec::new();
+    member.extend(0x0001u32.to_be_bytes());
+    member.extend((tables.len() as u16).to_be_bytes());
+    member.extend([0u8; 6]); // searchRange, entrySelector, rangeShift
+    let mut body = Vec::new();
+    let first_offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        member.extend_from_slice(*tag);
+        member.extend(0u32.to_be_bytes());
+        member.extend(((first_offset + body.len()) as u32).to_be_bytes());
+        member.extend((data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    member.extend(body);
+    let mut ttc = b"ttcf".to_vec();
+    ttc.extend(1u16.to_be_bytes());
+    ttc.extend(0u16.to_be_bytes());
+    ttc.extend(1u32.to_be_bytes());
+    ttc.extend((12 + 4u32).to_be_bytes());
+    ttc.extend(member);
+    ttc
+}
+
+#[test]
+fn dfont_target_code_repacks_a_collection() {
+    let ttc = synthetic_ttc_with_outlines();
+    let (status, out) = convert(&ttc, 8 /* dfont */, 0);
+    assert_eq!(status, FontisanStatus::Ok as i32);
+    let r = unsafe { out.as_ref().expect("payload on success") };
+    let bytes = payload(r);
+    unsafe { fontisan_result_free(out) };
+    assert_eq!(&bytes[..4], &256u32.to_be_bytes(), "dfont data offset");
+    assert!(bytes.len() > 256, "dfont carries resource data");
+}
+
+#[test]
+fn single_font_to_collection_target_reports_rubys_error() {
+    let ttc = synthetic_ttc_with_outlines();
+    let dir_off = u32::from_be_bytes(ttc[12..16].try_into().unwrap()) as usize;
+    let sfnt = ttc[dir_off..].to_vec();
+    let mut input = prefix(4 /* ttc */, 0, [0; 8]);
+    input.extend_from_slice(&sfnt);
+    let (status, out) = call(&request(OP_CONVERT, &input));
+    assert_eq!(status, FontisanStatus::ConvertFailed as i32);
+    let r = unsafe { out.as_ref().expect("error on failure") };
+    assert!(
+        message(r).contains("Unsupported output format: ttc"),
+        "{}",
+        message(r)
+    );
+    unsafe { fontisan_result_free(out) };
+}

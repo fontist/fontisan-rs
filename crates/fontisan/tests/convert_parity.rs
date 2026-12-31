@@ -249,6 +249,14 @@ fn check(id: &str, key: &str, case: &Value, got: &Got) -> Result<(), String> {
                 if sha(bytes) != want {
                     return Err(format!("sha256 {} != {want}", sha(bytes)));
                 }
+            } else if bytes.starts_with(b"wOFF") {
+                // #192: the WOFF encode is byte-identical to the Ruby tier's
+                // libz output (the pure-Rust zlib 1.3.1 port), so the golden's
+                // raw sha256 must match, not just the decoded tables.
+                let want = case["output"]["sha256"].as_str().unwrap();
+                if sha(bytes) != want {
+                    return Err(format!("woff sha256 {} != {want}", sha(bytes)));
+                }
             } else if bytes.starts_with(b"wOF2") {
                 let want: Vec<BTreeMap<String, String>> =
                     serde_json::from_value(case["decoded_tables"].clone()).unwrap();
