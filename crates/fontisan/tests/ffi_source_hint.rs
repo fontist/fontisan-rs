@@ -126,7 +126,7 @@ fn synthetic_ttc_with_outlines() -> Vec<u8> {
         (b"glyf", vec![0u8; 8]),
     ];
     let mut member = Vec::new();
-    member.extend(0x0001u32.to_be_bytes());
+    member.extend(0x0001_0000u32.to_be_bytes());
     member.extend((tables.len() as u16).to_be_bytes());
     member.extend([0u8; 6]); // searchRange, entrySelector, rangeShift
     let mut body = Vec::new();
