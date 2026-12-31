@@ -315,8 +315,8 @@ fn gen_bitlen(
         let f = tree[n].freq() as u64;
         *opt_len = opt_len.wrapping_add(f.wrapping_mul((bits + xbits as usize) as u64));
         if let Some(st) = stree {
-            *static_len =
-                static_len.wrapping_add(f.wrapping_mul((st[n].len() as usize + xbits as usize) as u64));
+            *static_len = static_len
+                .wrapping_add(f.wrapping_mul((st[n].len() as usize + xbits as usize) as u64));
         }
         h += 1;
     }
@@ -440,16 +440,7 @@ fn build_tree(
     heap[heap_max as usize] = heap[1];
 
     gen_bitlen(
-        tree,
-        max_code,
-        stree,
-        extra,
-        extra_base,
-        max_length,
-        heap,
-        heap_max,
-        bl_count,
-        opt_len,
+        tree, max_code, stree, extra, extra_base, max_length, heap, heap_max, bl_count, opt_len,
         static_len,
     );
     gen_codes(tree, max_code, bl_count);
@@ -915,7 +906,8 @@ impl<'a> Deflater<'a> {
             let avail = self.input.len() - self.in_pos;
             let n = avail.min(more);
             let start = self.strstart + self.lookahead;
-            self.window[start..start + n].copy_from_slice(&self.input[self.in_pos..self.in_pos + n]);
+            self.window[start..start + n]
+                .copy_from_slice(&self.input[self.in_pos..self.in_pos + n]);
             self.in_pos += n;
             self.lookahead += n;
 
@@ -1099,8 +1091,10 @@ impl<'a> Deflater<'a> {
 
             if self.prev_length >= MIN_MATCH && self.match_length <= self.prev_length {
                 let max_insert = self.strstart + self.lookahead - MIN_MATCH;
-                let bflush =
-                    self.tally_dist(self.strstart - 1 - self.prev_match, self.prev_length - MIN_MATCH);
+                let bflush = self.tally_dist(
+                    self.strstart - 1 - self.prev_match,
+                    self.prev_length - MIN_MATCH,
+                );
                 self.lookahead -= self.prev_length - 1;
                 self.prev_length -= 2;
                 loop {

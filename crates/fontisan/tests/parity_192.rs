@@ -44,45 +44,114 @@ fn single_font_to_collection_target_matches_rubys_error() {
             "TestTTF.ttf",
             "glyf",
             vec![
-                (Target::Ttc, "Fontisan::Error", transform("Unsupported output format: ttc")),
-                (Target::Otc, "Fontisan::Error", transform(&not_supported("ttf", "otc", ttf_avail))),
-                (Target::Dfont, "Fontisan::Error", transform("Unsupported output format: dfont")),
+                (
+                    Target::Ttc,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: ttc"),
+                ),
+                (
+                    Target::Otc,
+                    "Fontisan::Error",
+                    transform(&not_supported("ttf", "otc", ttf_avail)),
+                ),
+                (
+                    Target::Dfont,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: dfont"),
+                ),
             ],
         ),
         (
             "TestOTF.otf",
             "CFF",
             vec![
-                (Target::Ttc, "Fontisan::Error", transform(&not_supported("otf", "ttc", otf_avail))),
-                (Target::Otc, "Fontisan::Error", transform("Unsupported output format: otc")),
-                (Target::Dfont, "Fontisan::Error", transform("Unsupported output format: dfont")),
+                (
+                    Target::Ttc,
+                    "Fontisan::Error",
+                    transform(&not_supported("otf", "ttc", otf_avail)),
+                ),
+                (
+                    Target::Otc,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: otc"),
+                ),
+                (
+                    Target::Dfont,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: dfont"),
+                ),
             ],
         ),
         (
             "TestWOFF.woff",
             "CFF in woff",
             vec![
-                (Target::Ttc, "Fontisan::Error", transform(&not_supported("otf", "ttc", otf_avail))),
-                (Target::Otc, "Fontisan::Error", transform("Unsupported output format: otc")),
-                (Target::Dfont, "Fontisan::Error", transform("Unsupported output format: dfont")),
+                (
+                    Target::Ttc,
+                    "Fontisan::Error",
+                    transform(&not_supported("otf", "ttc", otf_avail)),
+                ),
+                (
+                    Target::Otc,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: otc"),
+                ),
+                (
+                    Target::Dfont,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: dfont"),
+                ),
             ],
         ),
         (
             "TestWOFF2.woff2",
             "glyf in woff2",
             vec![
-                (Target::Ttc, "Fontisan::Error", transform("Unsupported output format: ttc")),
-                (Target::Otc, "Fontisan::Error", transform(&not_supported("ttf", "otc", ttf_avail))),
-                (Target::Dfont, "Fontisan::Error", transform("Unsupported output format: dfont")),
+                (
+                    Target::Ttc,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: ttc"),
+                ),
+                (
+                    Target::Otc,
+                    "Fontisan::Error",
+                    transform(&not_supported("ttf", "otc", ttf_avail)),
+                ),
+                (
+                    Target::Dfont,
+                    "Fontisan::Error",
+                    transform("Unsupported output format: dfont"),
+                ),
             ],
         ),
         (
             "TestT1-Regular.pfb",
             "type1",
             vec![
-                (Target::Ttc, "Fontisan::Error", transform(&format!("Transformation failed: {}", not_supported("type1", "ttc", t1_avail)))),
-                (Target::Otc, "Fontisan::Error", transform(&format!("Transformation failed: {}", not_supported("type1", "otc", t1_avail)))),
-                (Target::Dfont, "Fontisan::Error", transform(&format!("Transformation failed: {}", not_supported("type1", "dfont", t1_avail)))),
+                (
+                    Target::Ttc,
+                    "Fontisan::Error",
+                    transform(&format!(
+                        "Transformation failed: {}",
+                        not_supported("type1", "ttc", t1_avail)
+                    )),
+                ),
+                (
+                    Target::Otc,
+                    "Fontisan::Error",
+                    transform(&format!(
+                        "Transformation failed: {}",
+                        not_supported("type1", "otc", t1_avail)
+                    )),
+                ),
+                (
+                    Target::Dfont,
+                    "Fontisan::Error",
+                    transform(&format!(
+                        "Transformation failed: {}",
+                        not_supported("type1", "dfont", t1_avail)
+                    )),
+                ),
             ],
         ),
     ];
