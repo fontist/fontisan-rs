@@ -37,7 +37,7 @@ const MAX_DIST: usize = W_SIZE - MIN_LOOKAHEAD;
 const HASH_BITS: usize = 15;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_MASK: usize = HASH_SIZE - 1;
-const HASH_SHIFT: usize = (HASH_BITS + MIN_MATCH - 1) / MIN_MATCH;
+const HASH_SHIFT: usize = HASH_BITS.div_ceil(MIN_MATCH);
 const WINDOW_SIZE: usize = 2 * W_SIZE;
 const LIT_BUFSIZE: usize = 1 << 14;
 const SYM_END: usize = (LIT_BUFSIZE - 1) * 3;
@@ -143,14 +143,14 @@ fn gen_codes(tree: &mut [CtData], max_code: i32, bl_count: &[u16; MAX_BITS + 1])
         code = (code + bl_count[bits - 1] as u32) << 1;
         next_code[bits] = code as u16;
     }
-    for n in 0..=max_code as usize {
-        let len = tree[n].len() as usize;
+    for node in tree.iter_mut().take(max_code as usize + 1) {
+        let len = node.len() as usize;
         if len == 0 {
             continue;
         }
         let c = next_code[len];
-        next_code[len] = next_code[len].wrapping_add(1);
-        tree[n].set_code(bi_reverse(c as u32, len as i32) as u16);
+        next_code[len] = c.wrapping_add(1);
+        node.set_code(bi_reverse(c as u32, len as i32) as u16);
     }
 }
 
@@ -339,7 +339,6 @@ fn gen_bitlen(
     }
 
     // h is still HEAP_SIZE; recompute the lengths in increasing frequency.
-    let mut h = h;
     for bits in (1..=max_length).rev() {
         let mut n = bl_count[bits];
         while n != 0 {
@@ -725,8 +724,8 @@ impl<'a> Deflater<'a> {
         self.send_bits((lcodes - 257) as u16, 5);
         self.send_bits((dcodes - 1) as u16, 5);
         self.send_bits((blcodes - 4) as u16, 4);
-        for rank in 0..blcodes {
-            let len = self.bl_tree[BL_ORDER[rank]].len();
+        for &code in BL_ORDER.iter().take(blcodes) {
+            let len = self.bl_tree[code].len();
             self.send_bits(len, 3);
         }
         let l_max = lcodes as i32 - 1;
@@ -816,13 +815,12 @@ impl<'a> Deflater<'a> {
             opt_lenb = static_lenb;
         }
 
-        if stored_len + 4 <= opt_lenb as usize && buf_start.is_some() {
+        if let Some(start) = buf_start.filter(|_| stored_len + 4 <= opt_lenb as usize) {
             // _tr_stored_block
             self.send_bits(last as u16, 3);
             self.bi_windup();
             self.put_short(stored_len as u16);
             self.put_short(!(stored_len as u16));
-            let start = buf_start.unwrap();
             let data: Vec<u8> = self.window[start..start + stored_len].to_vec();
             self.out.extend_from_slice(&data);
         } else if static_lenb == opt_lenb {
@@ -875,10 +873,10 @@ impl<'a> Deflater<'a> {
     fn slide_hash(&mut self) {
         let wsize = W_SIZE as u16;
         for m in self.head.iter_mut() {
-            *m = if *m >= wsize { *m - wsize } else { 0 };
+            *m = (*m).saturating_sub(wsize);
         }
         for m in self.prev.iter_mut() {
-            *m = if *m >= wsize { *m - wsize } else { 0 };
+            *m = (*m).saturating_sub(wsize);
         }
     }
 
@@ -964,11 +962,7 @@ impl<'a> Deflater<'a> {
         let scan = self.strstart;
         let mut best_len = self.prev_length;
         let nice_match = NICE_MATCH.min(self.lookahead);
-        let limit = if self.strstart > MAX_DIST {
-            self.strstart - MAX_DIST
-        } else {
-            0
-        };
+        let limit = self.strstart.saturating_sub(MAX_DIST);
         let mut scan_end1 = self.window[scan + best_len - 1];
         let mut scan_end = self.window[scan + best_len];
 
@@ -1182,7 +1176,7 @@ mod tests {
     #[test]
     fn repeated_byte_matches_zlib() {
         // Ruby: Zlib::Deflate.deflate("a" * 100, 6)
-        assert_eq!(hex(&deflate(&vec![b'a'; 100])), "789c4b4ca43d00007a4725e5");
+        assert_eq!(hex(&deflate(&[b'a'; 100])), "789c4b4ca43d00007a4725e5");
     }
 
     #[test]
