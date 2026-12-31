@@ -39,7 +39,8 @@ fn single_font_to_collection_target_matches_rubys_error() {
     let otf_avail = "otf, ttf, type1, woff2, woff, svg";
     let t1_avail = "otf, ttf, woff, woff2, svg";
 
-    let cases: Vec<(&str, &str, Vec<(Target, &str, String)>)> = vec![
+    type Want = (Target, &'static str, String);
+    let cases: Vec<(&str, &str, Vec<Want>)> = vec![
         (
             "TestTTF.ttf",
             "glyf",
