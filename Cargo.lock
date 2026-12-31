@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "fontisan"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "fontisan-ffi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fontisan",
 ]
