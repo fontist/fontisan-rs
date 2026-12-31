@@ -1,15 +1,15 @@
 {
  "otc|fonttools-test-ttc-v2|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "otc|fonttools-test-ttc|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "otc|ttc-4members-shared|CFF ": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "otc|ttc-4members-shared|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "otf|fonttools-test-woff|OS/2": {
   "error": "Conversion failed: Transformation failed: Output validation failed: Required table 'OS/2' is missing"
@@ -147,10 +147,10 @@
   "error": "Conversion failed: Transformation failed: Cannot detect font format: missing both CFF and glyf tables"
  },
  "woff2|fonttools-test-ttc-v2|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "woff2|fonttools-test-ttc|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "woff2|mona-sans-vf-all-axes|gvar": {
   "ok": true
@@ -165,10 +165,10 @@
   "error": "Conversion failed: Transformation failed: Font must have either glyf or CFF/CFF2 table"
  },
  "woff2|ttc-4members-shared|CFF ": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "woff2|ttc-4members-shared|glyf": {
-  "error": "Conversion failed: Cannot detect font format"
+  "error": "Conversion failed: Font has neither glyf nor CFF table"
  },
  "woff|mona-sans-vf-all-axes|gvar": {
   "ok": true
