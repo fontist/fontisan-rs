@@ -62,15 +62,12 @@ pub(crate) fn encode(tables: &Tables) -> Vec<u8> {
     out
 }
 
-/// zlib-format DEFLATE at level 6 through flate2's libz backend - the same
-/// library, level and defaults as the Ruby tier's `Zlib::Deflate.deflate(data,
-/// 6)`, so the WOFF bytes are identical whichever tier serves the conversion.
+/// zlib-format DEFLATE at level 6: the pure-Rust port of zlib 1.3.1's deflate
+/// (`zlib_deflate`), byte-identical to the Ruby tier's
+/// `Zlib::Deflate.deflate(data, 6)`, so the WOFF bytes are equal whichever
+/// tier serves the conversion.
 fn zlib_deflate(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
-    encoder.write_all(data).expect("in-memory deflate");
-    encoder.finish().expect("in-memory deflate")
+    super::zlib_deflate::deflate(data)
 }
 
 #[cfg(test)]

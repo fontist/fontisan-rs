@@ -54,7 +54,8 @@ enum {
 };
 
 #define FONTISAN_OP_ECHO 0u
-/* input = 16-byte prefix (u32 BE target 0 ttf/1 otf/2 woff/3 woff2, u32 BE source hint
+/* input = 16-byte prefix (u32 BE target 0 ttf/1 otf/2 woff/3 woff2/4 ttc/5 otc/6 svg/7 type1/8 dfont,
+ * u32 BE source hint
  * (0 ttc legacy default / 1 ttc / 2 otc: the caller's .ttc/.otc extension decision for a
  * ttcf input — decides copy vs repack), i64 BE timestamp) + font bytes; payload =
  * converted font. Failure message is "<ruby class>: <message>" with status

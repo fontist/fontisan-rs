@@ -507,7 +507,73 @@ fn has_outlines(tables: &Tables) -> bool {
         .any(|(t, _)| t == b"glyf" || t == b"CFF " || t == b"CFF2")
 }
 
-/// `CollectionConverter#convert` for `target` in {ttc, otc, woff2}.
+/// `Collection::DfontBuilder#build` (#192): a resource-fork container with
+/// one `sfnt` resource per member. Each member is serialized with
+/// `FontWriter.write_font(tables, sfnt_version: detect_sfnt_version(tables))`,
+/// appended after a 240-byte pad (data section starts at file offset 256) as
+/// a 4-byte big-endian length prefix plus the SFNT bytes; the resource map
+/// lists one `sfnt` type with one 12-byte reference per member.
+fn build_dfont(members: &[Member]) -> Vec<u8> {
+    let binaries: Vec<Vec<u8>> = members
+        .iter()
+        .map(|m| {
+            let version = if super::has(&m.tables, b"CFF ") || super::has(&m.tables, b"CFF2") {
+                SFNT_OTTO
+            } else {
+                SFNT_TRUETYPE
+            };
+            super::write_font(&m.tables, version)
+        })
+        .collect();
+
+    let mut data = vec![0u8; 240];
+    for b in &binaries {
+        data.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        data.extend_from_slice(b);
+    }
+    let data_length = data.len();
+    // map header (28) + type count (2) + one type entry (8) + references (12 each)
+    let map_size = 28 + 2 + 8 + binaries.len() * 12;
+    let header16 = |map_len: usize| -> Vec<u8> {
+        let mut h = Vec::with_capacity(16);
+        h.extend_from_slice(&256u32.to_be_bytes()); // resource_data_offset
+        h.extend_from_slice(&((16 + data_length) as u32).to_be_bytes()); // resource_map_offset
+        h.extend_from_slice(&(data_length as u32).to_be_bytes());
+        h.extend_from_slice(&(map_len as u32).to_be_bytes());
+        h
+    };
+
+    let mut map = Vec::with_capacity(map_size);
+    map.extend_from_slice(&header16(map_size));
+    map.extend_from_slice(&[0u8; 8]); // next resource map handle, file ref num, attributes
+    map.extend_from_slice(&28u16.to_be_bytes()); // offset to type list
+    let type_list_size = 2 + 8 + binaries.len() * 12;
+    let name_list_offset = 28 + type_list_size;
+    map.extend_from_slice(&(name_list_offset as u16).to_be_bytes());
+    map.extend_from_slice(&0u16.to_be_bytes()); // 1 type - 1
+    map.extend_from_slice(b"sfnt");
+    map.extend_from_slice(&((binaries.len() - 1) as u16).to_be_bytes());
+    map.extend_from_slice(&10u16.to_be_bytes()); // offset to reference list
+    let mut current_offset: u32 = 0;
+    for (i, b) in binaries.iter().enumerate() {
+        map.extend_from_slice(&(128u16 + i as u16).to_be_bytes());
+        map.extend_from_slice(&0xffffu16.to_be_bytes()); // name offset: -1
+        map.push(0); // attributes
+        let off = current_offset.to_be_bytes();
+        map.extend_from_slice(&off[1..4]); // 24-bit offset in the data section
+        map.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        current_offset += 4 + b.len() as u32;
+    }
+    debug_assert_eq!(map.len(), map_size);
+
+    let mut out = Vec::with_capacity(16 + data_length + map.len());
+    out.extend_from_slice(&header16(map_size));
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&map);
+    out
+}
+
+/// `CollectionConverter#convert` for `target` in {ttc, otc, woff2, dfont}.
 pub(crate) fn convert(
     input: &[u8],
     source: Source,
@@ -518,7 +584,7 @@ pub(crate) fn convert(
         (Source::Ttc, Target::Ttc)
         | (Source::Otc, Target::Otc)
         | (Source::Woff2Collection, Target::Woff2) => Ok(input.to_vec()),
-        (_, Target::Ttc | Target::Otc | Target::Woff2) => {
+        (_, Target::Ttc | Target::Otc | Target::Woff2 | Target::Dfont) => {
             let members = match source {
                 Source::Ttc | Source::Otc => ttc_members(input)?,
                 Source::Woff2Collection => woff2_members(input)?,
@@ -531,10 +597,10 @@ pub(crate) fn convert(
                     "Conversion failed: Cannot detect font format",
                 ));
             }
-            if target == Target::Woff2 {
-                encode_woff2_collection(&members, timestamp)
-            } else {
-                Ok(build_ttc(&members))
+            match target {
+                Target::Woff2 => encode_woff2_collection(&members, timestamp),
+                Target::Dfont => Ok(build_dfont(&members)),
+                _ => Ok(build_ttc(&members)),
             }
         }
         _ => Err(ConvertError::new(

@@ -1,35 +1,80 @@
-//! The engine's WOFF encode is NOT byte-identical to the Ruby tier's: its
-//! pure-Rust DEFLATE (zlib-rs) produces different streams than the libz the
-//! Ruby tier links, and the no-C rule bans linking libz. The gates therefore
-//! keep `convert to: :woff` with Ruby; this test pins the engine's own
-//! deterministic bytes so any encoder change is visible, and documents the
-//! divergence the day a byte-exact pure-Rust deflate exists.
+//! WOFF encode byte parity with the Ruby tier (#192).
+//!
+//! The Ruby tier's `Converters::WoffWriter` compresses each table with libz's
+//! `Zlib::Deflate.deflate(data, 6)` (zlib 1.3.1). The engine compresses with
+//! the pure-Rust port of zlib 1.3.1's level-6 deflate in
+//! `convert::zlib_deflate` (the no-C rule bans linking libz), so the streams
+//! are byte-identical whichever tier serves the conversion. The vectors below
+//! are Ruby's exact output for these corpus fonts (timestamp 1_735_689_600;
+//! WOFF 1.0 carries no timestamp).
 
 mod common;
 
 use common::corpus;
 use fontisan::convert::{SourceType, Target, convert};
+use sha2::{Digest, Sha256};
+
+struct Vector {
+    input: &'static str,
+    size: usize,
+    sha256: &'static str,
+}
+
+const WOFF_VECTORS: &[Vector] = &[
+    Vector {
+        input: "TestTTF.ttf",
+        size: 1416,
+        sha256: "8df8ceea2ba3eac191a0611622c56c0aede753e18a3d2a1d850b6d5627e49334",
+    },
+    Vector {
+        input: "TestOTF.otf",
+        size: 1356,
+        sha256: "45506d5c1e158c123f0287f2cde81f1ba7b4ef986cb21b4d41feb14d70adc45b",
+    },
+    Vector {
+        input: "TestWOFF.woff",
+        size: 1356,
+        sha256: "d921dbc2b6c1ad0c79e04fbbd822f887974ecde50bcfd38c16cf26b1f8b2550b",
+    },
+    Vector {
+        input: "TestWOFF2.woff2",
+        size: 1388,
+        sha256: "09f9d43434f78df2402682ee2fe809121a0f2f7ffd41f755e651548521f52612",
+    },
+    Vector {
+        input: "SourceSans3-Regular.ttf",
+        size: 201_024,
+        sha256: "8e76c4dd90d18d3dab30da4c1d810af1f199e3c6c39d5da94c50bc5c1aa5bd8f",
+    },
+    Vector {
+        input: "SourceSans3-Regular.otf",
+        size: 195_632,
+        sha256: "5e8c4c30a282edc27e8ec7be7661d9a76a359b66326392108f05bad057c927cd",
+    },
+];
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 #[test]
-fn woff_encode_pins_the_engine_bytes() {
+fn woff_encode_matches_ruby_byte_for_byte() {
     let Some(dir) = corpus() else {
         return;
     };
-    let input = std::fs::read(dir.join("fonts").join("TestTTF.ttf")).expect("corpus ttf");
-    let out = convert(&input, Target::Woff, SourceType::Ttc, 1_735_689_600).expect("converts");
-    assert_eq!(out.len(), 1404);
-    assert_eq!(
-        sha(&out),
-        [
-            0x26, 0x06, 0xa1, 0x2b, 0x83, 0xe0, 0x5c, 0xed, 0x42, 0x63, 0xcb, 0x7c, 0xeb, 0x08,
-            0x0d, 0x6e, 0x52, 0xca, 0xe2, 0x2c, 0x4b, 0x2f, 0xad, 0x4a, 0x8d, 0xdc, 0x61, 0x3c,
-            0xa5, 0xcf, 0x69, 0x00,
-        ],
-        "engine woff bytes (deterministic; the gate keeps the target with Ruby)"
-    );
-}
-
-fn sha(b: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(b).into()
+    for v in WOFF_VECTORS {
+        let path = dir.join("fonts").join(v.input);
+        let Some(input) = std::fs::read(&path).ok() else {
+            // A font the corpus tier did not fetch (the large tier) is skipped.
+            eprintln!("SKIPPED: {} not in the corpus", v.input);
+            continue;
+        };
+        let out = convert(&input, Target::Woff, SourceType::Ttc, 1_735_689_600)
+            .unwrap_or_else(|e| panic!("{}: {}", v.input, e.message));
+        assert_eq!(out.len(), v.size, "{}: size", v.input);
+        assert_eq!(sha_hex(&out), v.sha256, "{}: sha256", v.input);
+    }
 }

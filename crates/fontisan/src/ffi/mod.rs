@@ -111,7 +111,7 @@ impl FontisanHeader {
 /// Operations. `Echo` exists to exercise the scaffolding; real ops come in 1g.
 pub const OP_ECHO: u32 = 0;
 /// Convert. `input` = 16-byte prefix (u32 BE target: 0 ttf, 1 otf, 2 woff,
-/// 3 woff2, 4 ttc, 5 otc (collection sources); u32 BE source hint: 0 ttc (the
+/// 3 woff2, 4 ttc, 5 otc, 6 svg, 7 type1, 8 dfont; u32 BE source hint: 0 ttc (the
 /// legacy default), 1 ttc, 2 otc — Ruby's `.ttc`/`.otc` extension decision
 /// for a `ttcf` input, #192 gap 7; i64 BE timestamp) followed by the font bytes.
 /// Payload: the converted font.

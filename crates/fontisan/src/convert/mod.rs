@@ -17,6 +17,7 @@ mod type1_to_sfnt;
 mod variation;
 mod woff1;
 mod writer;
+mod zlib_deflate;
 
 pub mod woff2;
 
@@ -126,6 +127,9 @@ pub enum Target {
     Svg = 6,
     /// Type 1 (PFB) (#192 gap 4, stage 2): `format:type1` for sfnt sources.
     Type1 = 7,
+    /// Apple dfont (#192): `format:dfont` for collection sources; a single
+    /// font raises Ruby's `Unsupported output format: dfont`.
+    Dfont = 8,
 }
 
 impl Target {
@@ -139,6 +143,7 @@ impl Target {
             5 => Some(Self::Otc),
             6 => Some(Self::Svg),
             7 => Some(Self::Type1),
+            8 => Some(Self::Dfont),
             _ => None,
         }
     }
@@ -197,6 +202,54 @@ fn tables_of_with(sfnt: &[u8], lenient: bool) -> Result<(u32, Tables), ConvertEr
 
 fn has(tables: &Tables, tag: &[u8; 4]) -> bool {
     tables.iter().any(|(t, _)| t == tag)
+}
+
+/// Ruby's error for `Reference.convert(single_font, to: :ttc/:otc/:dfont)`,
+/// from `TransformationPipeline#convert_format` + `FormatConverter` +
+/// `OutputWriter`: a target whose outline family matches the source's (or
+/// `dfont`, which the pipeline passes straight to the writer) fails in
+/// `OutputWriter#write` with `Unsupported output format`; a cross-outline
+/// pair fails in `FormatConverter#validate_conversion_supported!` listing the
+/// source format's supported targets in conversion_matrix order.
+fn single_to_collection_error(tables: &Tables, target: Target) -> ConvertError {
+    let target_name = match target {
+        Target::Ttc => "ttc",
+        Target::Otc => "otc",
+        Target::Dfont => "dfont",
+        _ => unreachable!("single_to_collection_error: not a collection target"),
+    };
+    // `needs_outline_conversion?` maps ttc -> :glyf, otc -> :cff, dfont ->
+    // nil and picks the source outline with `tables.key?("glyf") ? :glyf :
+    // :cff`.
+    let source_glyf = has(tables, b"glyf");
+    let no_outline_conversion = match target {
+        Target::Ttc => source_glyf,
+        Target::Otc => !source_glyf,
+        Target::Dfont => true,
+        _ => unreachable!(),
+    };
+    if no_outline_conversion {
+        return ConvertError::transform(format!("Unsupported output format: {target_name}"));
+    }
+    // FormatConverter#detect_format checks CFF/CFF2 before glyf.
+    let source_format = if has(tables, b"CFF ") || has(tables, b"CFF2") {
+        "otf"
+    } else if source_glyf {
+        "ttf"
+    } else {
+        return ConvertError::transform(
+            "Cannot detect font format: missing both CFF and glyf tables",
+        );
+    };
+    let available = if source_format == "otf" {
+        "otf, ttf, type1, woff2, woff, svg"
+    } else {
+        "ttf, otf, type1, woff2, woff, svg"
+    };
+    ConvertError::transform(format!(
+        "Conversion from {source_format} to {target_name} is not supported. \
+         Available targets for {source_format}: {available}"
+    ))
 }
 
 /// Ruby's `OutlineConverter#validate_source_tables`: `head`, `hhea`, `maxp`, in that order.
@@ -290,6 +343,7 @@ pub fn convert_with_options(
             Target::Otc => "otc",
             Target::Svg => "svg",
             Target::Type1 => "type1",
+            Target::Dfont => "dfont",
         };
         return match target {
             Target::Otf => type1_to_sfnt::convert_to_otf(input),
@@ -297,32 +351,43 @@ pub fn convert_with_options(
             Target::Woff | Target::Woff2 | Target::Svg => Err(ConvertError::transform(format!(
                 "Transformation failed: No strategy available for type1 → {target_name}"
             ))),
-            Target::Ttc | Target::Otc | Target::Type1 => Err(ConvertError::transform(format!(
-                "Transformation failed: Conversion from type1 to {target_name} is not supported. \
-                 Available targets for type1: otf, ttf, woff, woff2, svg"
-            ))),
+            Target::Ttc | Target::Otc | Target::Type1 | Target::Dfont => {
+                Err(ConvertError::transform(format!(
+                    "Transformation failed: Conversion from type1 to {target_name} is not supported. \
+                     Available targets for type1: otf, ttf, woff, woff2, svg"
+                )))
+            }
         };
     }
     if format == Some(Format::Dfont) {
-        // Ruby routes a dfont source through CollectionConverter, which
-        // rejects single-font targets; the collection targets fail inside
-        // unpack_dfont (load_from_binary does not exist) and stay on Ruby.
-        return Err(ConvertError::new(
-            "ArgumentError",
-            format!(
-                "Target format {} is not a collection format. Use ttc, otc, or dfont for collection conversion.",
-                match target {
-                    Target::Ttf => "ttf",
-                    Target::Otf => "otf",
-                    Target::Woff => "woff",
-                    Target::Woff2 => "woff2",
-                    Target::Type1 => "type1",
-                    Target::Ttc => "ttc",
-                    Target::Otc => "otc",
-                    Target::Svg => "svg",
-                }
+        // Ruby's ConvertCommand#collection_file? treats a dfont as a
+        // collection: single-font targets raise ArgumentError from
+        // collection_type_from_format, and the collection targets (ttc, otc,
+        // dfont and woff2, which maps to woff2_collection) fail inside
+        // unpack_dfont, where FontLoader.load_from_binary does not exist.
+        return Err(match target {
+            Target::Ttc | Target::Otc | Target::Woff2 | Target::Dfont => ConvertError::new(
+                ERROR_CLASS,
+                "Conversion failed: undefined method 'load_from_binary' for class Fontisan::FontLoader",
             ),
-        ));
+            _ => ConvertError::new(
+                "ArgumentError",
+                format!(
+                    "Target format {} is not a collection format. Use ttc, otc, or dfont for collection conversion.",
+                    match target {
+                        Target::Ttf => "ttf",
+                        Target::Otf => "otf",
+                        Target::Woff => "woff",
+                        Target::Woff2 => "woff2",
+                        Target::Type1 => "type1",
+                        Target::Ttc => "ttc",
+                        Target::Otc => "otc",
+                        Target::Svg => "svg",
+                        Target::Dfont => "dfont",
+                    }
+                ),
+            ),
+        });
     }
     if matches!(format, Some(Format::Ttc | Format::Otc)) || woff2_collection {
         let source = if woff2_collection {
@@ -334,11 +399,6 @@ pub fn convert_with_options(
             }
         };
         return collection::convert(input, source, target, timestamp);
-    }
-    if matches!(target, Target::Ttc | Target::Otc) {
-        return Err(ConvertError::transform(
-            "Target format is not a collection format for a single font",
-        ));
     }
     // end 1h-coll
     let sfnt_bytes: Vec<u8>;
@@ -365,6 +425,14 @@ pub fn convert_with_options(
     } else {
         tables_of(raw)?
     };
+    // A single font to a collection format (#192): the Ruby pipeline never
+    // converts outlines for these targets and then rejects the target in its
+    // OutputWriter ("Unsupported output format: <target>"), unless the target
+    // implies a different outline family, in which case FormatConverter
+    // rejects the pair first. `dfont` is never an OutputWriter format.
+    if matches!(target, Target::Ttc | Target::Otc | Target::Dfont) {
+        return Err(single_to_collection_error(&tables, target));
+    }
     // Ruby's `FormatDetector#variation_type`: `:static` unless fvar is
     // present; gvar wins over CFF2. A variable font preserves its variation
     // when the target can carry it (format conversion converts gvar <-> CFF2
@@ -492,7 +560,7 @@ pub fn convert_with_options(
             }
             Ok(write_font(&tables, version))
         }
-        Target::Ttc | Target::Otc => unreachable!("handled above"),
+        Target::Ttc | Target::Otc | Target::Dfont => unreachable!("handled above"),
         Target::Woff2 => {
             // A variable source encodes its tables (variation preserved),
             // not the raw input.
