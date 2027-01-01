@@ -1,18 +1,22 @@
 //! `ot_maxp` (Ruby `MaxpCheck`).
-use crate::audit::ruby::{hex, need};
+use crate::audit::ruby::hex;
 use crate::audit::types::{CheckError, Issue, Severity};
 use crate::sfnt::Font;
 
 pub const CODE: &str = "ot_maxp";
 
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if !font.has_table("maxp") {
+    if !font.has_edition5_table("maxp") {
         return Ok(vec![]);
     }
-    let maxp = need(font.maxp(), "version_raw")?;
+    let maxp = font
+        .maxp_profile()
+        .map_err(crate::audit::ruby::check_error)?
+        .ok_or_else(|| crate::audit::ruby::nil_method("version_raw"))?;
     let mut v = Vec::new();
     let raw = i64::from(maxp.version_raw);
-    let truetype = font.has_table("glyf");
+    let truetype = font.has_edition5_table("glyf");
+    let extended = font.has_table("MAXP");
     if truetype && raw != 0x0001_0000 {
         v.push(
             Issue::new(
@@ -40,11 +44,12 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
     let n = maxp.num_glyphs;
     if n < 1 {
+        let limit = if extended { 0xFF_FFFF } else { 65535 };
         v.push(
             Issue::new(
                 CODE,
                 Severity::Error,
-                format!("maxp.numGlyphs is {n} but must be between 1 and 65535"),
+                format!("maxp.numGlyphs is {n} but must be between 1 and {limit}"),
             )
             .at("maxp.num_glyphs"),
         );

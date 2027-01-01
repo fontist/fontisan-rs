@@ -31,6 +31,10 @@ pub struct Point {
     /// TrueType on-curve flag. An off-curve point implies the standard
     /// quadratic midpoint with its neighbours.
     pub on_curve: bool,
+    /// The 5th edition `CUBIC` simple-glyph flag (0x80): an off-curve point
+    /// is a cubic Bézier control point. Always false for CFF contours and for
+    /// `glyf` format 0 points.
+    pub cubic: bool,
 }
 
 const FLAG_ON_CURVE: u8 = 0x01;
@@ -39,6 +43,8 @@ const FLAG_Y_SHORT: u8 = 0x04;
 const FLAG_REPEAT: u8 = 0x08;
 const FLAG_X_SAME_OR_POSITIVE: u8 = 0x10;
 const FLAG_Y_SAME_OR_POSITIVE: u8 = 0x20;
+/// ISO/IEC 14496-22:2026 5.2.8: off-curve point belongs to a cubic segment.
+const FLAG_CUBIC: u8 = 0x80;
 
 const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
 const ARGS_ARE_XY_VALUES: u16 = 0x0002;
@@ -46,6 +52,8 @@ const WE_HAVE_A_SCALE: u16 = 0x0008;
 const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+/// ISO/IEC 14496-22:2026 5.2.8: the component glyph id is 24-bit.
+const GID_IS_24_BIT: u16 = 0x2000;
 
 /// The composite nesting cap. Real fonts stay flat; the cap only turns a
 /// cyclic or pathological component graph into a refusal.
@@ -208,6 +216,7 @@ fn read_points(bytes: &[u8], count: usize) -> Result<Vec<Point>, String> {
             x: xs[i],
             y,
             on_curve: flag & FLAG_ON_CURVE != 0,
+            cubic: flag & FLAG_CUBIC != 0,
         });
     }
     Ok(points)
@@ -228,9 +237,18 @@ fn decode_composite(
         let flags = cursor
             .u16()
             .map_err(|e| read_failed("component flags", e))?;
-        let component_id = cursor
-            .u16()
-            .map_err(|e| read_failed("component glyph index", e))?;
+        let component_id: u32 = if flags & GID_IS_24_BIT != 0 {
+            let b = cursor
+                .bytes(3)
+                .map_err(|e| read_failed("component glyph index", e))?;
+            (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2])
+        } else {
+            u32::from(
+                cursor
+                    .u16()
+                    .map_err(|e| read_failed("component glyph index", e))?,
+            )
+        };
         let args_are_words = flags & ARG_1_AND_2_ARE_WORDS != 0;
         let args_are_xy = flags & ARGS_ARE_XY_VALUES != 0;
         if !args_are_xy {
@@ -298,7 +316,7 @@ fn decode_composite(
                     .map_err(|e| read_failed("component transform d", e))?,
             );
         }
-        if let Some(outline) = decode_glyph(glyphs, usize::from(component_id), depth + 1)? {
+        if let Some(outline) = decode_glyph(glyphs, component_id as usize, depth + 1)? {
             for contour in outline.contours {
                 let transformed = contour
                     .points
@@ -309,6 +327,7 @@ fn decode_composite(
                             x: (a * px + c * py + f64::from(dx)).round() as i32,
                             y: (b * px + d * py + f64::from(dy)).round() as i32,
                             on_curve: p.on_curve,
+                            cubic: p.cubic,
                         }
                     })
                     .collect();
@@ -360,17 +379,20 @@ mod tests {
                 Point {
                     x: 0,
                     y: -200,
-                    on_curve: true
+                    on_curve: true,
+                    cubic: false
                 },
                 Point {
                     x: 500,
                     y: 700,
-                    on_curve: true
+                    on_curve: true,
+                    cubic: false
                 },
                 Point {
                     x: 0,
                     y: -200,
-                    on_curve: true
+                    on_curve: true,
+                    cubic: false
                 },
             ]
         );
@@ -432,7 +454,8 @@ mod tests {
             Point {
                 x: 0,
                 y: 0,
-                on_curve: true
+                on_curve: true,
+                cubic: false
             }
         );
         assert_eq!(
@@ -440,7 +463,8 @@ mod tests {
             Point {
                 x: 100,
                 y: 100,
-                on_curve: false
+                on_curve: false,
+                cubic: false
             }
         );
         assert_eq!(
@@ -448,7 +472,8 @@ mod tests {
             Point {
                 x: 100,
                 y: 200,
-                on_curve: true
+                on_curve: true,
+                cubic: false
             }
         );
     }
@@ -480,7 +505,8 @@ mod tests {
             Point {
                 x: 40,
                 y: -150,
-                on_curve: true
+                on_curve: true,
+                cubic: false
             }
         );
     }

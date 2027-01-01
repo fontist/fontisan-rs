@@ -69,6 +69,15 @@ pub const HINTING_BYTECODE_REGISTRY: &[(&str, CheckFn)] =
 /// goldens stay unchanged; reached through `check_by_code` and the `strict`
 /// profile's `strict_spec` check.
 pub const IFT_REGISTRY: &[(&str, CheckFn)] = &[(ift::CODE, ift::run)];
+/// The opt-in `edition5` check (ISO/IEC 14496-22:2026): kept out of
+/// [`REGISTRY`] so the Ruby-parity audit profiles stay unchanged; reached
+/// through `check_by_code` and [`validate_edition5`].
+pub const EDITION5_REGISTRY: &[(&str, CheckFn)] = &[(edition5::CODE, edition5::run)];
+
+/// Runs the 5th-edition validation check and returns its issues.
+pub fn validate_edition5(font: &Font<'_>) -> Vec<Issue> {
+    edition5::run(font).unwrap_or_else(|e| vec![e.into_issue(edition5::CODE)])
+}
 
 /// Codes owned by this card's registered checks (parity compares only these).
 pub fn registered_codes() -> Vec<&'static str> {
@@ -85,6 +94,7 @@ pub fn check_by_code(code: &str) -> Option<CheckFn> {
         .chain(STRICT_REGISTRY.iter())
         .chain(HINTING_BYTECODE_REGISTRY.iter())
         .chain(IFT_REGISTRY.iter())
+        .chain(EDITION5_REGISTRY.iter())
         .find(|(c, _)| *c == code)
         .map(|(_, f)| *f)
 }

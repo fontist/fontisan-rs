@@ -15,6 +15,7 @@ mod axis;
 mod bytes;
 mod cff2;
 mod colr;
+mod edition5;
 mod feature_variations;
 mod gdef;
 mod gpos;
@@ -154,6 +155,12 @@ pub(crate) fn instance_tables(
             "Missing required variation table: fvar",
         ));
     };
+    // ISO/IEC 14496-22:2026 (5th edition): VARC composites, cubic/conic
+    // glyf outlines, avar version 2 and the uppercase extended tables are
+    // instanced through the skrifa-backed edition-5 path.
+    if edition5::needs_edition5(tables) {
+        return edition5::instance_tables_edition5(tables, coords);
+    }
     if get(tables, b"CFF2").is_some() {
         return cff2::instance_tables_cff2(tables, coords);
     }

@@ -7,6 +7,7 @@ pub(crate) mod cmap;
 mod colr;
 mod cpal;
 mod cursor;
+pub mod edition5;
 mod error;
 mod font;
 mod gdef;
@@ -32,6 +33,12 @@ pub use colr::{
     VarColorLine, VarColorStop, f2dot14_to_f64, fixed_to_f64,
 };
 pub use cpal::{Cpal, CpalColor};
+pub use edition5::{
+    Affine, Condition, Dmap, DmapFormat15, Edition5Features, Edition5Issue, GvarExtended,
+    GvarGlyphHeaderExtended, HheaExtended, HheaProfile, HmtxProfile, LongVerMetric, MaxpExtended,
+    MaxpProfile, MultiItemVariationStore, UvsLookup, UvsMapping24, UvsSelectorRecord, VarTransform,
+    Varc, VarcComponent, VarcCoverage, VheaExtended, VheaLegacy, VheaProfile, VmtxProfile,
+};
 pub use error::{Error, ErrorClass};
 pub use font::{
     Font, Format, LoadingMode, METADATA_TABLES, Options, TableEntry, TableSummary, detect_format,
@@ -62,8 +69,9 @@ pub use shape::{
 pub use stat::Stat;
 pub use tables::{Head, Hhea, Maxp, Name, NameRecord, Os2, Post, Snapshot, Value};
 pub use variations::{
-    Avar, AxisValue, DigestFailure, Fvar, FvarAxis, FvarInstance, GvarDigest, HvarDigest,
-    IvsDigest, MapDigest, MvarDigest, MvarRecord, StatAxis, StatDigest,
+    Avar, Avar2, AxisValue, DigestFailure, Fvar, FvarAxis, FvarInstance, GvarDigest, HvarDigest,
+    ItemVariationData, ItemVariationStore, IvsDigest, MapDigest, MvarDigest, MvarRecord, StatAxis,
+    StatDigest,
 };
 pub use woff2_view::Woff2Header;
 

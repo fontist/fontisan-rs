@@ -2,7 +2,7 @@
 //! face's typed tables. Every generic model requirement evaluates through here;
 //! a check never reaches for raw table bytes.
 use crate::audit::CheckError;
-use crate::sfnt::{Font, Head, Hhea, Maxp, Name, Os2, Post};
+use crate::sfnt::{Font, Head, HheaProfile, MaxpProfile, Name, Os2, Post};
 
 /// A value read from the typed model by [`table_field`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,13 +76,13 @@ pub fn table_field(
             .map_err(fail)?
             .and_then(|t| head_field(&t, field))),
         "hhea" => Ok(font
-            .hhea()
+            .hhea_profile()
             .map_err(fail)?
-            .and_then(|t| hhea_field(&t, field))),
+            .and_then(|t| hhea_profile_field(&t, field))),
         "maxp" => Ok(font
-            .maxp()
+            .maxp_profile()
             .map_err(fail)?
-            .and_then(|t| maxp_field(&t, field))),
+            .and_then(|t| maxp_profile_field(&t, field))),
         "OS/2" => Ok(font.os2().map_err(fail)?.and_then(|t| os2_field(&t, field))),
         "post" => Ok(font
             .post()
@@ -119,7 +119,7 @@ fn head_field(t: &Head, field: &str) -> Option<ModelValue> {
     }
 }
 
-fn hhea_field(t: &Hhea, field: &str) -> Option<ModelValue> {
+fn hhea_profile_field(t: &HheaProfile, field: &str) -> Option<ModelValue> {
     match field {
         "version_raw" => int(t.version_raw),
         "ascent" => int(t.ascent),
@@ -148,7 +148,7 @@ const MAXP_V1_FIELDS: [&str; 13] = [
     "max_component_depth",
 ];
 
-fn maxp_field(t: &Maxp, field: &str) -> Option<ModelValue> {
+fn maxp_profile_field(t: &MaxpProfile, field: &str) -> Option<ModelValue> {
     match field {
         "version_raw" => return int(t.version_raw),
         "num_glyphs" => return int(t.num_glyphs),

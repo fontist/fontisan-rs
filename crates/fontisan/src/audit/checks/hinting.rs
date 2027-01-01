@@ -19,7 +19,7 @@ pub const CODE: &str = "hinting";
 const OTTO: u32 = 0x4F54_544F;
 
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if font.has_table("glyf") {
+    if font.has_edition5_table("glyf") {
         truetype(font)
     } else if font.has_table("CFF ") || font.has_table("CFF2") {
         cff(font)
@@ -47,8 +47,13 @@ fn no_program(table: &str) -> Issue {
 fn truetype(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let mut issues = Vec::new();
     let has_fpgm = font.has_table("fpgm");
-    if has_fpgm && font.table_nonempty("glyf") {
-        let maxp = need(font.maxp(), "version_1_0?")?;
+    let glyf_tag = if font.has_table("GLYF") {
+        "GLYF"
+    } else {
+        "glyf"
+    };
+    if has_fpgm && font.table_nonempty(glyf_tag) {
+        let maxp = need(font.maxp_profile(), "version_1_0?")?;
         if let Some(v1) = maxp.v1 {
             let (zones, stack) = (v1[4], v1[9]);
             if font.table_nonempty("fpgm") && stack == 0 {

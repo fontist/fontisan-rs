@@ -9,7 +9,7 @@ mod avar;
 mod digests;
 mod fvar;
 
-pub use avar::Avar;
+pub use avar::{Avar, Avar2, ItemVariationData, ItemVariationStore};
 pub use digests::{
     AxisValue, DigestFailure, GvarDigest, HvarDigest, IvsDigest, MapDigest, MvarDigest, MvarRecord,
     StatAxis, StatDigest,

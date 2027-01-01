@@ -19,14 +19,19 @@ use crate::sfnt::Font;
 pub const CODE: &str = "ot_glyf";
 
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if !(font.has_table("glyf") && font.has_table("loca")) {
+    if !(font.has_edition5_table("glyf") && font.has_edition5_table("loca")) {
         return Ok(Vec::new());
     }
+    let glyf_tag = if font.has_table("GLYF") {
+        "GLYF"
+    } else {
+        "glyf"
+    };
     // `glyf = font.table("glyf")` is nil past EOF.
-    if !font.table_readable("glyf") {
+    if !font.table_readable(glyf_tag) {
         return Ok(Vec::new());
     }
-    let num_glyphs = match font.maxp().map_err(check_error)? {
+    let num_glyphs = match font.maxp_profile().map_err(check_error)? {
         Some(m) => m.num_glyphs,
         None => 0,
     };

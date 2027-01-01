@@ -14,7 +14,7 @@ use crate::sfnt::Font;
 pub const CODE: &str = "format_round_trip";
 
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    let target = if font.has_table("glyf") {
+    let target = if font.has_edition5_table("glyf") {
         Target::Otf
     } else if font.has_table("CFF ") || font.has_table("CFF2") {
         Target::Ttf
@@ -32,16 +32,19 @@ fn label(target: Target) -> &'static str {
 }
 
 fn glyph_count(font: &Font<'_>) -> u64 {
-    if !font.has_table("maxp") {
+    if !font.has_edition5_table("maxp") {
         return 0;
     }
-    font.maxp()
-        .ok()
-        .flatten()
-        .map_or(0, |m| u64::from(m.num_glyphs))
+    font.glyph_count().ok().flatten().map_or(0, u64::from)
 }
 
 fn codepoints(font: &Font<'_>) -> BTreeSet<u32> {
+    if font.has_table("DMAP") {
+        return font
+            .effective_mappings()
+            .map(|m| m.into_iter().map(|(cp, _)| cp).collect())
+            .unwrap_or_default();
+    }
     if !font.has_table("cmap") {
         return BTreeSet::new();
     }

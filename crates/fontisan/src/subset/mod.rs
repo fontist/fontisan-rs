@@ -667,15 +667,23 @@ pub fn glyph_ids_for(
     .map_err(crate::t1::glyph_surface_if_type1)
     .map_err(|e| SubsetError::new(e.class.ruby_name(), e.message.clone()))?;
     // Ruby's `gids_for` raises MissingTableError for an absent cmap (reference.rb).
-    let map: std::collections::BTreeMap<u32, u32> = match font.cmap() {
-        Ok(None) => {
-            return Err(SubsetError::new(
-                "Fontisan::MissingTableError",
-                "Required table 'cmap' not found in font",
-            ));
+    // A 5th-edition font may carry DMAP instead of (or before) cmap.
+    let map: std::collections::BTreeMap<u32, u32> = if font.has_table("DMAP") {
+        font.effective_mappings()
+            .map_err(|e| SubsetError::new(e.class.ruby_name(), e.message))?
+            .into_iter()
+            .collect()
+    } else {
+        match font.cmap() {
+            Ok(None) => {
+                return Err(SubsetError::new(
+                    "Fontisan::MissingTableError",
+                    "Required table 'cmap' not found in font",
+                ));
+            }
+            Ok(Some(c)) => c.mappings().into_iter().collect(),
+            Err(_) => Default::default(),
         }
-        Ok(Some(c)) => c.mappings().into_iter().collect(),
-        Err(_) => Default::default(),
     };
     let gids: BTreeSet<u32> = codepoints
         .iter()

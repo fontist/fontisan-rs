@@ -30,6 +30,7 @@ use fontisan::audit::Severity;
 use fontisan::convert::woff2::encode_woff2_with_quality;
 use fontisan::convert::{self as convert_mod, SourceType, Target};
 use fontisan::ffi::{self, FontisanHeader, FontisanRequest, FontisanResult, FontisanStatus};
+use fontisan::sfnt::edition5;
 use fontisan::sfnt::{Font, Format, LoadingMode, Options, detect_format, face_count};
 use fontisan::{instance, subset, validation, woff};
 use std::collections::BTreeMap;
@@ -144,6 +145,56 @@ pub fn font_variations(data: &[u8]) {
         let _ = (font.gvar_digest(), font.hvar_digest(), font.vvar_digest());
         let _ = (font.mvar_digest(), font.stat_digest());
     });
+}
+
+/// ISO/IEC 14496-22:2026 (5th edition): the VARC/avar2/extended-table/cubic
+/// parsers, the selected profiles, the edition-5 validation check and the
+/// OP_EDITION5 C ABI op.
+pub fn edition5(data: &[u8]) {
+    let _ = edition5::Varc::parse_bytes(data);
+    let _ = fontisan::sfnt::Avar::parse_bytes(data);
+    let _ = edition5::Dmap::parse_bytes(data);
+    let _ = edition5::GvarExtended::parse_bytes(data);
+    let _ = edition5::MaxpExtended::parse_bytes(data);
+    let _ = edition5::HheaExtended::parse_bytes(data);
+    let _ = edition5::VheaExtended::parse_bytes(data);
+    let options = Options {
+        mode: LoadingMode::Full,
+        lazy: false,
+    };
+    if let Ok(font) = Font::load(data, 0, options) {
+        let _ = font.edition5_features();
+        let _ = font.varc();
+        let _ = font.avar();
+        let _ = font.dmap();
+        let _ = font.gvar_extended();
+        let _ = font.maxp_profile();
+        let _ = font.hhea_profile();
+        let _ = font.vhea_profile();
+        let _ = font.hmtx_profile();
+        let _ = font.vmtx_profile();
+        let _ = font.glyph_count();
+        // The glyph walk in validate is only affordable on small inputs.
+        if data.len() <= 8192 {
+            let _ = font.effective_mappings();
+            let _ = edition5::validate(&font);
+            if let Ok(Some(o)) = font.outlines() {
+                for gid in 0..o.count().min(4) {
+                    let _ = o.decode_points(gid);
+                }
+            }
+        }
+    }
+    // The inspection op runs the edition-5 validation; bound it to small
+    // inputs so the mutation sweep stays fast on large fonts.
+    if data.len() <= 65_536 {
+        let (raw, _s, rest) = split(data, 1);
+        if let Some(raw) = raw {
+            call_op(ffi::OP_EDITION5, 0, raw);
+        } else {
+            call_op(ffi::OP_EDITION5, 0, rest);
+        }
+    }
 }
 
 /// GSUB/GPOS script and feature walk; the raw input is also parsed as a table body.
@@ -398,8 +449,8 @@ fn call_op(op: u32, flags: u32, input: &[u8]) {
 /// well-formed prefix has rotted cannot pass by only ever hitting the error path.
 ///
 /// OP_INSTANCE is driven by the small variable-font seed `vf-mini-*.ttf`.
-pub static OK_BY_OP: [std::sync::atomic::AtomicUsize; 16] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
+pub static OK_BY_OP: [std::sync::atomic::AtomicUsize; 32] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 32];
 
 fn be32(v: u32) -> [u8; 4] {
     v.to_be_bytes()
@@ -2906,6 +2957,7 @@ pub const OPS: &[(&str, u32, &str)] = &[
     ("OP_IFT_INSPECT", ffi::OP_IFT_INSPECT, "ffi_ift"),
     ("OP_IFT_ENCODE", ffi::OP_IFT_ENCODE, "ffi_ift"),
     ("OP_IFT_APPLY", ffi::OP_IFT_APPLY, "ffi_ift"),
+    ("OP_EDITION5", ffi::OP_EDITION5, "edition5"),
 ];
 
 /// (name, body) for every target; the mutation test iterates this, and its length
@@ -2937,4 +2989,5 @@ pub const TARGETS: &[(&str, Body)] = &[
     ("ffi_glyph_ids", ffi_glyph_ids),
     ("ffi_outline_hashes", ffi_outline_hashes),
     ("ffi_ift", ffi_ift),
+    ("edition5", edition5),
 ];

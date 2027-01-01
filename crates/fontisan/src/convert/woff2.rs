@@ -200,21 +200,32 @@ fn encode_tables(
         t.insert(tag, data);
     }
     t.retain(|_, v| !v.is_empty());
-    for req in [b"head", b"hhea", b"maxp"] {
-        if !t.contains_key(req) {
+    if !t.contains_key(b"head") {
+        return Err(Error::new("Font is missing required table: head"));
+    }
+    // A 5th-edition font carries MAXP/HHEA (and GLYF/LOCA) instead of the
+    // lowercase tables; WOFF2 encodes them as untransformed tables.
+    for (legacy, extended) in [
+        (b"hhea" as &[u8; 4], b"HHEA" as &[u8; 4]),
+        (b"maxp" as &[u8; 4], b"MAXP" as &[u8; 4]),
+    ] {
+        if !t.contains_key(legacy) && !t.contains_key(extended) {
             return Err(Error::new(format!(
                 "Font is missing required table: {}",
-                tag_str(req)
+                tag_str(legacy)
             )));
         }
     }
     // The WOFF2 decoder always reads hhea.numberOfHMetrics to rebuild hmtx,
     // so a short hhea can only produce an undecodable file.
-    if t[b"hhea"].len() < HHEA_LEN {
-        return Err(Error::new("hhea: table too short"));
+    if let Some(hhea) = t.get(b"hhea") {
+        if hhea.len() < HHEA_LEN {
+            return Err(Error::new("hhea: table too short"));
+        }
     }
     let has_cff = t.contains_key(b"CFF ") || t.contains_key(b"CFF2");
-    if !has_cff && !t.contains_key(b"glyf") {
+    let has_glyf = t.contains_key(b"glyf") || t.contains_key(b"GLYF");
+    if !has_cff && !has_glyf {
         return Err(Error::new("Font must have either glyf or CFF/CFF2 table"));
     }
     // WOFF2 requires glyf and loca as a pair (the decoder rejects one without
@@ -222,6 +233,9 @@ fn encode_tables(
     // undecodable file.
     if t.contains_key(b"glyf") != t.contains_key(b"loca") {
         return Err(Error::new("Font must contain both glyf and loca tables"));
+    }
+    if t.contains_key(b"GLYF") != t.contains_key(b"LOCA") {
+        return Err(Error::new("Font must contain both GLYF and LOCA tables"));
     }
     let flavor: u32 = if has_cff { 0x4F54_544F } else { 0x0001_0000 };
 

@@ -229,6 +229,26 @@ fn hmtx_metrics(font: &Font) -> Json {
     fn err(e: &Error) -> Json {
         obj! {"error" => e.class.ruby_name()}
     }
+    if font.has_table("HMTX") || font.has_table("MAXP") || font.has_table("HHEA") {
+        return match font.hmtx_profile() {
+            Err(e) => err(&e),
+            Ok(None) => Json::Null,
+            Ok(Some(h)) => {
+                let mut packed = Vec::with_capacity(h.num_glyphs as usize * 8);
+                for gid in 0..h.num_glyphs {
+                    let Some(m) = h.metric_for(gid) else {
+                        return err(&Error::new(
+                            ErrorClass::CorruptedTable,
+                            "short hmtx".to_string(),
+                        ));
+                    };
+                    packed.extend_from_slice(&u32::from(m.advance_width).to_be_bytes());
+                    packed.extend_from_slice(&i32::from(m.lsb).to_be_bytes());
+                }
+                obj! {"count" => h.num_glyphs, "sha256" => sha_hex(&packed)}
+            }
+        };
+    }
     let hmtx = match font.available("hmtx") {
         Ok(Some(Some(d))) => d,
         Ok(_) | Err(_) => return Json::Null,
@@ -792,6 +812,88 @@ fn colr_value(font: &Font) -> Option<Json> {
     }
 }
 
+/// The 5th-edition document: present only on faces that carry an
+/// ISO/IEC 14496-22:2026 feature (so legacy read goldens stay byte-identical).
+fn edition5_info(font: &Font) -> Option<Json> {
+    use crate::sfnt::edition5;
+    let f = font.edition5_features();
+    if !f.any() {
+        return None;
+    }
+    let ext: Vec<Json> = edition5::extended::PAIRS
+        .iter()
+        .filter(|(_, e)| font.has_table(e))
+        .map(|(_, e)| Json::from(*e))
+        .collect();
+    let mut row: Vec<(&'static str, Json)> = vec![
+        ("varc", Json::from(f.varc)),
+        ("avar2", Json::from(f.avar2)),
+        ("extended_tables", Json::Arr(ext)),
+        ("wide_glyphs", Json::from(f.wide_glyphs)),
+        ("cubic_glyf", Json::from(f.cubic_glyf)),
+        ("glyph_data_format", Json::from(f.glyph_data_format)),
+        (
+            "glyph_count",
+            font.glyph_count()
+                .ok()
+                .flatten()
+                .map_or(Json::Null, Json::from),
+        ),
+    ];
+    if let Ok(Some(v)) = font.varc() {
+        let components: usize = v.glyph_records.iter().map(Vec::len).sum();
+        row.push((
+            "varc_table",
+            obj! {
+                "version" => Json::Arr(vec![Json::from(v.version.0), Json::from(v.version.1)]),
+                "covered_glyphs" => v.coverage.len(),
+                "components" => components,
+                "multi_var_store" => v.multi_var_store.is_some(),
+                "conditions" => v.conditions.as_ref().map_or(0, Vec::len),
+                "axis_indices" => v.axis_indices.as_ref().map_or(0, Vec::len),
+            },
+        ));
+    }
+    if let Ok(Some(a)) = font.avar() {
+        if a.version.0 >= 2 {
+            row.push((
+                "avar_table",
+                obj! {
+                    "version" => Json::Arr(vec![Json::from(a.version.0), Json::from(a.version.1)]),
+                    "axis_index_map" => a.v2.as_ref().is_some_and(|v| v.axis_index_map.is_some()),
+                    "var_store" => a.v2.as_ref().is_some_and(|v| v.var_store.is_some()),
+                },
+            ));
+        }
+    }
+    if let Ok(Some(g)) = font.gvar_extended() {
+        let glyphs_with_data = font.table_data("GVAR").and_then(|d| g.validate(d).ok());
+        row.push((
+            "gvar_table",
+            obj! {
+                "version" => Json::Arr(vec![Json::from(g.version.0), Json::from(g.version.1)]),
+                "axis_count" => g.axis_count,
+                "glyph_count" => g.glyph_count,
+                "shared_tuple_count" => g.shared_tuple_count,
+                "flags" => g.flags,
+                "glyphs_with_data" => glyphs_with_data.map_or(Json::Null, Json::from),
+            },
+        ));
+    }
+    if let Ok(Some(d)) = font.dmap() {
+        row.push((
+            "dmap_table",
+            obj! {
+                "version" => d.version,
+                "num_tables" => d.num_tables,
+                "format15_subtables" => d.uvs_subtables().len(),
+                "mappings" => d.mappings().len(),
+            },
+        ));
+    }
+    Some(Json::Obj(row))
+}
+
 /// One face of `bytes` as the facade's read entry, or the first error `read` raises.
 pub fn read_face(bytes: &[u8], font: &Font, index: usize) -> Result<Json, Error> {
     read_face_digested(&file_digest(bytes), font, index)
@@ -836,19 +938,48 @@ fn read_face_hashed(
             .collect(),
     };
     let snap = |s: Option<Vec<(&'static str, Value)>>| s.map_or(Json::Null, |s| snapshot(&s));
-    let header_fields = obj! {
-        "head" => snap(gated(font.head())?.map(|t| t.snapshot())),
-        "hhea" => snap(gated(font.hhea())?.map(|t| t.snapshot())),
-        "maxp" => snap(gated(font.maxp())?.map(|t| t.snapshot())),
-        "OS/2" => snap(gated(font.os2())?.map(|t| t.snapshot())),
+    let features = font.edition5_features();
+    let header_fields = if features.extended_tables {
+        // The 5th edition's uppercase MAXP/HHEA stand in for maxp/hhea; the
+        // profile snapshots carry the same Ruby field names.
+        let hhea = gated(font.hhea_profile())?.map(|p| p.snapshot());
+        let maxp = gated(font.maxp_profile())?.map(|p| p.snapshot());
+        obj! {
+            "head" => snap(gated(font.head())?.map(|t| t.snapshot())),
+            "hhea" => snap(hhea),
+            "maxp" => snap(maxp),
+            "OS/2" => snap(gated(font.os2())?.map(|t| t.snapshot())),
+        }
+    } else {
+        obj! {
+            "head" => snap(gated(font.head())?.map(|t| t.snapshot())),
+            "hhea" => snap(gated(font.hhea())?.map(|t| t.snapshot())),
+            "maxp" => snap(gated(font.maxp())?.map(|t| t.snapshot())),
+            "OS/2" => snap(gated(font.os2())?.map(|t| t.snapshot())),
+        }
     };
-    let cmap = match gated(font.cmap())? {
-        None => Json::Null,
-        Some(c) => {
-            let cps = c.codepoints();
+    let cmap = if font.has_table("DMAP") {
+        let cps: Vec<u32> = font
+            .effective_mappings()?
+            .into_iter()
+            .map(|(cp, _)| cp)
+            .collect();
+        if cps.is_empty() && !font.has_table("cmap") {
+            Json::Null
+        } else {
             let be: Vec<u8> = cps.iter().flat_map(|c| c.to_be_bytes()).collect();
             obj! {"count" => cps.len(), "sha256" => sha_hex(&be),
-            "subtable_formats" => c.subtable_formats()}
+            "subtable_formats" => font.effective_cmap_formats()?}
+        }
+    } else {
+        match gated(font.cmap())? {
+            None => Json::Null,
+            Some(c) => {
+                let cps = c.codepoints();
+                let be: Vec<u8> = cps.iter().flat_map(|c| c.to_be_bytes()).collect();
+                obj! {"count" => cps.len(), "sha256" => sha_hex(&be),
+                "subtable_formats" => c.subtable_formats()}
+            }
         }
     };
     let post = match gated(font.post())? {
@@ -893,6 +1024,9 @@ fn read_face_hashed(
     ];
     if let Some(colr) = colr_value(font) {
         out.push(("colr", colr));
+    }
+    if let Some(e) = edition5_info(font) {
+        out.push(("edition5", e));
     }
     Ok(Json::Obj(out))
 }

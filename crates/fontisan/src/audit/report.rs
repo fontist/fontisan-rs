@@ -186,15 +186,16 @@ pub fn build_report(
             .collect();
     }
     // coverage
-    if let Some(cmap) = face.cmap()? {
+    if face.has_table("DMAP") {
+        let m = face.effective_mappings()?;
+        r.total_codepoints = Some(m.len());
+        r.cmap_subtables = face.effective_cmap_formats()?;
+    } else if let Some(cmap) = face.cmap()? {
         r.total_codepoints = Some(cmap.codepoints().len());
         r.cmap_subtables = cmap.subtable_formats();
     }
-    r.total_glyphs = if face.has_table("maxp") {
-        face.maxp()
-            .ok()
-            .flatten()
-            .map_or(0, |m| usize::from(m.num_glyphs))
+    r.total_glyphs = if face.has_table("maxp") || face.has_table("MAXP") {
+        face.glyph_count().ok().flatten().map_or(0, |n| n as usize)
     } else {
         0
     };
