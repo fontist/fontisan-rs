@@ -19,6 +19,7 @@ use fontisan::convert::{self, SourceType, Target};
 use fontisan::instance;
 use fontisan::sfnt::edition5;
 use fontisan::sfnt::{Font, OutlineKind};
+use fontisan::woff;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -135,6 +136,41 @@ fn cubic_fixture_outlines_read_validate_and_convert() {
     let back = convert::convert(&woff, Target::Ttf, SourceType::Ttc, 0).expect("ttf");
     assert_eq!(decode_points(&back, 1), pts);
     assert_eq!(decode_points(&back, 2), pts2);
+
+    // TTF -> WOFF2: the glyf transform cannot carry the CUBIC flag, so cubic
+    // fonts are encoded untransformed and the points survive.
+    let woff2 =
+        convert::convert(&bytes, Target::Woff2, SourceType::Ttc, 1_735_689_600).expect("woff2");
+    assert!(woff2.starts_with(b"wOF2"));
+    let decoded = woff::decode_woff2(&woff2).expect("woff2 decode");
+    assert_eq!(decode_points(&decoded, 1), pts);
+    assert_eq!(decode_points(&decoded, 2), pts2);
+    assert_eq!(decode_points(&decoded, 3), pts3);
+
+    // Even a format-0 head with a stray CUBIC flag (a mutation-like input)
+    // keeps the flag through the WOFF2 round trip.
+    let mut tables = tables_of(&bytes);
+    tables
+        .iter_mut()
+        .find(|(t, _)| t == b"head")
+        .expect("head table")
+        .1[52..54]
+        .copy_from_slice(&0u16.to_be_bytes());
+    let stray = build_sfnt(&tables);
+    let woff2 =
+        convert::convert(&stray, Target::Woff2, SourceType::Ttc, 1_735_689_600).expect("woff2");
+    let decoded = woff::decode_woff2(&woff2).expect("woff2 decode");
+    let src_font = Font::from_bytes(&stray).unwrap();
+    let dst_font = Font::from_bytes(&decoded).unwrap();
+    let src_out = src_font.outlines().unwrap().unwrap();
+    let dst_out = dst_font.outlines().unwrap().unwrap();
+    for gid in 0..src_out.count() {
+        assert_eq!(
+            src_out.decode_points(gid).unwrap(),
+            dst_out.decode_points(gid).unwrap(),
+            "glyph {gid} cubic flags survive WOFF2"
+        );
+    }
 
     // TTF -> OTF (CFF): the cubic segment survives as a cubic charstring.
     let otf = convert::convert(&bytes, Target::Otf, SourceType::Ttc, 0).expect("otf");
@@ -494,6 +530,7 @@ fn wide_fixture_reads_audits_converts_and_instances_beyond_65535_glyphs() {
         let mut out = std::ptr::null_mut();
         let status = unsafe { fontisan_call(&req, &mut out) };
         assert_eq!(status, FontisanStatus::Ok as i32);
+        assert!(!out.is_null(), "a successful op returns a result block");
         let r = unsafe { &*out };
         let payload = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) };
         let v: Value = serde_json::from_slice(payload).unwrap();
@@ -521,6 +558,7 @@ fn wide_fixture_reads_audits_converts_and_instances_beyond_65535_glyphs() {
         let mut out = std::ptr::null_mut();
         let status = unsafe { fontisan_call(&req, &mut out) };
         assert_eq!(status, FontisanStatus::Ok as i32);
+        assert!(!out.is_null(), "a successful op returns a result block");
         let r = unsafe { &*out };
         let payload = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) };
         assert_eq!(payload, &65536u32.to_be_bytes());
