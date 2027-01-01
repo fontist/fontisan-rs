@@ -125,7 +125,12 @@ is not in the default audit registry). It checks the OpenType specification
 directly: directory tag order, overlap, file bounds, required tables per
 flavor and zero padding; per-table checksums and `head.checkSumAdjustment`;
 `loca` monotonicity/bounds, composite component GIDs, `cmap` mapped GIDs,
-`hmtx` metric counts, and GSUB/GPOS/GDEF layout offsets. Malformed tables yield
+`hmtx` metric counts, GSUB/GPOS/GDEF layout offsets, and COLR structure and
+references (`colr.glyph_id`, `colr.palette_index`, `colr.var_index`,
+`colr.paint`, `colr.clip`, `colr.order`: glyph IDs against `maxp.numGlyphs`,
+palette indices against `CPAL.numPaletteEntries` with `0xFFFF` the text
+foreground colour, base glyph / clip record ordering and overlaps, paint and
+LayerList resolution, `varIndexBase` sequences). Malformed tables yield
 structured `strict_spec` issues rather than a fatal check failure. WOFF/WOFF2
 input is validated over the decoded tables; WOFF2's synthetic layout skips the
 sfnt directory checksum rules and WOFF1 `head.checkSumAdjustment`.

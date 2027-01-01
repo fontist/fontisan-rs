@@ -8,11 +8,13 @@
 //! resolves GDEF/GPOS variation data and GSUB/GPOS FeatureVariations, and
 //! instances CFF2 charstrings, Private DICTs and HVAR metrics. It drops
 //! fvar/gvar/avar/HVAR/VVAR/MVAR/STAT/cvar/DSIG (and the CFF2 variation
-//! store), leaving a static font.
+//! store), leaving a static font. A COLR v1 table is rewritten into its static
+//! form (PaintVar* resolved, variation store dropped), see [`colr`].
 
 mod axis;
 mod bytes;
 mod cff2;
+mod colr;
 mod feature_variations;
 mod gdef;
 mod gpos;
@@ -284,6 +286,7 @@ pub(crate) fn instance_tables(
         MvarApplier::new(mvar).apply(&mut out, &norm)?;
     }
     layout::resolve_layout(&mut out, &norm)?;
+    colr::resolve_colr(&mut out, &norm)?;
     write_glyf_loca(&mut out, &glyphs)?;
     let lsb_of = |gid: usize, g: &Glyph| -> i64 {
         if g.outline.is_empty() {

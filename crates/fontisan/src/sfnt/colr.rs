@@ -28,6 +28,10 @@ use super::font::Font;
 /// `LayerRecord::FOREGROUND_COLOR` (the palette index meaning "use text color").
 pub const FOREGROUND_COLOR: u16 = 0xFFFF;
 
+/// `varIndexBase` value meaning the variable fields of a paint or record carry
+/// no variation data (COLR v1).
+pub const NO_VARIATION_INDEX: u32 = 0xFFFF_FFFF;
+
 /// Maximum paint nesting depth accepted by [`Colr::paint_for_glyph`] and
 /// [`Colr::paint_for_layer`].
 const MAX_PAINT_DEPTH: usize = 64;
@@ -190,6 +194,121 @@ pub struct ClipRecord {
 pub struct ClipList {
     pub format: u8,
     pub clips: Vec<ClipRecord>,
+}
+
+/// COLR v1 `DeltaSetIndexMap` (formats 0 and 1): maps a variable-item index
+/// to a delta-set `(outer, inner)` pair in the table's `ItemVariationStore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaSetIndexMap {
+    /// Map format: 0 (16-bit `mapCount`) or 1 (32-bit `mapCount`).
+    pub format: u8,
+    /// The packed `entryFormat` byte: low nibble + 1 bits of inner index,
+    /// bits 4-5 + 1 bytes per entry.
+    pub entry_format: u8,
+    /// Number of logical mapping entries.
+    pub map_count: u32,
+    entry_size: usize,
+    inner_bits: u32,
+    /// The packed `mapData` entries (`map_count * entry_size` bytes).
+    data: Vec<u8>,
+}
+
+impl DeltaSetIndexMap {
+    /// Parse the map at `offset` (from the start of the COLR table).
+    pub fn parse(data: &[u8], offset: u32) -> Result<Self, Error> {
+        let start = offset_to_usize(offset, "DeltaSetIndexMap")?;
+        if start >= data.len() {
+            return Err(failed(format!(
+                "DeltaSetIndexMap offset {offset} is out of bounds"
+            )));
+        }
+        let format = u8_at(data, start, "DeltaSetIndexMap")?;
+        let entry_format = u8_at(data, start.saturating_add(1), "DeltaSetIndexMap")?;
+        let (map_count, payload) = match format {
+            0 => (
+                u32::from(u16_at(data, start.saturating_add(2), "DeltaSetIndexMap")?),
+                start.saturating_add(4),
+            ),
+            1 => (
+                u32_at(data, start.saturating_add(2), "DeltaSetIndexMap")?,
+                start.saturating_add(6),
+            ),
+            other => {
+                return Err(failed(format!(
+                    "Unsupported DeltaSetIndexMap format: {other} (only formats 0 and 1 supported)"
+                )));
+            }
+        };
+        let inner_bits = u32::from(entry_format & 0x0F) + 1;
+        let entry_size = usize::from((entry_format & 0x30) >> 4) + 1;
+        let count = usize::try_from(map_count).map_err(|_| truncated("DeltaSetIndexMap"))?;
+        let bytes = count
+            .checked_mul(entry_size)
+            .ok_or_else(|| truncated("DeltaSetIndexMap"))?;
+        let map = read_bytes(data, payload, bytes, "DeltaSetIndexMap")?.to_vec();
+        Ok(Self {
+            format,
+            entry_format,
+            map_count,
+            entry_size,
+            inner_bits,
+            data: map,
+        })
+    }
+
+    /// Map variable-item `index` to `(outer, inner)`; an index at or past
+    /// `mapCount` uses the last map entry, and an empty map has no entry.
+    pub fn map(&self, index: u32) -> Option<(u32, u32)> {
+        if self.map_count == 0 {
+            return None;
+        }
+        let i = usize::try_from(index.min(self.map_count - 1)).ok()?;
+        let at = i.checked_mul(self.entry_size)?;
+        let bytes = self.data.get(at..at + self.entry_size)?;
+        let entry = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+        let inner_mask = (1u32 << self.inner_bits) - 1;
+        Some((entry >> self.inner_bits, entry & inner_mask))
+    }
+}
+
+/// What kind of COLR structure or reference problem a [`ColrIssue`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColrIssueKind {
+    /// A glyph ID at or past `maxp.numGlyphs`.
+    GlyphId,
+    /// A palette index at or past `CPAL.numPaletteEntries` (`0xFFFF` is the
+    /// text foreground colour and is always valid).
+    PaletteIndex,
+    /// A `varIndexBase` sequence that overflows `u32`.
+    VarIndex,
+    /// A paint graph or LayerList entry that fails to resolve.
+    Paint,
+    /// A malformed, unsorted or overlapping ClipList record.
+    Clip,
+    /// Records not in increasing glyph ID order.
+    Order,
+}
+
+impl ColrIssueKind {
+    /// The validation location (`strict_spec` category location) for this kind.
+    pub fn location(self) -> &'static str {
+        match self {
+            Self::GlyphId => "colr.glyph_id",
+            Self::PaletteIndex => "colr.palette_index",
+            Self::VarIndex => "colr.var_index",
+            Self::Paint => "colr.paint",
+            Self::Clip => "colr.clip",
+            Self::Order => "colr.order",
+        }
+    }
+}
+
+/// One COLR structure or reference problem found by
+/// [`Colr::validate_references`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColrIssue {
+    pub kind: ColrIssueKind,
+    pub message: String,
 }
 
 /// ColorLine `extend` enumeration.
@@ -607,6 +726,32 @@ pub enum PaintKind {
     },
 }
 
+impl PaintKind {
+    /// The `(varIndexBase, variable field count)` of a `PaintVar*` node, or
+    /// `None` for the static paint formats. The count is the number of
+    /// consecutive `DeltaSetIndexMap` entries the node consumes, starting at
+    /// `varIndexBase` (COLR v1 base/sequence scheme).
+    pub fn var_index(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::VarSolid { var_index_base, .. } => Some((*var_index_base, 1)),
+            Self::VarLinearGradient { var_index_base, .. } => Some((*var_index_base, 6)),
+            Self::VarRadialGradient { var_index_base, .. } => Some((*var_index_base, 6)),
+            Self::VarSweepGradient { var_index_base, .. } => Some((*var_index_base, 4)),
+            Self::VarTransform { transform, .. } => Some((transform.var_index_base, 6)),
+            Self::VarTranslate { var_index_base, .. } => Some((*var_index_base, 2)),
+            Self::VarScale { var_index_base, .. } => Some((*var_index_base, 2)),
+            Self::VarScaleAroundCenter { var_index_base, .. } => Some((*var_index_base, 4)),
+            Self::VarScaleUniform { var_index_base, .. } => Some((*var_index_base, 1)),
+            Self::VarScaleUniformAroundCenter { var_index_base, .. } => Some((*var_index_base, 3)),
+            Self::VarRotate { var_index_base, .. } => Some((*var_index_base, 1)),
+            Self::VarRotateAroundCenter { var_index_base, .. } => Some((*var_index_base, 3)),
+            Self::VarSkew { var_index_base, .. } => Some((*var_index_base, 2)),
+            Self::VarSkewAroundCenter { var_index_base, .. } => Some((*var_index_base, 4)),
+            _ => None,
+        }
+    }
+}
+
 /// The parsed `COLR` table (version 0 fields, plus the version 1 extension
 /// fields; v1 fields stay empty/`None` for version 0).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -932,19 +1077,43 @@ impl Colr {
             .unwrap_or_default()
     }
 
-    /// `has_color_glyph?(glyph_id)`.
+    /// `has_color_glyph?(glyph_id)`: a COLR v0 layer list or a COLR v1 base
+    /// glyph paint record for the glyph.
     pub fn has_color_glyph(&self, glyph_id: u16) -> bool {
-        !self.layers_for_glyph(glyph_id).is_empty()
+        if !self.layers_for_glyph(glyph_id).is_empty() {
+            return true;
+        }
+        self.version == 1 && self.base_glyph_paint_record(glyph_id).is_some()
     }
 
-    /// `color_glyph_ids`.
+    /// `color_glyph_ids`: the v0 base glyph IDs followed by the v1 base glyph
+    /// paint record glyph IDs not already listed (Ruby's `Array#|` order).
     pub fn color_glyph_ids(&self) -> Vec<u16> {
-        self.base_glyph_records.iter().map(|r| r.glyph_id).collect()
+        let mut ids: Vec<u16> = self.base_glyph_records.iter().map(|r| r.glyph_id).collect();
+        if self.version == 1 {
+            for record in &self.base_glyph_paint_records {
+                if !ids.contains(&record.glyph_id) {
+                    ids.push(record.glyph_id);
+                }
+            }
+        }
+        ids
     }
 
-    /// `num_color_glyphs`.
+    /// `num_color_glyphs`: `numBaseGlyphRecords` for version 0, the length of
+    /// [`color_glyph_ids`](Self::color_glyph_ids) for version 1.
     pub fn num_color_glyphs(&self) -> u16 {
-        self.num_base_glyph_records
+        if self.version != 1 {
+            return self.num_base_glyph_records;
+        }
+        self.color_glyph_ids().len() as u16
+    }
+
+    /// The parsed `DeltaSetIndexMap` at `varIndexMapOffset`, or `None` when
+    /// the offset is 0 / the table is version 0.
+    pub fn var_index_map(&self) -> Option<Result<DeltaSetIndexMap, Error>> {
+        let offset = self.var_index_map_offset?;
+        Some(DeltaSetIndexMap::parse(&self.raw_data, offset))
     }
 
     /// The `BaseGlyphList` records, or an empty slice for version 0.
@@ -952,12 +1121,12 @@ impl Colr {
         &self.base_glyph_paint_records
     }
 
-    /// Look up a `BaseGlyphPaintRecord` by glyph ID (records are sorted).
+    /// Look up a `BaseGlyphPaintRecord` by glyph ID (the first matching
+    /// record, like Ruby's `Array#find`).
     pub fn base_glyph_paint_record(&self, glyph_id: u16) -> Option<&ColrBaseGlyphPaintRecord> {
         self.base_glyph_paint_records
-            .binary_search_by(|r| r.glyph_id.cmp(&glyph_id))
-            .ok()
-            .map(|i| &self.base_glyph_paint_records[i])
+            .iter()
+            .find(|record| record.glyph_id == glyph_id)
     }
 
     /// The `LayerList` paint offsets (relative to the `LayerList` start).
@@ -1005,7 +1174,10 @@ impl Colr {
         Some(resolved.and_then(|abs| self.parse_paint_graph(abs)))
     }
 
-    fn paint_for_record(&self, record: &ColrBaseGlyphPaintRecord) -> Result<Paint, Error> {
+    /// Resolve the paint graph of a `BaseGlyphList` record (as listed in
+    /// [`base_glyph_paint_records`](Self::base_glyph_paint_records)): the
+    /// record's own `paint_offset` is used, independent of record ordering.
+    pub fn paint_for_record(&self, record: &ColrBaseGlyphPaintRecord) -> Result<Paint, Error> {
         let base = self
             .base_glyph_list_offset
             .ok_or_else(|| failed("BaseGlyphList is missing"))?;
@@ -1024,6 +1196,273 @@ impl Colr {
             nodes: 0,
         };
         ctx.parse(abs, 0)
+    }
+}
+
+impl Colr {
+    /// Validate the COLR structure and its references against `num_glyphs`
+    /// (`maxp.numGlyphs`) and `palette_entries` (`CPAL.numPaletteEntries`,
+    /// `None` when the font has no readable CPAL).
+    ///
+    /// Reports glyph IDs at or past `num_glyphs`, palette indices at or past
+    /// `palette_entries` (`0xFFFF` is the text foreground colour and valid),
+    /// base glyph layer ranges past the layer records, base glyph / base
+    /// glyph paint / clip records not in increasing glyph ID order, paint
+    /// graphs and LayerList entries that fail to resolve, `varIndexBase`
+    /// sequences that overflow `u32`, and malformed or overlapping clip
+    /// ranges. Exact duplicates are reported once.
+    pub fn validate_references(
+        &self,
+        num_glyphs: u32,
+        palette_entries: Option<usize>,
+    ) -> Vec<ColrIssue> {
+        let mut v = Validator {
+            colr: self,
+            num_glyphs,
+            palette_entries,
+            issues: Vec::new(),
+        };
+        v.run();
+        v.issues
+    }
+}
+
+struct Validator<'a> {
+    colr: &'a Colr,
+    num_glyphs: u32,
+    palette_entries: Option<usize>,
+    issues: Vec<ColrIssue>,
+}
+
+impl Validator<'_> {
+    fn push(&mut self, kind: ColrIssueKind, message: String) {
+        if !self
+            .issues
+            .iter()
+            .any(|i| i.kind == kind && i.message == message)
+        {
+            self.issues.push(ColrIssue { kind, message });
+        }
+    }
+
+    fn glyph(&mut self, glyph_id: u16, what: &str) {
+        if u32::from(glyph_id) >= self.num_glyphs {
+            let n = self.num_glyphs;
+            self.push(
+                ColrIssueKind::GlyphId,
+                format!("COLR: {what}: glyph {glyph_id} >= numGlyphs {n}"),
+            );
+        }
+    }
+
+    fn palette(&mut self, palette_index: u16, what: &str) {
+        if palette_index == FOREGROUND_COLOR {
+            return;
+        }
+        let Some(n) = self.palette_entries else {
+            return;
+        };
+        if usize::from(palette_index) >= n {
+            self.push(
+                ColrIssueKind::PaletteIndex,
+                format!("COLR: {what}: palette index {palette_index} >= numPaletteEntries {n}"),
+            );
+        }
+    }
+
+    fn var_index(&mut self, base: u32, count: u32, what: &str) {
+        if base == NO_VARIATION_INDEX || count == 0 {
+            return;
+        }
+        if base.checked_add(count - 1).is_none() {
+            self.push(
+                ColrIssueKind::VarIndex,
+                format!("COLR: {what}: varIndexBase {base} + {count} overflows u32"),
+            );
+        }
+    }
+
+    fn run(&mut self) {
+        let mut prev_gid: Option<u16> = None;
+        for (i, record) in self.colr.base_glyph_records.iter().enumerate() {
+            let what = format!("baseGlyphRecords[{i}]");
+            self.glyph(record.glyph_id, &what);
+            if prev_gid.is_some_and(|prev| record.glyph_id <= prev) {
+                self.push(
+                    ColrIssueKind::Order,
+                    format!(
+                        "COLR: {what}: glyph {} is not in increasing glyph ID order",
+                        record.glyph_id
+                    ),
+                );
+            }
+            prev_gid = Some(record.glyph_id);
+            let end = usize::from(record.first_layer_index) + usize::from(record.num_layers);
+            if end > self.colr.layer_records.len() {
+                self.push(
+                    ColrIssueKind::Paint,
+                    format!(
+                        "COLR: {what}: layer range {}..{end} exceeds {} layer records",
+                        record.first_layer_index,
+                        self.colr.layer_records.len()
+                    ),
+                );
+            }
+        }
+        for (i, layer) in self.colr.layer_records.iter().enumerate() {
+            let what = format!("layerRecords[{i}]");
+            self.glyph(layer.glyph_id, &what);
+            self.palette(layer.palette_index, &what);
+        }
+        if self.colr.version != 1 {
+            return;
+        }
+        let mut prev_gid: Option<u16> = None;
+        for (i, record) in self.colr.base_glyph_paint_records.iter().enumerate() {
+            let what = format!("baseGlyphPaintRecords[{i}]");
+            self.glyph(record.glyph_id, &what);
+            if prev_gid.is_some_and(|prev| record.glyph_id <= prev) {
+                self.push(
+                    ColrIssueKind::Order,
+                    format!(
+                        "COLR: {what}: glyph {} is not in increasing glyph ID order",
+                        record.glyph_id
+                    ),
+                );
+            }
+            prev_gid = Some(record.glyph_id);
+            match self.colr.paint_for_record(record) {
+                Ok(paint) => self.walk_paint(&paint, record.glyph_id, 0),
+                Err(e) => self.push(
+                    ColrIssueKind::Paint,
+                    format!("COLR: glyph {} paint: {}", record.glyph_id, e.message),
+                ),
+            }
+        }
+        for i in 0..self.colr.layer_paint_offsets.len() {
+            if let Some(Err(e)) = self.colr.paint_for_layer(i) {
+                self.push(
+                    ColrIssueKind::Paint,
+                    format!("COLR: LayerList[{i}] paint: {}", e.message),
+                );
+            }
+        }
+        if let Some(clip_list) = &self.colr.clip_list {
+            let mut prev: Option<(u16, u16)> = None;
+            for (i, record) in clip_list.clips.iter().enumerate() {
+                if record.start_glyph_id > record.end_glyph_id {
+                    self.push(
+                        ColrIssueKind::Clip,
+                        format!(
+                            "COLR: ClipList[{i}]: range {}..{} is reversed",
+                            record.start_glyph_id, record.end_glyph_id
+                        ),
+                    );
+                }
+                if let Some((ps, pe)) = prev {
+                    if record.start_glyph_id < ps {
+                        self.push(
+                            ColrIssueKind::Order,
+                            format!(
+                                "COLR: ClipList[{i}]: startGlyphID {} is not in increasing order",
+                                record.start_glyph_id
+                            ),
+                        );
+                    } else if record.start_glyph_id <= pe {
+                        self.push(
+                            ColrIssueKind::Clip,
+                            format!(
+                                "COLR: ClipList[{i}]: range {}..{} overlaps the previous range {ps}..{pe}",
+                                record.start_glyph_id, record.end_glyph_id
+                            ),
+                        );
+                    }
+                }
+                if let Some(ClipBox::Format2 { var_index_base, .. }) = &record.clip_box {
+                    self.var_index(*var_index_base, 4, &format!("ClipList[{i}] ClipBox"));
+                }
+                prev = Some((record.start_glyph_id, record.end_glyph_id));
+            }
+        }
+    }
+
+    fn walk_color_line(&mut self, line: &ColorLine, what: &str) {
+        for (i, stop) in line.color_stops.iter().enumerate() {
+            self.palette(stop.palette_index, &format!("{what} stop {i}"));
+        }
+    }
+
+    fn walk_var_color_line(&mut self, line: &VarColorLine, what: &str) {
+        for (i, stop) in line.color_stops.iter().enumerate() {
+            let s = format!("{what} stop {i}");
+            self.palette(stop.palette_index, &s);
+            self.var_index(stop.var_index_base, 2, &s);
+        }
+    }
+
+    fn walk_paint(&mut self, paint: &Paint, base_gid: u16, depth: usize) {
+        if depth > MAX_PAINT_DEPTH {
+            return;
+        }
+        let what = format!("glyph {base_gid} paint format {}", paint.format);
+        if let Some((base, count)) = paint.kind.var_index() {
+            self.var_index(base, count, &what);
+        }
+        match &paint.kind {
+            PaintKind::ColrLayers { layers, .. } => {
+                for child in layers {
+                    self.walk_paint(child, base_gid, depth + 1);
+                }
+            }
+            PaintKind::Solid { palette_index, .. } | PaintKind::VarSolid { palette_index, .. } => {
+                self.palette(*palette_index, &what);
+            }
+            PaintKind::LinearGradient { color_line, .. }
+            | PaintKind::RadialGradient { color_line, .. }
+            | PaintKind::SweepGradient { color_line, .. } => {
+                self.walk_color_line(color_line, &what)
+            }
+            PaintKind::VarLinearGradient { color_line, .. }
+            | PaintKind::VarRadialGradient { color_line, .. }
+            | PaintKind::VarSweepGradient { color_line, .. } => {
+                self.walk_var_color_line(color_line, &what)
+            }
+            PaintKind::Glyph { glyph_id, paint } => {
+                self.glyph(*glyph_id, &what);
+                self.walk_paint(paint, base_gid, depth + 1);
+            }
+            // The referenced base glyph is validated through its own
+            // BaseGlyphPaintRecord; the parser already resolved it.
+            PaintKind::ColrGlyph { glyph_id, .. } => self.glyph(*glyph_id, &what),
+            PaintKind::Transform { paint, .. }
+            | PaintKind::VarTransform { paint, .. }
+            | PaintKind::Translate { paint, .. }
+            | PaintKind::VarTranslate { paint, .. }
+            | PaintKind::Scale { paint, .. }
+            | PaintKind::VarScale { paint, .. }
+            | PaintKind::ScaleAroundCenter { paint, .. }
+            | PaintKind::VarScaleAroundCenter { paint, .. }
+            | PaintKind::ScaleUniform { paint, .. }
+            | PaintKind::VarScaleUniform { paint, .. }
+            | PaintKind::ScaleUniformAroundCenter { paint, .. }
+            | PaintKind::VarScaleUniformAroundCenter { paint, .. }
+            | PaintKind::Rotate { paint, .. }
+            | PaintKind::VarRotate { paint, .. }
+            | PaintKind::RotateAroundCenter { paint, .. }
+            | PaintKind::VarRotateAroundCenter { paint, .. }
+            | PaintKind::Skew { paint, .. }
+            | PaintKind::VarSkew { paint, .. }
+            | PaintKind::SkewAroundCenter { paint, .. }
+            | PaintKind::VarSkewAroundCenter { paint, .. } => {
+                self.walk_paint(paint, base_gid, depth + 1);
+            }
+            PaintKind::Composite {
+                source, backdrop, ..
+            } => {
+                self.walk_paint(source, base_gid, depth + 1);
+                self.walk_paint(backdrop, base_gid, depth + 1);
+            }
+        }
     }
 }
 
@@ -3529,6 +3968,166 @@ mod tests {
         assert_eq!(
             e.message,
             "Failed to parse COLR table: Paint graph exceeds node budget of 65536"
+        );
+    }
+
+    #[test]
+    fn v1_color_glyph_accessors_include_base_glyph_paint_records() {
+        let mut v = V1::start();
+        let (base_off, fields) = v.begin_base_list(&[4]);
+        let paint = solid(&mut v, 1, 0x4000);
+        v.set_u32(fields[0], paint - base_off);
+        v.set_header(base_off, 0, 0, 0, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        assert!(colr.has_color_glyph(4));
+        assert!(!colr.has_color_glyph(5));
+        assert_eq!(colr.color_glyph_ids(), vec![4]);
+        assert_eq!(colr.num_color_glyphs(), 1);
+    }
+
+    #[test]
+    fn delta_set_index_map_parses_both_formats_and_clamps_to_the_last_entry() {
+        // Format 0, entryFormat 0x01 (2 inner bits, 1-byte entries): (1,2) and (0,3).
+        let mut v = V1::start();
+        let at = v.pos();
+        v.u8(0);
+        v.u8(0x01);
+        v.u16(2);
+        v.u8((1 << 2) | 2);
+        v.u8(3);
+        v.set_header(0, 0, 0, at as u32, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        let map = colr.var_index_map().unwrap().unwrap();
+        assert_eq!(map.format, 0);
+        assert_eq!(map.entry_format, 1);
+        assert_eq!(map.map_count, 2);
+        assert_eq!(map.map(0), Some((1, 2)));
+        assert_eq!(map.map(1), Some((0, 3)));
+        assert_eq!(map.map(9), Some((0, 3))); // past mapCount -> last entry
+
+        // Format 1, entryFormat 0x21 (2 inner bits, 3-byte entries): one entry (7, 1).
+        let mut v = V1::start();
+        let at = v.pos();
+        v.u8(1);
+        v.u8(0x21);
+        v.u32(1);
+        v.u24((7 << 2) | 1);
+        v.set_header(0, 0, 0, at as u32, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        let map = colr.var_index_map().unwrap().unwrap();
+        assert_eq!(map.format, 1);
+        assert_eq!(map.map_count, 1);
+        assert_eq!(map.map(0), Some((7, 1)));
+        assert_eq!(map.map(100), Some((7, 1)));
+
+        // An empty map has no entries.
+        let mut v = V1::start();
+        let at = v.pos();
+        v.u8(0);
+        v.u8(0);
+        v.u16(0);
+        v.set_header(0, 0, 0, at as u32, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        let map = colr.var_index_map().unwrap().unwrap();
+        assert_eq!(map.map(0), None);
+    }
+
+    #[test]
+    fn validate_references_reports_glyph_palette_and_order_issues() {
+        let mut v = V1::start();
+        // Descending base glyph IDs: 5 -> PaintGlyph(GID 9) over palette 7; 3 -> solid.
+        let (base_off, fields) = v.begin_base_list(&[5, 3]);
+        let gp = glyph_paint(&mut v, 9, |v| solid(v, 7, 0x4000));
+        v.set_u32(fields[0], gp - base_off);
+        let p3 = solid(&mut v, 1, 0x4000);
+        v.set_u32(fields[1], p3 - base_off);
+        v.set_header(base_off, 0, 0, 0, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+
+        let issues = colr.validate_references(8, Some(4));
+        let kinds: Vec<ColrIssueKind> = issues.iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&ColrIssueKind::Order), "{issues:?}");
+        assert!(kinds.contains(&ColrIssueKind::GlyphId), "{issues:?}");
+        assert!(kinds.contains(&ColrIssueKind::PaletteIndex), "{issues:?}");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("glyph 9 >= numGlyphs 8")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("palette index 7 >= numPaletteEntries 4")),
+            "{issues:?}"
+        );
+        assert_eq!(ColrIssueKind::GlyphId.location(), "colr.glyph_id");
+        assert_eq!(ColrIssueKind::PaletteIndex.location(), "colr.palette_index");
+        assert_eq!(ColrIssueKind::VarIndex.location(), "colr.var_index");
+        assert_eq!(ColrIssueKind::Paint.location(), "colr.paint");
+        assert_eq!(ColrIssueKind::Clip.location(), "colr.clip");
+        assert_eq!(ColrIssueKind::Order.location(), "colr.order");
+
+        // With enough glyphs and palette entries only the ordering issue remains.
+        let remaining = colr.validate_references(10, Some(8));
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].kind, ColrIssueKind::Order);
+        // Without a CPAL table palette counts are not checked.
+        assert!(
+            colr.validate_references(10, None)
+                .iter()
+                .all(|i| i.kind != ColrIssueKind::PaletteIndex)
+        );
+    }
+
+    #[test]
+    fn validate_references_allows_the_foreground_colour_index() {
+        let mut v = V1::start();
+        let (base_off, fields) = v.begin_base_list(&[1]);
+        let p = var_solid(&mut v, 0xFFFF, 0x4000, 1);
+        v.set_u32(fields[0], p - base_off);
+        v.set_header(base_off, 0, 0, 0, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        assert!(colr.validate_references(2, Some(1)).is_empty());
+    }
+
+    #[test]
+    fn validate_references_reports_var_index_overflow_and_clip_problems() {
+        let mut v = V1::start();
+        let (base_off, fields) = v.begin_base_list(&[1]);
+        // PaintVarTransform with VarAffine2x3 varIndexBase 0xFFFFFFFE: six
+        // fields overflow u32 at field 2.
+        let p = affine_transform(
+            &mut v,
+            true,
+            &affine_bytes(0, 0, 0, 0, 0, 0, Some(0xFFFF_FFFE)),
+            |v| solid(v, 1, 0x4000),
+        );
+        v.set_u32(fields[0], p - base_off);
+        let (clip_off, _clip_fields) = v.begin_clip_list(&[(1, 3), (2, 5), (9, 8)]);
+        v.set_header(base_off, 0, clip_off, 0, 0);
+        let colr = Colr::parse(&v.0).unwrap();
+        let issues = colr.validate_references(10, Some(4));
+        let kinds: Vec<ColrIssueKind> = issues.iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&ColrIssueKind::VarIndex), "{issues:?}");
+        assert!(kinds.contains(&ColrIssueKind::Clip), "{issues:?}");
+        assert!(
+            issues.iter().any(|i| i
+                .message
+                .contains("varIndexBase 4294967294 + 6 overflows u32")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("overlaps the previous range 1..3")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("9..8 is reversed")),
+            "{issues:?}"
         );
     }
 }

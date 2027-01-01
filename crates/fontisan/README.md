@@ -35,6 +35,35 @@ unchanged.
   sequential ops, per-item panic containment and the existing error-row model. Handle magic
   mismatches report the appended `FONTISAN_E_INVALID_HANDLE` status.
 
+## COLR v1 colour glyphs
+
+`Font::colr()` returns the typed `Colr` model: the v0 base glyph/layer records
+and the v1 header offsets, `BaseGlyphList`, `LayerList`, `ClipList` (ClipBox
+formats 1/2), `DeltaSetIndexMap` (`Colr::var_index_map`) and the resolved
+paint graph for every format 1-32 (`Colr::paint_for_glyph` /
+`Colr::paint_for_layer`) under cycle, depth and node budgets.
+
+* `Colr::validate_references(num_glyphs, palette_entries)` reports glyph IDs at
+  or past `maxp.numGlyphs`, palette indices at or past
+  `CPAL.numPaletteEntries` (`0xFFFF` is the text foreground colour), base glyph
+  layer ranges past the layer records, unsorted base glyph / clip records,
+  overlapping clip ranges, paint graphs or LayerList entries that fail to
+  resolve, and `varIndexBase` sequences that overflow `u32`. The `strict`
+  validation profile surfaces these as `colr.glyph_id`, `colr.palette_index`,
+  `colr.var_index`, `colr.paint`, `colr.clip` and `colr.order` issues from the
+  `strict_spec` check.
+* Static instancing resolves every `PaintVar*` paint, `VarColorLine` stop,
+  `VarAffine2x3` transform and `ClipBoxFormat2` box at the instance's
+  normalized location (DeltaSetIndexMap lookup, `0xFFFFFFFF` / `0xFFFF`/`0xFFFF`
+  meaning no variation, `ot_round` deltas, alpha clamped to `[0, 1]`, floating
+  clip boxes expanded outward) and rewrites COLR v1 into its static form with
+  no `DeltaSetIndexMap` or `ItemVariationStore`.
+* The read document carries the parsed COLR table in a `colr` section when the
+  table is available (version, colour glyph IDs, v0 records, resolved v1 paint
+  graphs and clip boxes, variation-offset flags); the Ruby tier emits the same
+  document. `Instance` over the C ABI (`OP_INSTANCE`) applies the same COLR v1
+  instancing.
+
 ## Error kinds
 
 Every engine error reports the Ruby class and message (the Ruby tier is the contract) and a

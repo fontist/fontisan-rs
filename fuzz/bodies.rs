@@ -102,6 +102,27 @@ pub fn font_tables(data: &[u8]) {
         if let Ok(Some(cmap)) = font.cmap() {
             let _ = (cmap.subtable_formats(), cmap.codepoints());
         }
+        if let Ok(Some(colr)) = font.colr() {
+            let _ = (colr.num_color_glyphs(), colr.color_glyph_ids());
+            let _ = (colr.var_index_map(), colr.clip_list());
+            let num_glyphs = font
+                .maxp()
+                .ok()
+                .flatten()
+                .map_or(u32::MAX, |m| u32::from(m.num_glyphs));
+            let palette_entries = font
+                .cpal()
+                .ok()
+                .flatten()
+                .map(|c| usize::from(c.num_palette_entries));
+            let _ = colr.validate_references(num_glyphs, palette_entries);
+            for record in colr.base_glyph_paint_records().iter().take(64) {
+                let _ = colr.paint_for_glyph(record.glyph_id);
+            }
+            for index in 0..colr.layer_paint_offsets().len().min(64) {
+                let _ = colr.paint_for_layer(index);
+            }
+        }
     });
 }
 
@@ -1220,6 +1241,88 @@ fn variation_reference_problems(
     problems
 }
 
+/// COLR v1 instancing property: a static output has no `DeltaSetIndexMap` /
+/// `ItemVariationStore` offsets and no `PaintVar*` format left in any base
+/// glyph paint graph, and every paint graph reparses.
+fn check_colr_instance_output(label: &str, font: &Font<'_>) -> Result<(), String> {
+    let Ok(Some(colr)) = font.colr() else {
+        return Ok(());
+    };
+    if colr.version != 1 {
+        return Ok(());
+    }
+    if colr.var_index_map_offset.is_some() || colr.item_variation_store_offset.is_some() {
+        return Err(format!(
+            "{label}: COLR v1 keeps variation offsets (varIndexMapOffset={:?}, \
+             itemVariationStoreOffset={:?})",
+            colr.var_index_map_offset, colr.item_variation_store_offset
+        ));
+    }
+    for record in colr.base_glyph_paint_records().iter().take(64) {
+        match colr.paint_for_record(record) {
+            Ok(paint) => {
+                if colr_paint_is_variable(&paint, 0) {
+                    return Err(format!(
+                        "{label}: COLR glyph {} keeps a variable paint format {}",
+                        record.glyph_id, paint.format
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{label}: COLR glyph {} paint does not reparse: {}",
+                    record.glyph_id, e.message
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn colr_paint_is_variable(paint: &fontisan::sfnt::Paint, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    use fontisan::sfnt::PaintKind as K;
+    if paint.kind.var_index().is_some() {
+        return true;
+    }
+    match &paint.kind {
+        K::ColrLayers { layers, .. } => layers
+            .iter()
+            .any(|layer| colr_paint_is_variable(layer, depth + 1)),
+        K::Glyph { paint, .. } => colr_paint_is_variable(paint, depth + 1),
+        // The referenced base glyph's own record is checked separately.
+        K::ColrGlyph { .. } => false,
+        K::Transform { paint, .. }
+        | K::VarTransform { paint, .. }
+        | K::Translate { paint, .. }
+        | K::VarTranslate { paint, .. }
+        | K::Scale { paint, .. }
+        | K::VarScale { paint, .. }
+        | K::ScaleAroundCenter { paint, .. }
+        | K::VarScaleAroundCenter { paint, .. }
+        | K::ScaleUniform { paint, .. }
+        | K::VarScaleUniform { paint, .. }
+        | K::ScaleUniformAroundCenter { paint, .. }
+        | K::VarScaleUniformAroundCenter { paint, .. }
+        | K::Rotate { paint, .. }
+        | K::VarRotate { paint, .. }
+        | K::RotateAroundCenter { paint, .. }
+        | K::VarRotateAroundCenter { paint, .. }
+        | K::Skew { paint, .. }
+        | K::VarSkew { paint, .. }
+        | K::SkewAroundCenter { paint, .. }
+        | K::VarSkewAroundCenter { paint, .. } => colr_paint_is_variable(paint, depth + 1),
+        K::Composite {
+            source, backdrop, ..
+        } => {
+            colr_paint_is_variable(source, depth + 1) || colr_paint_is_variable(backdrop, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 /// Static-instancing output property checks (issue #52 item 3): clean reparse,
 /// no variable tables, no leftover/dangling variation-store references,
 /// consistent glyph tables, and strict structural validation where applicable.
@@ -1248,6 +1351,7 @@ pub fn check_instance_output(source: &[u8], out: &[u8]) -> Result<(), String> {
     let Some(font) = font else {
         return Ok(());
     };
+    check_colr_instance_output(L, &font)?;
     let maxp = table_data(&entries, b"maxp").ok_or_else(|| format!("{L}: maxp missing"))?;
     let num_glyphs =
         be_u16(maxp, 4).ok_or_else(|| format!("{L}: maxp is too short for numGlyphs"))?;
