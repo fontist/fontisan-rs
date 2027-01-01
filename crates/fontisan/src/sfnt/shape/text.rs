@@ -40,6 +40,8 @@ use unicode_script::{Script, UnicodeScript};
 use super::super::font::Font;
 use super::super::hmtx::Hmtx;
 use super::super::layout::Tag;
+use super::complex;
+use super::normalize;
 use super::{FeatureSetting, ShapeError, ShapeGlyphInput, ShapeOptions};
 
 /// One positioned glyph of shaped text, in font units (y up).
@@ -229,7 +231,7 @@ pub struct ShapeContext<'a> {
 
 /// The OpenType script tag for a Unicode script: the lowercase ISO 15924 short
 /// name, with HarfBuzz's special cases (Hiragana -> `kana`, Lao -> `lao `, ...).
-fn script_tag(script: Script) -> Tag {
+pub(super) fn script_tag(script: Script) -> Tag {
     match script {
         Script::Hiragana => *b"kana",
         Script::Lao => *b"lao ",
@@ -258,7 +260,7 @@ fn script_tag(script: Script) -> Tag {
 
 /// The OpenType language system tag for a BCP 47 language tag (a common
 /// subset: the major languages fonts localize for). `None` for an unknown tag.
-fn language_system_tag(language: &str) -> Option<Tag> {
+pub(super) fn language_system_tag(language: &str) -> Option<Tag> {
     let mut parts = language.trim().split(['-', '_']);
     let primary = parts.next()?.to_ascii_lowercase();
     match primary.as_str() {
@@ -500,7 +502,7 @@ fn kasra_meem_clusters(text: &str) -> Vec<Range<usize>> {
 /// segment is split at range boundaries, so normally every byte agrees; when a
 /// feature is off for any byte the segment takes it as off (a ligature needs
 /// the feature on every letter).
-fn settings_for(features: &[RangedFeature], start: usize, end: usize) -> Vec<FeatureSetting> {
+pub(super) fn settings_for(features: &[RangedFeature], start: usize, end: usize) -> Vec<FeatureSetting> {
     let mut tags: Vec<Tag> = Vec::new();
     for f in features {
         if !tags.contains(&f.tag) {
@@ -791,11 +793,29 @@ impl<'f, 'b> TextShaper<'f, 'b> {
             .map(i32::from)
     }
 
-    fn inputs(&self, text: &str, map: &dyn Fn(char) -> char) -> Vec<ShapeGlyphInput> {
-        text.char_indices()
-            .map(|(i, c)| ShapeGlyphInput {
-                glyph_id: u32::from(self.glyph(map(c)).unwrap_or(0)),
-                cluster: i as u32,
+    /// Glyph inputs of `text`: characters mapped through `map`, grapheme
+    /// clusters formed (marks take their base's cluster unless `split_marks`),
+    /// combining marks reordered by modified combining class, then mapped to
+    /// glyph ids.
+    fn inputs(
+        &self,
+        text: &str,
+        map: &dyn Fn(char) -> char,
+        split_marks: bool,
+        script: Script,
+    ) -> Vec<ShapeGlyphInput> {
+        let mut items = normalize::text_items(text, map);
+        normalize::form_clusters(&mut items, split_marks);
+        normalize::reorder_combining_marks(&mut items, script);
+        items
+            .iter()
+            .map(|it| ShapeGlyphInput {
+                glyph_id: u32::from(
+                    char::from_u32(it.cp)
+                        .and_then(|c| self.glyph(c))
+                        .unwrap_or(0),
+                ),
+                cluster: it.cluster as u32,
             })
             .collect()
     }
@@ -811,7 +831,7 @@ impl<'f, 'b> TextShaper<'f, 'b> {
         context: ShapeContext<'_>,
         vertical: bool,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
-        let inputs = self.inputs(text, map);
+        let inputs = self.inputs(text, map, context.split_marks, script);
         let mut options = ShapeOptions::new()
             .with_script(script_tag(script))
             .with_vertical(vertical);
@@ -952,6 +972,21 @@ impl<'f, 'b> TextShaper<'f, 'b> {
         context: ShapeContext<'_>,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
         let sf = script_features(features, script, text, context.unjoined);
+        let run = complex::ComplexRun {
+            font: self.font,
+            cmap: &self.cmap,
+            text,
+            features: &sf,
+            map,
+            rtl,
+            script,
+            context,
+            options: ShapeOptions::new(),
+            vertical: false,
+        };
+        if let Some(glyphs) = complex::shape_run(&run)? {
+            return Ok(glyphs);
+        }
         let mut glyphs = self.shape_ranged(text, &sf, map, rtl, script, context)?;
         if !rtl {
             self.presentation_ligatures(text, &sf, map, script, context.language, &mut glyphs);

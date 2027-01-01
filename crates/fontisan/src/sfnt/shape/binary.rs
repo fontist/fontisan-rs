@@ -469,7 +469,7 @@ fn read_feature_lookups(feature: &[u8]) -> Option<Vec<u16>> {
 /// Resolve one feature index through FeatureVariations: the first matching
 /// variation record selects its FeatureTableSubstitution entry for
 /// `feature_index`, when present.
-fn varied_feature_lookups(
+pub(super) fn varied_feature_lookups(
     layout: &LayoutTableInfo<'_>,
     feature_index: u16,
     coords: &[i32],

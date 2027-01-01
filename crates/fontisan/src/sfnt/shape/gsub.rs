@@ -125,6 +125,8 @@ impl<'a> Shaper<'a> {
                     glyph.id = id;
                     glyph.class = class;
                     glyph.multiplied = true;
+                    glyph.substituted = true;
+                    glyph.ligated = false;
                     glyph.lig_num_comps = 1;
                     if orig.lig_id == 0 {
                         glyph.lig_comp = i as u16;
@@ -254,7 +256,7 @@ impl<'a> Shaper<'a> {
             let mut matched = true;
             for c in comp_bytes.chunks_exact(2) {
                 let expected = u16::from_be_bytes([c[0], c[1]]);
-                match self.next_matching(cursor, props, &Matcher::Glyph(expected))? {
+                match self.next_matching(cursor, props, &Matcher::Glyph(expected), false)? {
                     Some(idx) => {
                         positions.push(idx);
                         cursor = idx;
@@ -361,21 +363,33 @@ impl<'a> Shaper<'a> {
             }
         }
 
-        // Merge cluster values over the matched span (minimum cluster).
-        let mut min_cluster = self.glyphs[positions[0]].cluster;
-        for glyph in &self.glyphs[positions[0]..match_end] {
+        // Merge cluster values over the matched span and the glyphs that
+        // share the last component's cluster (HarfBuzz's merge_clusters: it
+        // extends over the trailing equal-cluster run, so a mark following
+        // the last component joins the ligature's cluster).
+        let first_pos = positions[0];
+        let mut min_cluster = self.glyphs[first_pos].cluster;
+        for glyph in &self.glyphs[first_pos..match_end] {
             min_cluster = min_cluster.min(glyph.cluster);
         }
-        for (idx, glyph) in self
-            .glyphs
-            .iter_mut()
-            .enumerate()
-            .take(match_end)
-            .skip(positions[0] + 1)
-        {
-            if !positions.contains(&idx) {
-                glyph.cluster = min_cluster;
+        let mut ext_end = match_end;
+        if self.glyphs[ext_end - 1].cluster != min_cluster {
+            while ext_end < self.glyphs.len()
+                && self.glyphs[ext_end - 1].cluster == self.glyphs[ext_end].cluster
+            {
+                ext_end += 1;
             }
+        }
+        let mut ext_start = first_pos;
+        if self.glyphs[ext_start].cluster != min_cluster {
+            while ext_start > 0
+                && self.glyphs[ext_start - 1].cluster == self.glyphs[ext_start].cluster
+            {
+                ext_start -= 1;
+            }
+        }
+        for glyph in &mut self.glyphs[ext_start..ext_end] {
+            glyph.cluster = min_cluster;
         }
 
         let class = self.class_for(lig_glyph, if is_ligature { 2 } else { 0 });
@@ -383,11 +397,13 @@ impl<'a> Shaper<'a> {
         new_glyph.id = lig_glyph;
         new_glyph.class = class;
         new_glyph.cluster = min_cluster;
+        new_glyph.substituted = true;
+        new_glyph.ligated = true;
+        new_glyph.multiplied = false;
         if is_ligature {
             new_glyph.lig_id = lig_id;
             new_glyph.lig_comp = 0;
             new_glyph.lig_num_comps = total_comps.min(u32::from(u16::MAX)) as u16;
-            new_glyph.multiplied = false;
         }
         for &p in positions[1..].iter().rev() {
             self.glyphs.remove(p);
@@ -453,7 +469,7 @@ impl<'a> Shaper<'a> {
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            match self.prev_matching(cursor, props, &Matcher::Coverage(cov))? {
+            match self.prev_matching(cursor, props, &Matcher::Coverage(cov), true)? {
                 Some(idx) => cursor = idx,
                 None => return Ok(None),
             }
@@ -464,7 +480,7 @@ impl<'a> Shaper<'a> {
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            match self.next_matching(cursor, props, &Matcher::Coverage(cov))? {
+            match self.next_matching(cursor, props, &Matcher::Coverage(cov), true)? {
                 Some(idx) => cursor = idx,
                 None => return Ok(None),
             }
