@@ -186,6 +186,11 @@ bench = false
 [[bin]]
 name = "ffi_ift"
 path = "fuzz_targets/ffi_ift.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "edition5"
 path = "fuzz_targets/edition5.rs"
 test = false
