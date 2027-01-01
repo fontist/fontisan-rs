@@ -135,6 +135,20 @@ structured `strict_spec` issues rather than a fatal check failure. WOFF/WOFF2
 input is validated over the decoded tables; WOFF2's synthetic layout skips the
 sfnt directory checksum rules and WOFF1 `head.checkSumAdjustment`.
 
+The same check also runs the Incremental Font Transfer rules
+(`crate::ift::validate_font`, `docs/ift.md`) for fonts carrying `IFT ` or
+`IFTX` tables: `ift.patch_map` (patch map parse errors), `ift.iftx_without_ift`,
+`ift.compatibility_id` (equal `IFT `/`IFTX` IDs), `ift.charstrings` (CFF/CFF2
+CharStrings offset and last-element rules) and `ift.structure`. Fonts without
+IFT tables produce no IFT issues.
+
+`ift` is also a standalone opt-in check code (`audit::IFT_REGISTRY`, resolved
+by `audit::check_by_code("ift")`, kept out of the default audit registry so
+parity goldens are unchanged). It emits the same findings as category `ift`
+issues with `ift.<kind>` locations. No profile YAML references it: the profile
+files are byte-identical to the fontisan Ruby mirror, so adding one requires a
+matching Ruby check code.
+
 ### Dropped legacy checks
 
 Three legacy `Validators` checks are vacuous and are not carried:

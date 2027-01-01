@@ -165,6 +165,127 @@ pub(super) fn instance_params(input: &[u8]) -> Result<(Vec<AxisCoordinate>, &[u8
     Ok((coords, &input[list_end..]))
 }
 
+/// `OP_IFT_ENCODE` parameters: options header, base and segment code points,
+/// then the font bytes.
+pub(super) type IftEncodeParams<'a> = (Option<u8>, Option<u8>, Vec<u32>, Vec<Vec<u32>>, &'a [u8]);
+
+/// `OP_IFT_ENCODE` prefix: 8 bytes (`u8` Brotli quality where 0 means the
+/// encoder default, `u8` patch format where 0 means 2 = Table Keyed partial
+/// invalidation, 6 reserved bytes that must be 0), then `u32 BE base count`,
+/// base code points (`u32 BE` each), `u32 BE segment count`, and for each
+/// segment `u32 BE count` followed by its code points; the remaining bytes are
+/// the font.
+pub(super) fn ift_encode_params(input: &[u8]) -> Result<IftEncodeParams<'_>, FfiError> {
+    if input.len() < 8 {
+        return Err(bad("IFT encode input needs an 8-byte options header"));
+    }
+    let quality = if input[0] == 0 {
+        None
+    } else {
+        if input[0] > 11 {
+            return Err(bad(format!(
+                "IFT brotli quality {} is outside 0..=11",
+                input[0]
+            )));
+        }
+        Some(input[0])
+    };
+    let format = match input[1] {
+        0 => None,
+        1 => Some(1u8),
+        2 => Some(2u8),
+        f => {
+            return Err(bad(format!(
+                "IFT encode patch format {f} is not a table keyed format"
+            )));
+        }
+    };
+    if input[2..8].iter().any(|&b| b != 0) {
+        return Err(bad("IFT encode reserved header bytes must be 0"));
+    }
+    let read_codepoints = |at: &mut usize| -> Result<Vec<u32>, FfiError> {
+        let n = input
+            .get(*at..*at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            .ok_or_else(|| bad("IFT encode codepoint list is truncated"))?;
+        let start = *at + 4;
+        let end = start
+            .checked_add(
+                n.checked_mul(4)
+                    .ok_or_else(|| bad("IFT encode codepoint count overflow"))?,
+            )
+            .filter(|&e| e <= input.len())
+            .ok_or_else(|| bad("IFT encode codepoint list is longer than the input"))?;
+        let cps = input[start..end]
+            .chunks_exact(4)
+            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        *at = end;
+        Ok(cps)
+    };
+    let mut at = 8usize;
+    let base = read_codepoints(&mut at)?;
+    let segment_count = input
+        .get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| bad("IFT encode segment count is truncated"))?;
+    at += 4;
+    if segment_count > 1024 {
+        return Err(bad(format!(
+            "IFT encode segment count {segment_count} is unreasonably large"
+        )));
+    }
+    let mut segments = Vec::with_capacity(segment_count);
+    for _ in 0..segment_count {
+        segments.push(read_codepoints(&mut at)?);
+    }
+    Ok((quality, format, base, segments, &input[at..]))
+}
+
+/// `OP_IFT_APPLY` parameters: format code, compatibility ID, patch URL, patch
+/// bytes and the base font bytes.
+pub(super) type IftApplyParams<'a> = (u8, [u8; 16], &'a str, &'a [u8], &'a [u8]);
+
+/// `OP_IFT_APPLY` prefix: `u32 BE` patch format (1, 2 or 3), 16-byte
+/// compatibility ID, `u32 BE` URL length + UTF-8 URL, `u32 BE` patch length +
+/// patch bytes; the remaining bytes are the base font.
+pub(super) fn ift_apply_params(input: &[u8]) -> Result<IftApplyParams<'_>, FfiError> {
+    if input.len() < 4 + 16 + 4 {
+        return Err(bad("IFT apply input needs a 24-byte header before the URL"));
+    }
+    let format = match be32(input, 0) {
+        1 => 1u8,
+        2 => 2u8,
+        3 => 3u8,
+        f => return Err(bad(format!("unknown IFT patch format {f}"))),
+    };
+    let mut compatibility_id = [0u8; 16];
+    compatibility_id.copy_from_slice(&input[4..20]);
+    let url_len = be32(input, 20) as usize;
+    let url_end = 24usize
+        .checked_add(url_len)
+        .filter(|&e| e <= input.len())
+        .ok_or_else(|| bad("IFT apply patch URL is longer than the input"))?;
+    let url = std::str::from_utf8(&input[24..url_end])
+        .map_err(|_| bad("IFT apply patch URL is not UTF-8"))?;
+    let patch_len = input
+        .get(url_end..url_end + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| bad("IFT apply patch length is truncated"))?;
+    let patch_start = url_end + 4;
+    let patch_end = patch_start
+        .checked_add(patch_len)
+        .filter(|&e| e <= input.len())
+        .ok_or_else(|| bad("IFT apply patch bytes are longer than the input"))?;
+    Ok((
+        format,
+        compatibility_id,
+        url,
+        &input[patch_start..patch_end],
+        &input[patch_end..],
+    ))
+}
+
 /// The error surface of a failed audit (stateless or handle): Unsupported
 /// keeps its status, everything else is the Ruby command error JSON.
 pub(super) fn audit_failure(e: &Error, stage: crate::audit::Stage) -> FfiError {

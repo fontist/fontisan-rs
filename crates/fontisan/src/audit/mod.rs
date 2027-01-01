@@ -64,6 +64,12 @@ pub const STRICT_REGISTRY: &[(&str, CheckFn)] = &[(strict_spec::CODE, strict_spe
 pub const HINTING_BYTECODE_REGISTRY: &[(&str, CheckFn)] =
     &[(hinting_bytecode::CODE, hinting_bytecode::run)];
 
+/// The opt-in `ift` check (W3C Incremental Font Transfer patch map tables).
+/// Kept out of [`REGISTRY`] so the default audit profile and its parity
+/// goldens stay unchanged; reached through `check_by_code` and the `strict`
+/// profile's `strict_spec` check.
+pub const IFT_REGISTRY: &[(&str, CheckFn)] = &[(ift::CODE, ift::run)];
+
 /// Codes owned by this card's registered checks (parity compares only these).
 pub fn registered_codes() -> Vec<&'static str> {
     REGISTRY.iter().map(|(c, _)| *c).collect()
@@ -78,6 +84,7 @@ pub fn check_by_code(code: &str) -> Option<CheckFn> {
         .chain(fontspector::REGISTRY.iter())
         .chain(STRICT_REGISTRY.iter())
         .chain(HINTING_BYTECODE_REGISTRY.iter())
+        .chain(IFT_REGISTRY.iter())
         .find(|(c, _)| *c == code)
         .map(|(_, f)| *f)
 }

@@ -174,6 +174,31 @@ pub const OP_SCAN: u32 = 10;
 /// the profile-name prefix when [`AUDIT_FLAG_PROFILE`] is set); `flags` =
 /// [`AUDIT_FLAG_VALIDATE`] | [`AUDIT_FLAG_FONTSPECTOR`] | [`AUDIT_FLAG_PROFILE`].
 pub const OP_AUDIT_DIR: u32 = 11;
+/// Inspect the W3C Incremental Font Transfer `IFT `/`IFTX` tables (W3C IFT CR
+/// draft 2025-11-18). `input` = font bytes (ttf/otf/woff/woff2); payload = the
+/// inspection JSON of `crate::ift::inspect_bytes` (`incremental`, `valid`,
+/// `tables`, `issues`). Failure status `ConvertFailed`, message
+/// `<ruby class>: <message>`.
+pub const OP_IFT_INSPECT: u32 = 13;
+/// Encode an incremental font: Table Keyed patches over a code point
+/// segmentation. `input` = 8-byte options header (u8 Brotli quality where 0 =
+/// default 5, u8 patch format where 0 = default 2 = Table Keyed partial
+/// invalidation, 6 reserved bytes = 0), u32 BE base code point count + code
+/// points, u32 BE segment count + per segment (u32 BE count + code points),
+/// then the font bytes. Payload = `u32 BE` manifest length, manifest JSON,
+/// `u32 BE` blob count, then each blob (`u32 BE` length + bytes): blob 0 is
+/// the initial font, blobs 1.. are the patches in manifest order. Manifest:
+/// `{initial_font_size, initial_font_sha256, compatibility_id, patch_count,
+/// patches:[{url, id, id_type, format, format_name, compatibility_id, size,
+/// sha256, added_codepoint_count, added_codepoint_ranges}]}`. Failure status
+/// `ConvertFailed`, message `<ruby class>: <message>`.
+pub const OP_IFT_ENCODE: u32 = 14;
+/// Apply one IFT patch file. `input` = u32 BE patch format (1/2 Table Keyed,
+/// 3 Glyph Keyed), 16-byte compatibility ID, u32 BE URL length + UTF-8 patch
+/// URL, u32 BE patch length + patch bytes, then the base font bytes. Payload =
+/// the extended sfnt. Failure status `ConvertFailed`, message
+/// `<ruby class>: <message>`.
+pub const OP_IFT_APPLY: u32 = 15;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +313,89 @@ pub(super) fn finish_result(
         unsafe { *out = result::into_raw(status, kind, &message, payload) };
     }
     status as i32
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `OP_IFT_ENCODE` payload: manifest JSON plus the initial font and patch blobs.
+fn pack_ift_encoding(enc: &crate::ift::IftEncoding) -> Vec<u8> {
+    use crate::ift::EntryId;
+    use crate::json::Json;
+    let patches: Vec<Json> = enc
+        .patches
+        .iter()
+        .map(|p| {
+            let (id_type, id) = match &p.id {
+                EntryId::Numeric(n) => ("numeric", Json::from(*n)),
+                EntryId::String(bytes) => (
+                    "string",
+                    Json::from(String::from_utf8_lossy(bytes).into_owned()),
+                ),
+            };
+            let fields: Vec<(&'static str, Json)> = vec![
+                ("url", Json::from(p.url.as_str())),
+                ("id_type", Json::from(id_type)),
+                ("id", id),
+                ("format", Json::from(p.format.code())),
+                ("format_name", Json::from(p.format.as_str())),
+                ("compatibility_id", Json::from(p.compatibility_id.to_hex())),
+                ("size", Json::from(p.bytes.len())),
+                ("sha256", Json::from(sha256_hex(&p.bytes))),
+                (
+                    "added_codepoint_count",
+                    Json::from(p.subset_definition.codepoints.len()),
+                ),
+                (
+                    "added_codepoint_ranges",
+                    crate::ift::inspect::ranges_json(&p.subset_definition.codepoints),
+                ),
+                (
+                    "target_codepoint_count",
+                    Json::from(p.target_definition.codepoints.len()),
+                ),
+            ];
+            Json::Obj(fields)
+        })
+        .collect();
+    let manifest = Json::Obj(vec![
+        ("initial_font_size", Json::from(enc.initial_font.len())),
+        (
+            "initial_font_sha256",
+            Json::from(sha256_hex(&enc.initial_font)),
+        ),
+        (
+            "compatibility_id",
+            Json::from(enc.compatibility_id.to_hex()),
+        ),
+        (
+            "initial_codepoint_count",
+            Json::from(enc.initial_definition.codepoints.len()),
+        ),
+        (
+            "initial_codepoint_ranges",
+            crate::ift::inspect::ranges_json(&enc.initial_definition.codepoints),
+        ),
+        ("patch_count", Json::from(enc.patches.len())),
+        ("patches", Json::Arr(patches)),
+    ]);
+    let manifest = manifest.render().into_bytes();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(manifest.len() as u32).to_be_bytes());
+    out.extend_from_slice(&manifest);
+    out.extend_from_slice(&((enc.patches.len() + 1) as u32).to_be_bytes());
+    out.extend_from_slice(&(enc.initial_font.len() as u32).to_be_bytes());
+    out.extend_from_slice(&enc.initial_font);
+    for p in &enc.patches {
+        out.extend_from_slice(&(p.bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&p.bytes);
+    }
+    out
 }
 
 /// # Safety
@@ -465,6 +573,52 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                 OP_AUDIT => read_ops::audit(input, req.flags),
                 OP_SCAN => read_ops::scan(input),
                 _ => read_ops::audit_dir(input, req.flags),
+            }
+        }
+        OP_IFT_INSPECT | OP_IFT_ENCODE | OP_IFT_APPLY => {
+            if req.input.is_null() && req.input_len != 0 {
+                return Err(FfiError::new(
+                    FontisanStatus::InvalidArgument,
+                    "input is null with non-zero length",
+                ));
+            }
+            let input: &[u8] = if req.input_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
+            };
+            let failed = |e: crate::ift::IftError| {
+                FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
+            };
+            match req.op {
+                OP_IFT_INSPECT => crate::ift::inspect_bytes(input)
+                    .map(String::into_bytes)
+                    .map_err(failed),
+                OP_IFT_ENCODE => {
+                    let (quality, format, base, segments, font) = params::ift_encode_params(input)?;
+                    let patch_format = match format {
+                        Some(f) => crate::ift::PatchFormat::from_code(f).map_err(|e| {
+                            FfiError::new(FontisanStatus::InvalidArgument, e.message)
+                        })?,
+                        None => crate::ift::PatchFormat::TableKeyedPartial,
+                    };
+                    let options = crate::ift::IftEncodeOptions {
+                        brotli_quality: quality.unwrap_or(crate::ift::DEFAULT_IFT_BROTLI_QUALITY),
+                        patch_format,
+                        ..crate::ift::IftEncodeOptions::default()
+                    };
+                    let encoding =
+                        crate::ift::encode(font, &base, &segments, &options).map_err(failed)?;
+                    Ok(pack_ift_encoding(&encoding))
+                }
+                _ => {
+                    let (format, compatibility_id, url, patch, font) =
+                        params::ift_apply_params(input)?;
+                    let format = crate::ift::PatchFormat::from_code(format)
+                        .map_err(|e| FfiError::new(FontisanStatus::InvalidArgument, e.message))?;
+                    let compat = crate::ift::CompatibilityId(compatibility_id);
+                    crate::ift::apply_patch(font, patch, url, format, &compat).map_err(failed)
+                }
             }
         }
         op => Err(FfiError::new(
