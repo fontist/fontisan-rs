@@ -615,16 +615,16 @@ fn validate_extended(font: &Font<'_>, out: &mut Vec<Edition5Issue>) {
             ));
         } else {
             match (font.hhea_profile(), font.glyph_count()) {
-                (Ok(Some(h)), Ok(Some(n))) => {
-                    if h.number_of_h_metrics == 0 || h.number_of_h_metrics > n {
-                        out.push(Edition5Issue::error(
-                            "HHEA.numberOfHMetrics",
-                            format!(
-                                "HHEA.numberOfHMetrics ({}) must be between 1 and the glyph count ({n})",
-                                h.number_of_h_metrics
-                            ),
-                        ));
-                    }
+                (Ok(Some(h)), Ok(Some(n)))
+                    if h.number_of_h_metrics == 0 || h.number_of_h_metrics > n =>
+                {
+                    out.push(Edition5Issue::error(
+                        "HHEA.numberOfHMetrics",
+                        format!(
+                            "HHEA.numberOfHMetrics ({}) must be between 1 and the glyph count ({n})",
+                            h.number_of_h_metrics
+                        ),
+                    ));
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     out.push(Edition5Issue::error("HMTX", e.message));

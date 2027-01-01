@@ -1821,10 +1821,8 @@ fn cmap_format_12(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let mut fmt12s: Vec<Vec<(u32, u32)>> = Vec::new();
     for (format, m) in cmap.subtable_maps() {
         match format {
-            4 => {
-                if fmt4.is_empty() {
-                    fmt4 = m;
-                }
+            4 if fmt4.is_empty() => {
+                fmt4 = m;
             }
             12 => fmt12s.push(m),
             _ => {}
