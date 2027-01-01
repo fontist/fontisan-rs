@@ -1,0 +1,1377 @@
+{
+ "fonts": [
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "names": {
+    "family": "Source Sans 3",
+    "style": "Regular",
+    "legacy_family": "Source Sans 3",
+    "legacy_style": "Regular",
+    "legacy_family_split": false,
+    "wws": null,
+    "family_aliases": [
+     "Source Sans 3"
+    ],
+    "style_aliases": [
+     "Regular"
+    ],
+    "full_name": "Source Sans 3",
+    "postscript_name": "SourceSans3-Regular"
+   },
+   "kind": {
+    "format": "truetype",
+    "class": "sans_serif",
+    "panose": [
+     2,
+     11,
+     5,
+     3,
+     3,
+     4,
+     3,
+     2,
+     2,
+     4
+    ]
+   },
+   "group": {
+    "group": "western",
+    "native": null
+   },
+   "line_metrics": {
+    "units_per_em": 1000,
+    "ascent": 1000,
+    "descent": -326,
+    "leading": 0,
+    "typo_ascent": 1000,
+    "cap_height": 660,
+    "x_height": 486
+   },
+   "vertical": {
+    "em_box": [
+     830.0,
+     -170.0
+    ],
+    "em_box_source": "ideographic",
+    "declared_em_box": [
+     830.0,
+     -170.0
+    ],
+    "ideographic_em_box": [
+     830.0,
+     -170.0
+    ],
+    "icf_box": [
+     780.0,
+     -120.0
+    ]
+   },
+   "features": {
+    "tags": [
+     "aalt",
+     "c2sc",
+     "case",
+     "ccmp",
+     "cv01",
+     "cv02",
+     "cv03",
+     "cv04",
+     "cv05",
+     "cv06",
+     "cv07",
+     "cv08",
+     "cv09",
+     "cv10",
+     "cv11",
+     "cv12",
+     "cv13",
+     "cv14",
+     "cv15",
+     "cv16",
+     "cv17",
+     "cv18",
+     "cv19",
+     "dlig",
+     "dnom",
+     "frac",
+     "hlig",
+     "kern",
+     "liga",
+     "locl",
+     "mark",
+     "mkmk",
+     "numr",
+     "onum",
+     "ordn",
+     "pnum",
+     "salt",
+     "sinf",
+     "size",
+     "smcp",
+     "ss01",
+     "ss02",
+     "ss03",
+     "ss04",
+     "ss05",
+     "ss06",
+     "ss07",
+     "ss08",
+     "ss09",
+     "ss10",
+     "subs",
+     "sups",
+     "titl",
+     "zero"
+    ],
+    "stylistic_sets": {
+     "1": "Serifed I (▲ i)",
+     "2": "Simple a g l",
+     "3": "Simple a",
+     "4": "Simple g",
+     "5": "Simple l (▼ L)",
+     "6": "Serifed a",
+     "7": "Centered ogoneks [ Ą Ę ą ę ų ] (Na-Dené)",
+     "8": "N-shaped Eng [ Ŋ ] (Sami)",
+     "9": "Capital figures",
+     "10": "Dotted zero [ 0 ]"
+    }
+   },
+   "canonical": {
+    "index": 0,
+    "format": "ttf",
+    "names": {
+     "family": "Source Sans 3",
+     "style": "Regular",
+     "legacy_family": "Source Sans 3",
+     "legacy_style": "Regular",
+     "legacy_family_split": false,
+     "wws": null,
+     "family_aliases": [
+      "Source Sans 3"
+     ],
+     "style_aliases": [
+      "Regular"
+     ],
+     "full_name": "Source Sans 3",
+     "postscript_name": "SourceSans3-Regular"
+    },
+    "traits": {
+     "weight": 400,
+     "italic": false
+    },
+    "kind": {
+     "format": "truetype",
+     "class": "sans_serif",
+     "panose": [
+      2,
+      11,
+      5,
+      3,
+      3,
+      4,
+      3,
+      2,
+      2,
+      4
+     ]
+    },
+    "group": {
+     "group": "western",
+     "native": null
+    },
+    "line_metrics": {
+     "units_per_em": 1000,
+     "ascent": 1000,
+     "descent": -326,
+     "leading": 0,
+     "typo_ascent": 1000,
+     "cap_height": 660,
+     "x_height": 486
+    },
+    "vertical": {
+     "em_box": [
+      830,
+      -170
+     ],
+     "em_box_source": "ideographic",
+     "declared_em_box": [
+      830,
+      -170
+     ],
+     "ideographic_em_box": [
+      830,
+      -170
+     ],
+     "icf_box": [
+      780,
+      -120
+     ]
+    },
+    "features": {
+     "tags": [
+      "aalt",
+      "c2sc",
+      "case",
+      "ccmp",
+      "cv01",
+      "cv02",
+      "cv03",
+      "cv04",
+      "cv05",
+      "cv06",
+      "cv07",
+      "cv08",
+      "cv09",
+      "cv10",
+      "cv11",
+      "cv12",
+      "cv13",
+      "cv14",
+      "cv15",
+      "cv16",
+      "cv17",
+      "cv18",
+      "cv19",
+      "dlig",
+      "dnom",
+      "frac",
+      "hlig",
+      "kern",
+      "liga",
+      "locl",
+      "mark",
+      "mkmk",
+      "numr",
+      "onum",
+      "ordn",
+      "pnum",
+      "salt",
+      "sinf",
+      "size",
+      "smcp",
+      "ss01",
+      "ss02",
+      "ss03",
+      "ss04",
+      "ss05",
+      "ss06",
+      "ss07",
+      "ss08",
+      "ss09",
+      "ss10",
+      "subs",
+      "sups",
+      "titl",
+      "zero"
+     ],
+     "stylistic_sets": {
+      "1": "Serifed I (▲ i)",
+      "2": "Simple a g l",
+      "3": "Simple a",
+      "4": "Simple g",
+      "5": "Simple l (▼ L)",
+      "6": "Serifed a",
+      "7": "Centered ogoneks [ Ą Ę ą ę ų ] (Na-Dené)",
+      "8": "N-shaped Eng [ Ŋ ] (Sami)",
+      "9": "Capital figures",
+      "10": "Dotted zero [ 0 ]"
+     }
+    },
+    "variable": false,
+    "axes": [],
+    "named_instance_count": 0,
+    "coverage": {
+     "codepoints": 1614
+    }
+   },
+   "vmetrics": {
+    "一": null
+   },
+   "instance_postscript_names": []
+  },
+  {
+   "font": "SourceSans3-Regular.otf",
+   "names": {
+    "family": "Source Sans 3",
+    "style": "Regular",
+    "legacy_family": "Source Sans 3",
+    "legacy_style": "Regular",
+    "legacy_family_split": false,
+    "wws": null,
+    "family_aliases": [
+     "Source Sans 3"
+    ],
+    "style_aliases": [
+     "Regular"
+    ],
+    "full_name": "Source Sans 3",
+    "postscript_name": "SourceSans3-Regular"
+   },
+   "kind": {
+    "format": "opentype",
+    "class": "sans_serif",
+    "panose": [
+     2,
+     11,
+     5,
+     3,
+     3,
+     4,
+     3,
+     2,
+     2,
+     4
+    ]
+   },
+   "group": {
+    "group": "western",
+    "native": null
+   },
+   "line_metrics": {
+    "units_per_em": 1000,
+    "ascent": 1000,
+    "descent": -326,
+    "leading": 0,
+    "typo_ascent": 1000,
+    "cap_height": 660,
+    "x_height": 486
+   },
+   "vertical": {
+    "em_box": [
+     830.0,
+     -170.0
+    ],
+    "em_box_source": "ideographic",
+    "declared_em_box": [
+     830.0,
+     -170.0
+    ],
+    "ideographic_em_box": [
+     830.0,
+     -170.0
+    ],
+    "icf_box": [
+     780.0,
+     -120.0
+    ]
+   },
+   "features": {
+    "tags": [
+     "aalt",
+     "c2sc",
+     "case",
+     "ccmp",
+     "cv01",
+     "cv02",
+     "cv03",
+     "cv04",
+     "cv05",
+     "cv06",
+     "cv07",
+     "cv08",
+     "cv09",
+     "cv10",
+     "cv11",
+     "cv12",
+     "cv13",
+     "cv14",
+     "cv15",
+     "cv16",
+     "cv17",
+     "cv18",
+     "cv19",
+     "dlig",
+     "dnom",
+     "frac",
+     "hlig",
+     "kern",
+     "liga",
+     "locl",
+     "mark",
+     "mkmk",
+     "numr",
+     "onum",
+     "ordn",
+     "pnum",
+     "salt",
+     "sinf",
+     "size",
+     "smcp",
+     "ss01",
+     "ss02",
+     "ss03",
+     "ss04",
+     "ss05",
+     "ss06",
+     "ss07",
+     "ss08",
+     "ss09",
+     "ss10",
+     "subs",
+     "sups",
+     "titl",
+     "zero"
+    ],
+    "stylistic_sets": {
+     "1": "Serifed I (▲ i)",
+     "2": "Simple a g l",
+     "3": "Simple a",
+     "4": "Simple g",
+     "5": "Simple l (▼ L)",
+     "6": "Serifed a",
+     "7": "Centered ogoneks [ Ą Ę ą ę ų ] (Na-Dené)",
+     "8": "N-shaped Eng [ Ŋ ] (Sami)",
+     "9": "Capital figures",
+     "10": "Dotted zero [ 0 ]"
+    }
+   },
+   "canonical": {
+    "index": 0,
+    "format": "otf",
+    "names": {
+     "family": "Source Sans 3",
+     "style": "Regular",
+     "legacy_family": "Source Sans 3",
+     "legacy_style": "Regular",
+     "legacy_family_split": false,
+     "wws": null,
+     "family_aliases": [
+      "Source Sans 3"
+     ],
+     "style_aliases": [
+      "Regular"
+     ],
+     "full_name": "Source Sans 3",
+     "postscript_name": "SourceSans3-Regular"
+    },
+    "traits": {
+     "weight": 400,
+     "italic": false
+    },
+    "kind": {
+     "format": "opentype",
+     "class": "sans_serif",
+     "panose": [
+      2,
+      11,
+      5,
+      3,
+      3,
+      4,
+      3,
+      2,
+      2,
+      4
+     ]
+    },
+    "group": {
+     "group": "western",
+     "native": null
+    },
+    "line_metrics": {
+     "units_per_em": 1000,
+     "ascent": 1000,
+     "descent": -326,
+     "leading": 0,
+     "typo_ascent": 1000,
+     "cap_height": 660,
+     "x_height": 486
+    },
+    "vertical": {
+     "em_box": [
+      830,
+      -170
+     ],
+     "em_box_source": "ideographic",
+     "declared_em_box": [
+      830,
+      -170
+     ],
+     "ideographic_em_box": [
+      830,
+      -170
+     ],
+     "icf_box": [
+      780,
+      -120
+     ]
+    },
+    "features": {
+     "tags": [
+      "aalt",
+      "c2sc",
+      "case",
+      "ccmp",
+      "cv01",
+      "cv02",
+      "cv03",
+      "cv04",
+      "cv05",
+      "cv06",
+      "cv07",
+      "cv08",
+      "cv09",
+      "cv10",
+      "cv11",
+      "cv12",
+      "cv13",
+      "cv14",
+      "cv15",
+      "cv16",
+      "cv17",
+      "cv18",
+      "cv19",
+      "dlig",
+      "dnom",
+      "frac",
+      "hlig",
+      "kern",
+      "liga",
+      "locl",
+      "mark",
+      "mkmk",
+      "numr",
+      "onum",
+      "ordn",
+      "pnum",
+      "salt",
+      "sinf",
+      "size",
+      "smcp",
+      "ss01",
+      "ss02",
+      "ss03",
+      "ss04",
+      "ss05",
+      "ss06",
+      "ss07",
+      "ss08",
+      "ss09",
+      "ss10",
+      "subs",
+      "sups",
+      "titl",
+      "zero"
+     ],
+     "stylistic_sets": {
+      "1": "Serifed I (▲ i)",
+      "2": "Simple a g l",
+      "3": "Simple a",
+      "4": "Simple g",
+      "5": "Simple l (▼ L)",
+      "6": "Serifed a",
+      "7": "Centered ogoneks [ Ą Ę ą ę ų ] (Na-Dené)",
+      "8": "N-shaped Eng [ Ŋ ] (Sami)",
+      "9": "Capital figures",
+      "10": "Dotted zero [ 0 ]"
+     }
+    },
+    "variable": false,
+    "axes": [],
+    "named_instance_count": 0,
+    "coverage": {
+     "codepoints": 1614
+    }
+   },
+   "vmetrics": {
+    "一": null
+   },
+   "instance_postscript_names": []
+  },
+  {
+   "font": "NotoSansJP-Regular.otf",
+   "names": {
+    "family": "Noto Sans JP",
+    "style": "Regular",
+    "legacy_family": "Noto Sans JP",
+    "legacy_style": "Regular",
+    "legacy_family_split": false,
+    "wws": null,
+    "family_aliases": [
+     "Noto Sans JP"
+    ],
+    "style_aliases": [
+     "Regular"
+    ],
+    "full_name": "Noto Sans JP",
+    "postscript_name": "NotoSansJP-Regular"
+   },
+   "kind": {
+    "format": "opentype",
+    "class": "sans_serif",
+    "panose": [
+     2,
+     11,
+     5,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "group": {
+    "group": "japanese",
+    "native": null
+   },
+   "line_metrics": {
+    "units_per_em": 1000,
+    "ascent": 1160,
+    "descent": -288,
+    "leading": 0,
+    "typo_ascent": 880,
+    "cap_height": 733,
+    "x_height": 543
+   },
+   "vertical": {
+    "em_box": [
+     880.0,
+     -120.0
+    ],
+    "em_box_source": "ideographic",
+    "declared_em_box": [
+     880.0,
+     -120.0
+    ],
+    "ideographic_em_box": [
+     880.0,
+     -120.0
+    ],
+    "icf_box": [
+     834.0,
+     -74.0
+    ]
+   },
+   "features": {
+    "tags": [
+     "aalt",
+     "ccmp",
+     "dlig",
+     "fwid",
+     "halt",
+     "hist",
+     "hwid",
+     "jp78",
+     "jp83",
+     "jp90",
+     "kern",
+     "liga",
+     "locl",
+     "mark",
+     "nlck",
+     "palt",
+     "pwid",
+     "ruby",
+     "vert",
+     "vhal",
+     "vkrn",
+     "vpal",
+     "vrt2"
+    ],
+    "stylistic_sets": {}
+   },
+   "canonical": {
+    "index": 0,
+    "format": "otf",
+    "names": {
+     "family": "Noto Sans JP",
+     "style": "Regular",
+     "legacy_family": "Noto Sans JP",
+     "legacy_style": "Regular",
+     "legacy_family_split": false,
+     "wws": null,
+     "family_aliases": [
+      "Noto Sans JP"
+     ],
+     "style_aliases": [
+      "Regular"
+     ],
+     "full_name": "Noto Sans JP",
+     "postscript_name": "NotoSansJP-Regular"
+    },
+    "traits": {
+     "weight": 400,
+     "italic": false
+    },
+    "kind": {
+     "format": "opentype",
+     "class": "sans_serif",
+     "panose": [
+      2,
+      11,
+      5,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "group": {
+     "group": "japanese",
+     "native": null
+    },
+    "line_metrics": {
+     "units_per_em": 1000,
+     "ascent": 1160,
+     "descent": -288,
+     "leading": 0,
+     "typo_ascent": 880,
+     "cap_height": 733,
+     "x_height": 543
+    },
+    "vertical": {
+     "em_box": [
+      880,
+      -120
+     ],
+     "em_box_source": "ideographic",
+     "declared_em_box": [
+      880,
+      -120
+     ],
+     "ideographic_em_box": [
+      880,
+      -120
+     ],
+     "icf_box": [
+      834,
+      -74
+     ]
+    },
+    "features": {
+     "tags": [
+      "aalt",
+      "ccmp",
+      "dlig",
+      "fwid",
+      "halt",
+      "hist",
+      "hwid",
+      "jp78",
+      "jp83",
+      "jp90",
+      "kern",
+      "liga",
+      "locl",
+      "mark",
+      "nlck",
+      "palt",
+      "pwid",
+      "ruby",
+      "vert",
+      "vhal",
+      "vkrn",
+      "vpal",
+      "vrt2"
+     ],
+     "stylistic_sets": {}
+    },
+    "variable": false,
+    "axes": [],
+    "named_instance_count": 0,
+    "coverage": {
+     "codepoints": 16732
+    }
+   },
+   "vmetrics": {
+    "一": {
+     "gid": 2388,
+     "v_advance": 1000.0,
+     "v_origin": 880.0
+    },
+    "、": {
+     "gid": 1141,
+     "v_advance": 1000.0,
+     "v_origin": 880.0
+    },
+    "ま": {
+     "gid": 1265,
+     "v_advance": 1000.0,
+     "v_origin": 880.0
+    }
+   },
+   "instance_postscript_names": []
+  },
+  {
+   "font": "NotoSans[wdth,wght].ttf",
+   "names": {
+    "family": "Noto Sans",
+    "style": "Regular",
+    "legacy_family": "Noto Sans",
+    "legacy_style": "Regular",
+    "legacy_family_split": false,
+    "wws": null,
+    "family_aliases": [
+     "Noto Sans"
+    ],
+    "style_aliases": [
+     "Regular"
+    ],
+    "full_name": "Noto Sans Regular",
+    "postscript_name": "NotoSans-Regular"
+   },
+   "kind": {
+    "format": "variable",
+    "class": "sans_serif",
+    "panose": [
+     2,
+     11,
+     5,
+     2,
+     4,
+     5,
+     4,
+     2,
+     2,
+     4
+    ]
+   },
+   "group": {
+    "group": "western",
+    "native": null
+   },
+   "line_metrics": {
+    "units_per_em": 1000,
+    "ascent": 1069,
+    "descent": -293,
+    "leading": 0,
+    "typo_ascent": 1069,
+    "cap_height": 714,
+    "x_height": 536
+   },
+   "vertical": {
+    "em_box": [
+     857.0,
+     -143.0
+    ],
+    "em_box_source": "cap_height",
+    "declared_em_box": [
+     857.0,
+     -143.0
+    ],
+    "ideographic_em_box": null,
+    "icf_box": [
+     807.0,
+     -93.0
+    ]
+   },
+   "features": {
+    "tags": [
+     "aalt",
+     "c2sc",
+     "case",
+     "ccmp",
+     "dnom",
+     "frac",
+     "kern",
+     "liga",
+     "lnum",
+     "locl",
+     "mark",
+     "mkmk",
+     "numr",
+     "onum",
+     "ordn",
+     "pnum",
+     "rtlm",
+     "salt",
+     "sinf",
+     "smcp",
+     "ss03",
+     "ss04",
+     "ss06",
+     "ss07",
+     "subs",
+     "sups",
+     "tnum",
+     "zero"
+    ],
+    "stylistic_sets": {
+     "3": "florin symbol",
+     "4": "Titling Alternates I and J for titling and all cap settings",
+     "6": "Accented Greek SC",
+     "7": "iota adscript"
+    }
+   },
+   "canonical": {
+    "index": 0,
+    "format": "ttf",
+    "names": {
+     "family": "Noto Sans",
+     "style": "Regular",
+     "legacy_family": "Noto Sans",
+     "legacy_style": "Regular",
+     "legacy_family_split": false,
+     "wws": null,
+     "family_aliases": [
+      "Noto Sans"
+     ],
+     "style_aliases": [
+      "Regular"
+     ],
+     "full_name": "Noto Sans Regular",
+     "postscript_name": "NotoSans-Regular"
+    },
+    "traits": {
+     "weight": 400,
+     "italic": false
+    },
+    "kind": {
+     "format": "variable",
+     "class": "sans_serif",
+     "panose": [
+      2,
+      11,
+      5,
+      2,
+      4,
+      5,
+      4,
+      2,
+      2,
+      4
+     ]
+    },
+    "group": {
+     "group": "western",
+     "native": null
+    },
+    "line_metrics": {
+     "units_per_em": 1000,
+     "ascent": 1069,
+     "descent": -293,
+     "leading": 0,
+     "typo_ascent": 1069,
+     "cap_height": 714,
+     "x_height": 536
+    },
+    "vertical": {
+     "em_box": [
+      857,
+      -143
+     ],
+     "em_box_source": "cap_height",
+     "declared_em_box": [
+      857,
+      -143
+     ],
+     "ideographic_em_box": null,
+     "icf_box": [
+      807,
+      -93
+     ]
+    },
+    "features": {
+     "tags": [
+      "aalt",
+      "c2sc",
+      "case",
+      "ccmp",
+      "dnom",
+      "frac",
+      "kern",
+      "liga",
+      "lnum",
+      "locl",
+      "mark",
+      "mkmk",
+      "numr",
+      "onum",
+      "ordn",
+      "pnum",
+      "rtlm",
+      "salt",
+      "sinf",
+      "smcp",
+      "ss03",
+      "ss04",
+      "ss06",
+      "ss07",
+      "subs",
+      "sups",
+      "tnum",
+      "zero"
+     ],
+     "stylistic_sets": {
+      "3": "florin symbol",
+      "4": "Titling Alternates I and J for titling and all cap settings",
+      "6": "Accented Greek SC",
+      "7": "iota adscript"
+     }
+    },
+    "variable": true,
+    "axes": [
+     {
+      "tag": "wght",
+      "min_raw": 6553600,
+      "default_raw": 26214400,
+      "max_raw": 58982400,
+      "name_id": 256
+     },
+     {
+      "tag": "wdth",
+      "min_raw": 4096000,
+      "default_raw": 6553600,
+      "max_raw": 6553600,
+      "name_id": 257
+     }
+    ],
+    "named_instance_count": 9,
+    "coverage": {
+     "codepoints": 2965
+    }
+   },
+   "vmetrics": {
+    "A": {
+     "gid": 36,
+     "v_advance": 1000.0,
+     "v_origin": 857.0
+    }
+   },
+   "instance_postscript_names": [
+    {
+     "coords": [],
+     "expected": "NotoSans-Regular"
+    },
+    {
+     "coords": [
+      [
+       "wght",
+       700.0
+      ],
+      [
+       "wdth",
+       100.0
+      ]
+     ],
+     "expected": "NotoSans-Bold"
+    },
+    {
+     "coords": [
+      [
+       "wght",
+       550.0
+      ]
+     ],
+     "expected": "NotoSans_550wght"
+    }
+   ]
+  },
+  {
+   "font": "MonaSansVF[wdth,wght,opsz,ital].ttf",
+   "names": {
+    "family": "Mona Sans VF",
+    "style": "Regular",
+    "legacy_family": "Mona Sans VF",
+    "legacy_style": "Regular",
+    "legacy_family_split": false,
+    "wws": null,
+    "family_aliases": [
+     "Mona Sans VF"
+    ],
+    "style_aliases": [
+     "Regular"
+    ],
+    "full_name": "Mona Sans VF",
+    "postscript_name": "MonaSansVF-Regular"
+   },
+   "kind": {
+    "format": "variable",
+    "class": "sans_serif",
+    "panose": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   "group": {
+    "group": "western",
+    "native": null
+   },
+   "line_metrics": {
+    "units_per_em": 1000,
+    "ascent": 1090,
+    "descent": -320,
+    "leading": 0,
+    "typo_ascent": 1090,
+    "cap_height": 729,
+    "x_height": 517
+   },
+   "vertical": {
+    "em_box": [
+     864.5,
+     -135.5
+    ],
+    "em_box_source": "cap_height",
+    "declared_em_box": [
+     864.5,
+     -135.5
+    ],
+    "ideographic_em_box": null,
+    "icf_box": [
+     814.5,
+     -85.5
+    ]
+   },
+   "features": {
+    "tags": [
+     "aalt",
+     "case",
+     "ccmp",
+     "dnom",
+     "frac",
+     "kern",
+     "liga",
+     "locl",
+     "mark",
+     "mkmk",
+     "numr",
+     "ordn",
+     "pnum",
+     "rlig",
+     "sinf",
+     "ss01",
+     "ss02",
+     "ss03",
+     "ss04",
+     "ss05",
+     "ss06",
+     "ss07",
+     "ss08",
+     "ss09",
+     "ss10",
+     "subs",
+     "sups",
+     "tnum"
+    ],
+    "stylistic_sets": {
+     "1": "Square dots",
+     "2": "Wider uppercase I",
+     "3": "Lowercase l with tail",
+     "4": "Lowercase l with top serif",
+     "5": "Double-storey a",
+     "6": "Double-storey g",
+     "7": "Square G",
+     "8": "Tabular zero with straight bar",
+     "9": "Q with diagonal arm",
+     "10": "J with bowl"
+    }
+   },
+   "canonical": {
+    "index": 0,
+    "format": "ttf",
+    "names": {
+     "family": "Mona Sans VF",
+     "style": "Regular",
+     "legacy_family": "Mona Sans VF",
+     "legacy_style": "Regular",
+     "legacy_family_split": false,
+     "wws": null,
+     "family_aliases": [
+      "Mona Sans VF"
+     ],
+     "style_aliases": [
+      "Regular"
+     ],
+     "full_name": "Mona Sans VF",
+     "postscript_name": "MonaSansVF-Regular"
+    },
+    "traits": {
+     "weight": 400,
+     "italic": false
+    },
+    "kind": {
+     "format": "variable",
+     "class": "sans_serif",
+     "panose": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "group": {
+     "group": "western",
+     "native": null
+    },
+    "line_metrics": {
+     "units_per_em": 1000,
+     "ascent": 1090,
+     "descent": -320,
+     "leading": 0,
+     "typo_ascent": 1090,
+     "cap_height": 729,
+     "x_height": 517
+    },
+    "vertical": {
+     "em_box": [
+      865,
+      -136
+     ],
+     "em_box_source": "cap_height",
+     "declared_em_box": [
+      865,
+      -136
+     ],
+     "ideographic_em_box": null,
+     "icf_box": [
+      815,
+      -86
+     ]
+    },
+    "features": {
+     "tags": [
+      "aalt",
+      "case",
+      "ccmp",
+      "dnom",
+      "frac",
+      "kern",
+      "liga",
+      "locl",
+      "mark",
+      "mkmk",
+      "numr",
+      "ordn",
+      "pnum",
+      "rlig",
+      "sinf",
+      "ss01",
+      "ss02",
+      "ss03",
+      "ss04",
+      "ss05",
+      "ss06",
+      "ss07",
+      "ss08",
+      "ss09",
+      "ss10",
+      "subs",
+      "sups",
+      "tnum"
+     ],
+     "stylistic_sets": {
+      "1": "Square dots",
+      "2": "Wider uppercase I",
+      "3": "Lowercase l with tail",
+      "4": "Lowercase l with top serif",
+      "5": "Double-storey a",
+      "6": "Double-storey g",
+      "7": "Square G",
+      "8": "Tabular zero with straight bar",
+      "9": "Q with diagonal arm",
+      "10": "J with bowl"
+     }
+    },
+    "variable": true,
+    "axes": [
+     {
+      "tag": "wdth",
+      "min_raw": 4915200,
+      "default_raw": 6553600,
+      "max_raw": 8192000,
+      "name_id": 256
+     },
+     {
+      "tag": "wght",
+      "min_raw": 13107200,
+      "default_raw": 13107200,
+      "max_raw": 58982400,
+      "name_id": 257
+     },
+     {
+      "tag": "opsz",
+      "min_raw": 0,
+      "default_raw": 0,
+      "max_raw": 6553600,
+      "name_id": 258
+     },
+     {
+      "tag": "ital",
+      "min_raw": 0,
+      "default_raw": 0,
+      "max_raw": 65536,
+      "name_id": 259
+     }
+    ],
+    "named_instance_count": 160,
+    "coverage": {
+     "codepoints": 568
+    }
+   },
+   "vmetrics": {
+    "A": {
+     "gid": 2,
+     "v_advance": 1000.0,
+     "v_origin": 864.5
+    }
+   },
+   "instance_postscript_names": [
+    {
+     "coords": [],
+     "expected": "MonaSansVF-Regular"
+    },
+    {
+     "coords": [
+      [
+       "wght",
+       700.0
+      ],
+      [
+       "wdth",
+       100.0
+      ],
+      [
+       "opsz",
+       72.0
+      ],
+      [
+       "ital",
+       0.0
+      ]
+     ],
+     "expected": "MonaSansVF-DisplayBold"
+    },
+    {
+     "coords": [
+      [
+       "wght",
+       550.0
+      ],
+      [
+       "wdth",
+       100.0
+      ],
+      [
+       "opsz",
+       72.0
+      ],
+      [
+       "ital",
+       0.0
+      ]
+     ],
+     "expected": "MonaSansVF_550wght_72opsz"
+    }
+   ]
+  }
+ ]
+}

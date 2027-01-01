@@ -196,3 +196,10 @@ path = "fuzz_targets/edition5.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ffi_face_facts"
+path = "fuzz_targets/ffi_face_facts.rs"
+test = false
+doc = false
+bench = false

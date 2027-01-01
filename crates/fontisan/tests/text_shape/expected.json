@@ -1,0 +1,683 @@
+{
+ "cases": [
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "Hello world",
+   "features": [],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 9,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 652,
+     "ay": 0
+    },
+    {
+     "g": 32,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 496,
+     "ay": 0
+    },
+    {
+     "g": 39,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 255,
+     "ay": 0
+    },
+    {
+     "g": 39,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 255,
+     "ay": 0
+    },
+    {
+     "g": 42,
+     "cl": 4,
+     "dx": 0,
+     "dy": 0,
+     "ax": 542,
+     "ay": 0
+    },
+    {
+     "g": 1,
+     "cl": 5,
+     "dx": 0,
+     "dy": 0,
+     "ax": 200,
+     "ay": 0
+    },
+    {
+     "g": 50,
+     "cl": 6,
+     "dx": 0,
+     "dy": 0,
+     "ax": 715,
+     "ay": 0
+    },
+    {
+     "g": 42,
+     "cl": 7,
+     "dx": 0,
+     "dy": 0,
+     "ax": 542,
+     "ay": 0
+    },
+    {
+     "g": 45,
+     "cl": 8,
+     "dx": 0,
+     "dy": 0,
+     "ax": 347,
+     "ay": 0
+    },
+    {
+     "g": 39,
+     "cl": 9,
+     "dx": 0,
+     "dy": 0,
+     "ax": 255,
+     "ay": 0
+    },
+    {
+     "g": 31,
+     "cl": 10,
+     "dx": 0,
+     "dy": 0,
+     "ax": 555,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "AVATAR office",
+   "features": [],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 2,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 530,
+     "ay": 0
+    },
+    {
+     "g": 23,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 501,
+     "ay": 0
+    },
+    {
+     "g": 2,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 489,
+     "ay": 0
+    },
+    {
+     "g": 21,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 496,
+     "ay": 0
+    },
+    {
+     "g": 2,
+     "cl": 4,
+     "dx": 0,
+     "dy": 0,
+     "ax": 544,
+     "ay": 0
+    },
+    {
+     "g": 19,
+     "cl": 5,
+     "dx": 0,
+     "dy": 0,
+     "ax": 569,
+     "ay": 0
+    },
+    {
+     "g": 1,
+     "cl": 6,
+     "dx": 0,
+     "dy": 0,
+     "ax": 200,
+     "ay": 0
+    },
+    {
+     "g": 42,
+     "cl": 7,
+     "dx": 0,
+     "dy": 0,
+     "ax": 542,
+     "ay": 0
+    },
+    {
+     "g": 687,
+     "cl": 8,
+     "dx": 0,
+     "dy": 0,
+     "ax": 577,
+     "ay": 0
+    },
+    {
+     "g": 36,
+     "cl": 10,
+     "dx": 0,
+     "dy": 0,
+     "ax": 246,
+     "ay": 0
+    },
+    {
+     "g": 30,
+     "cl": 11,
+     "dx": 0,
+     "dy": 0,
+     "ax": 435,
+     "ay": 0
+    },
+    {
+     "g": 32,
+     "cl": 12,
+     "dx": 0,
+     "dy": 0,
+     "ax": 496,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "AVATAR office",
+   "features": [
+    "-liga"
+   ],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 2,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 530,
+     "ay": 0
+    },
+    {
+     "g": 23,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 501,
+     "ay": 0
+    },
+    {
+     "g": 2,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 489,
+     "ay": 0
+    },
+    {
+     "g": 21,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 496,
+     "ay": 0
+    },
+    {
+     "g": 2,
+     "cl": 4,
+     "dx": 0,
+     "dy": 0,
+     "ax": 544,
+     "ay": 0
+    },
+    {
+     "g": 19,
+     "cl": 5,
+     "dx": 0,
+     "dy": 0,
+     "ax": 569,
+     "ay": 0
+    },
+    {
+     "g": 1,
+     "cl": 6,
+     "dx": 0,
+     "dy": 0,
+     "ax": 200,
+     "ay": 0
+    },
+    {
+     "g": 42,
+     "cl": 7,
+     "dx": 0,
+     "dy": 0,
+     "ax": 542,
+     "ay": 0
+    },
+    {
+     "g": 33,
+     "cl": 8,
+     "dx": 0,
+     "dy": 0,
+     "ax": 292,
+     "ay": 0
+    },
+    {
+     "g": 33,
+     "cl": 9,
+     "dx": 0,
+     "dy": 0,
+     "ax": 292,
+     "ay": 0
+    },
+    {
+     "g": 36,
+     "cl": 10,
+     "dx": 0,
+     "dy": 0,
+     "ax": 246,
+     "ay": 0
+    },
+    {
+     "g": 30,
+     "cl": 11,
+     "dx": 0,
+     "dy": 0,
+     "ax": 435,
+     "ay": 0
+    },
+    {
+     "g": 32,
+     "cl": 12,
+     "dx": 0,
+     "dy": 0,
+     "ax": 496,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "abc",
+   "features": [
+    "smcp"
+   ],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 1498,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 470,
+     "ay": 0
+    },
+    {
+     "g": 1499,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 526,
+     "ay": 0
+    },
+    {
+     "g": 1500,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 503,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "I l",
+   "features": [
+    "ss01"
+   ],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 692,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 343,
+     "ay": 0
+    },
+    {
+     "g": 1,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 200,
+     "ay": 0
+    },
+    {
+     "g": 39,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 255,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "SourceSans3-Regular.ttf",
+   "text": "i",
+   "features": [],
+   "language": "tr",
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 36,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 246,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "NotoSans-Regular.ttf",
+   "text": "AV fi office",
+   "features": [],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 36,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 599,
+     "ay": 0
+    },
+    {
+     "g": 57,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 600,
+     "ay": 0
+    },
+    {
+     "g": 3,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 260,
+     "ay": 0
+    },
+    {
+     "g": 1654,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 602,
+     "ay": 0
+    },
+    {
+     "g": 3,
+     "cl": 5,
+     "dx": 0,
+     "dy": 0,
+     "ax": 260,
+     "ay": 0
+    },
+    {
+     "g": 82,
+     "cl": 6,
+     "dx": 0,
+     "dy": 0,
+     "ax": 605,
+     "ay": 0
+    },
+    {
+     "g": 1656,
+     "cl": 7,
+     "dx": 0,
+     "dy": 0,
+     "ax": 946,
+     "ay": 0
+    },
+    {
+     "g": 70,
+     "cl": 10,
+     "dx": 0,
+     "dy": 0,
+     "ax": 480,
+     "ay": 0
+    },
+    {
+     "g": 72,
+     "cl": 11,
+     "dx": 0,
+     "dy": 0,
+     "ax": 564,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "NotoSans-Regular.ttf",
+   "text": "fi fi",
+   "features": [
+    "liga[0:2]=0"
+   ],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 73,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 344,
+     "ay": 0
+    },
+    {
+     "g": 76,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 258,
+     "ay": 0
+    },
+    {
+     "g": 3,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 260,
+     "ay": 0
+    },
+    {
+     "g": 1654,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 602,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "NotoSansJP-Regular.otf",
+   "text": "一、",
+   "features": [],
+   "language": "ja",
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 2388,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 1000,
+     "ay": 0
+    },
+    {
+     "g": 1141,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 1000,
+     "ay": 0
+    }
+   ]
+  },
+  {
+   "font": "NotoSansJP-Regular.otf",
+   "text": "一、",
+   "features": [],
+   "language": "ja",
+   "direction": "ttb",
+   "expected": [
+    {
+     "g": 2388,
+     "cl": 0,
+     "dx": -500,
+     "dy": -880,
+     "ax": 0,
+     "ay": -1000
+    },
+    {
+     "g": 15257,
+     "cl": 3,
+     "dx": -500,
+     "dy": -880,
+     "ax": 0,
+     "ay": -1000
+    }
+   ]
+  },
+  {
+   "font": "NotoSansJP-Regular.otf",
+   "text": "ま",
+   "features": [
+    "vpal",
+    "vkrn"
+   ],
+   "language": "ja",
+   "direction": "ttb",
+   "expected": [
+    {
+     "g": 17668,
+     "cl": 0,
+     "dx": -500,
+     "dy": -857,
+     "ax": 0,
+     "ay": -977
+    }
+   ]
+  },
+  {
+   "font": "NotoSans[wdth,wght].ttf",
+   "text": "AV fi office",
+   "features": [],
+   "language": null,
+   "direction": "ltr",
+   "expected": [
+    {
+     "g": 36,
+     "cl": 0,
+     "dx": 0,
+     "dy": 0,
+     "ax": 599,
+     "ay": 0
+    },
+    {
+     "g": 57,
+     "cl": 1,
+     "dx": 0,
+     "dy": 0,
+     "ax": 600,
+     "ay": 0
+    },
+    {
+     "g": 3,
+     "cl": 2,
+     "dx": 0,
+     "dy": 0,
+     "ax": 260,
+     "ay": 0
+    },
+    {
+     "g": 1654,
+     "cl": 3,
+     "dx": 0,
+     "dy": 0,
+     "ax": 602,
+     "ay": 0
+    },
+    {
+     "g": 3,
+     "cl": 5,
+     "dx": 0,
+     "dy": 0,
+     "ax": 260,
+     "ay": 0
+    },
+    {
+     "g": 82,
+     "cl": 6,
+     "dx": 0,
+     "dy": 0,
+     "ax": 605,
+     "ay": 0
+    },
+    {
+     "g": 1656,
+     "cl": 7,
+     "dx": 0,
+     "dy": 0,
+     "ax": 946,
+     "ay": 0
+    },
+    {
+     "g": 70,
+     "cl": 10,
+     "dx": 0,
+     "dy": 0,
+     "ax": 480,
+     "ay": 0
+    },
+    {
+     "g": 72,
+     "cl": 11,
+     "dx": 0,
+     "dy": 0,
+     "ax": 564,
+     "ay": 0
+    }
+   ]
+  }
+ ]
+}

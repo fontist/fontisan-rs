@@ -1,0 +1,108 @@
+# Face facts and the text-shaping layer (DesignCraft split)
+
+`fontisan-rs` owns the pure per-face facts derived from font bytes and the
+text-level shaping helpers over our GSUB/GPOS engine. Fontist owns filesystem
+discovery, catalogs, scoped views and fallback/selection policy. The split and
+the source material were evaluated from DesignCraft `crates/fonts` at commit
+`f141dd47`; the adapted code keeps the upstream MIT notice (see `NOTICE`).
+
+## Per-face facts
+
+All APIs are on `fontisan::sfnt::Font` (re-exported at `fontisan::sfnt`):
+
+| Area | API | Notes |
+|---|---|---|
+| Names | `Font::face_names() -> Option<FaceNames>` | typographic (IDs 16/17) over legacy (1/2), legacy family split (`legacy_family_split`), WWS (21/22, only when different), localized family/style aliases, full and PostScript names. `FaceNames` also mirrors the legacy pair as `legacy_family`/`legacy_style`. |
+| Name helpers | `sfnt::names::{norm, norm_chars, same_style, base_style, style_weight, style_italic}` | style-name normalisation and trait inference (`style_weight` returns 400 when unknown) |
+| Kind | `Font::kind() -> FaceKind`, `sfnt::kind::{read_kind, classify, panose_distance, format_from_tags}` | format (`TrueType`/`OpenType`/`Variable`/`Color`), class (`Serif`, `SlabSerif`, `SansSerif`, `Script`, `Monospaced`, `Decorative`, `Symbol`, `Other`), PANOSE. `Font::kind()` falls back to the `l`/`I` outline serif heuristic when the tables and family name say nothing. |
+| Menu group | `Font::group(family) -> GroupInfo`, `sfnt::group::{declared_group, covered_group, group_of_language, group_of_tag}` | `FontGroup` (`Western`, `Japanese`, `ChineseSimplified`, `ChineseTraditional`, `Korean`) and the native CJK family name. Precedence: `meta` `dlng`/`slng` → `name` languages → OS/2 code pages (family region tag breaks ties) → cmap coverage. Menu label/sort policy stays in fontist. |
+| Line metrics | `Font::line_metrics() -> Option<LineMetrics>` | `units_per_em`, `ascent`, `descent` (negative), `leading`, `typo_ascent`, `cap_height`, `x_height`; OS/2 typo metrics when `USE_TYPO_METRICS`, else hhea (skrifa/FreeType's selection), cap/x measured from the `H`/`x` outlines when undeclared. |
+| Vertical metrics | `Font::v_advance(gid)`, `Font::v_origin(gid)`, `Font::em_box()`, `Font::declared_em_box()`, `Font::ideographic_em_box()`, `Font::icf_box()` | `v_advance` from `vmtx` (else one em); `v_origin` from `VORG`, else glyph top + `vmtx` top side bearing, else the em box top. `em_box` is `(top, bottom)` + `EmBoxSource::{Ideographic, CapHeight, Assumed}`: `BASE` `idtp`/`ideo` (Han/kana/DFLT script rank), CJK one-em typo pair, cap-height centred, or 0.88 em assumed. `icf_box` is `BASE` `icft`/`icfb` (one side mirrored) else the em box inset by 5%. |
+| Features | `Font::features() -> FontFeatures` | union of GSUB and GPOS feature tags plus the `uiNameID` name of `ss01`..`ss20` (FeatureParams format 1). |
+| Instance PostScript name | `Font::instance_postscript_name(&[([u8;4], f32)]) -> Option<String>` | Adobe TN #5902: named instance `postScriptNameID` (used as it stands, legal chars only), else family prefix (ID 25 → 16 → 1) + subfamily; arbitrary point `_<decimal><tag>` per non-default axis; 63-character limit with digest last resort. `None` for a static font. |
+| Glyph lookup | `Font::glyph_for(c) -> u32`, `Font::first_glyph(&[char]) -> u32` | 0 = `.notdef`, through the font's chosen cmap subtable. |
+| Traits | `Font::traits() -> FaceTraits`, `sfnt::names::face_traits` | `weight` (OS/2 `usWeightClass`, else `head.macStyle` bold → 700, else style-name weight) and `italic` (OS/2 italic/oblique bits, `head.macStyle`, `post` italic angle, else style name). |
+| Coverage | `Font::codepoint_count() -> usize` | mapped non-`.notdef` codepoints in the font's chosen cmap subtable. |
+| Facts document | `Font::face_facts_json() -> Json`, `sfnt::face_facts_json(&Font)` (also `fontisan::face_facts_json`) | the canonical Ruby `Reference.facts` per-face schema: `index`, `format` (file format), `names`, `traits`, `kind`, `group`, `line_metrics`, `vertical`, `features`, `variable`, `axes` (raw 16.16 `min_raw`/`default_raw`/`max_raw`/`name_id`), `named_instance_count`, `coverage { codepoints }`. Font units are integers rounded half away from zero. Shared by the C ABI and the native bindings. |
+| Face index | `Font::face_index() -> usize` | the `font_index` the face was loaded with (collection member index; 0 for a plain font). |
+| Light scan | `fontisan::scan::scan_meta_path(path) -> Vec<MetaFace>`, `scan::scan_meta_bytes(&[u8])` | the `file_face_names` strategy: reads only the table directory plus `name`, `OS/2`, `meta`, `post` (and `cmap` only when the font declares no language or code page). Caps: 256 faces, 1 MiB `name`, 64 KiB small tables, 4 MiB `cmap`; faces without `glyf`/`CFF `/`CFF2`/`VARC` are skipped; a TTC is read face by face. `MetaFace` carries names, group/native, kind/PANOSE and `variable` (an `fvar` table exists). |
+
+Loading modes still apply: in `metadata` mode tables outside the metadata set
+are gated out (as for every other `Font` accessor), so the fact APIs fall back
+to their defaults; call them on a full-mode `Font` (`Font::from_bytes`) for
+complete facts.
+
+## Text-shaping layer (`fontisan::sfnt::shape::text`)
+
+Over the existing glyph-run engine (`Font::shape_glyphs`):
+
+* `Font::shape_text(text, features, map, context) -> Result<Vec<TextGlyph>, ShapeError>`
+  — UTF-8 to glyphs, clusters are byte offsets in `text`; bidi and script runs
+  via `unicode-bidi`/`unicode-script`; OpenType script tag from the ISO 15924
+  short name (HarfBuzz's special cases); BCP 47 language → OpenType language
+  system tag for `locl` (common language subset); ranged features; the
+  InDesign-style presentation-ligature fallback (`ff`, `fi`, `fl`, `ffi`, `ffl`
+  via U+FB00–U+FB04, kerning re-probed against the ligature, monospaced and
+  Turkish/Azerbaijani dotless-i exemptions); `map` substitutes characters while
+  clusters stay byte offsets.
+* `Font::shape_text_vertical(text, features, map, context)`
+  — upright top-to-bottom: `vert` on by default (with HarfBuzz's global search
+  over the FeatureList even when the chosen LangSys omits it), horizontal-only
+  defaults off, `vkrn`/`vpal` when the caller turns them on, advances from
+  `vmtx` (negative `y_advance`), `x_advance` zero.
+* `ShapeContext { before, after, language, split_marks, unjoined }`,
+  `RangedFeature { tag, enabled, start, end }`, `feature("liga" | "-kern" |
+  "+ss01")`, `features_in(features, range)`.
+* Helpers: `is_rtl(c)`, `joins_next(c)`, `joins_prev(c)`, `joined_at(text, at)`.
+* `TextGlyph { gid, cluster, x_advance, y_advance, x_offset, y_offset,
+  safe_tatweel_before, rtl }` in font units, y up.
+
+### Consumer contract and engine limits
+
+This is the HarfBuzz-free text layer over our own GSUB/GPOS engine; the engine
+is not replaced with harfrust. Documented limits:
+
+* Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering, mark
+  reordering, Unicode normalization) is not performed. `ShapeContext::before` /
+  `after` are accepted but do not join across runs; `split_marks` is accepted
+  and ignored (clusters are byte offsets of each character).
+  `safe_tatweel_before` is always false; callers can use `joined_at`.
+* Arabic contextual alternates are kept as given, except `calt` turned off over
+  a letter with a kasra and a small low/high meem (InDesign's rule);
+  `ShapeContext::unjoined` turns the joining forms and `rlig`/`calt` off for
+  joining scripts.
+* Ranged features are applied by splitting a run into segments where the active
+  feature set is uniform (boundaries snapped to UTF-8 character boundaries); a
+  lookup never crosses a segment boundary, so kerning/ligatures can be lost
+  where a range ends mid-word. Without ranged features a run is shaped in one
+  piece. A feature off for any byte of a segment is off for the segment (matching
+  HarfBuzz for features that need every letter, such as `liga`).
+* Vertical shaping reads `vmtx`/`vhea` (not `VVAR`); GPOS offsets are relative
+  to the glyph's vertical origin as in HarfBuzz's finish step.
+* `ShapeContext::language` maps a common subset of BCP 47 tags (plus
+  `zh-Hans`/`zh-Hant`, `tr`, `az`, `crh`, `gag`, `kk`, `tt`, …); unknown tags
+  leave the default LangSys.
+
+## C ABI (additive, ABI version 3)
+
+New op codes (existing struct layouts and call semantics are unchanged; see
+`include/fontisan.h` for the exact byte layouts):
+
+| Op | Code | Input | Payload |
+|---|---|---|---|
+| `OP_FACE_FACTS` | 17 | 16-byte prefix (u32 BE face index, 12 reserved) + font bytes | the canonical per-face facts JSON of `Font::face_facts_json()`: `index`, `format`, `names`, `traits`, `kind`, `group`, `line_metrics`, `vertical` (em/ICF boxes + source), `features` (tags + stylistic sets), `variable`, `axes` (raw 16.16), `named_instance_count`, `coverage` |
+| `OP_INSTANCE_PSNAME` | 18 | u32 BE face index, u32 BE axis count N, N × (tag[4], i32 BE 16.16), font bytes | UTF-8 TN #5902 name (empty = `None`) |
+| `OP_SCAN_META` | 19 | UTF-8 path of one font file | packed rows (`read_ops::pack`) of `MetaFace::to_json` |
+| `OP_SHAPE_TEXT` | 20 | u32 BE font length F, u32 BE face index, F font bytes, flags u32 (bit 0 vertical, bit 1 unjoined), feature_count u32, language_len u32, map_mode u32 (0 identity, 1 uppercase, 2 lowercase), features × 16 bytes (tag[4], start u32, end u32, enabled u32), language bytes, text bytes | JSON `{"glyphs":[{gid,cluster,x_advance,y_advance,x_offset,y_offset,rtl,safe_tatweel_before},…]}` |
+
+Handles (`fontisan_handle_call`) support `OP_FACE_FACTS` (no input),
+`OP_INSTANCE_PSNAME` (coordinate list only) and `OP_SHAPE_TEXT` (shape
+parameters only), using the handle's fully parsed face.
+
+## Not ported (on purpose)
+
+Bundled OFL fonts and product defaults (`DEFAULT_FAMILY`, `FALLBACK_FAMILY`),
+the process-global `FontDb`, `FaceRef`, outline caches and `BezPath` rendering
+helpers, AAT `morx` handling, `harfrust` and its `VerticalFuncs`, document
+font loading and filesystem policy (fontist), and editorial substitution tables
+(fontist).
