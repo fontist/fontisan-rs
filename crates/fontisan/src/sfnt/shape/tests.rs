@@ -2481,6 +2481,136 @@ fn anchor_format_3_variation_rounds_anchor_difference() {
 }
 
 // ---------------------------------------------------------------------------
+// HVAR / VVAR advance variation deltas
+// ---------------------------------------------------------------------------
+
+/// An `HVAR` or `VVAR` table: version 1.0, store offset, advance mapping
+/// offset, then zero side-bearing/origin mapping offsets. Both tables share
+/// this header layout up to the advance mapping at offset 8.
+fn metric_var_table(store: &[u8], advance_map: Option<&[u8]>) -> Vec<u8> {
+    let mut b = B::new();
+    b.u16(1);
+    b.u16(0);
+    let store_slot = b.reserve32();
+    let map_slot = b.reserve32();
+    b.u32(0);
+    b.u32(0);
+    b.u32(0);
+    let so = b.append(store);
+    b.patch32(store_slot, so as u32);
+    if let Some(m) = advance_map {
+        let mo = b.append(m);
+        b.patch32(map_slot, mo as u32);
+    }
+    b.into_vec()
+}
+
+/// A format 0 DeltaSetIndexMap with entryFormat 1 (2-bit inner index,
+/// 1-byte entries: `outer << 2 | inner`).
+fn delta_set_index_map(entries: &[u8]) -> Vec<u8> {
+    let mut m = vec![0u8, 1];
+    m.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    m.extend_from_slice(entries);
+    m
+}
+
+#[test]
+fn hvar_and_vvar_apply_advance_deltas() {
+    // One region peaking at normalized 0.25 (F2Dot14 4096), support [0, 0.5].
+    let regions = vec![vec![(0, 4096, 8192)]];
+    // HVAR implicit mapping (advance map offset 0): outer 0, inner = glyph id.
+    let mut rows: Vec<Vec<i32>> = vec![vec![0]; usize::from(NUM_GLYPHS)];
+    rows[1] = vec![100];
+    rows[2] = vec![-40];
+    let hvar_store = item_var_store(1, &regions, &[encode_var_data(&[0], 1, false, &rows)]);
+    let hvar_font = font_with(&[(*b"HVAR", metric_var_table(&hvar_store, None))]);
+    let adv = |font: &[u8], coords: Option<Vec<f32>>, gid: u32| {
+        let mut opts = latn();
+        opts.variations = coords;
+        shape(font, &[gid], &opts).unwrap()[0].x_advance
+    };
+    assert_eq!(adv(&hvar_font, None, 1), advance(1));
+    assert_eq!(adv(&hvar_font, Some(vec![0.0]), 1), advance(1));
+    // Full region scalar: +100 / -40; half scalar at 0.125: +50 / -20.
+    assert_eq!(adv(&hvar_font, Some(vec![0.25]), 1), advance(1) + 100);
+    assert_eq!(adv(&hvar_font, Some(vec![0.25]), 2), advance(2) - 40);
+    assert_eq!(adv(&hvar_font, Some(vec![0.125]), 1), advance(1) + 50);
+    assert_eq!(adv(&hvar_font, Some(vec![0.125]), 2), advance(2) - 20);
+    // Glyphs with no delta stay at their hmtx advance.
+    assert_eq!(adv(&hvar_font, Some(vec![0.25]), 0), advance(0));
+
+    // VVAR with an explicit DeltaSetIndexMap: gid 1 -> (outer 1, inner 0),
+    // every other glyph -> (0, 0) (zero delta).
+    let mut rows0: Vec<Vec<i32>> = vec![vec![0]; usize::from(NUM_GLYPHS)];
+    rows0[0] = vec![0];
+    let store = item_var_store(
+        1,
+        &regions,
+        &[
+            encode_var_data(&[0], 1, false, &rows0),
+            encode_var_data(&[0], 1, false, &[vec![30]]),
+        ],
+    );
+    let mut entries = vec![0u8; usize::from(NUM_GLYPHS)];
+    entries[1] = 1 << 2;
+    let vvar = metric_var_table(&store, Some(&delta_set_index_map(&entries)));
+    let base = crate::sfnt::testing::with_vmtx(&font_with(&[]), (1000, 0), &[]).unwrap();
+    let vvar_font = crate::sfnt::testing::with_table(&base, *b"VVAR", vvar).unwrap();
+    let vadv = |font: &[u8], coords: Option<Vec<f32>>, gid: u32| {
+        let mut opts = latn().with_vertical(true);
+        opts.variations = coords;
+        shape(font, &[gid], &opts).unwrap()[0].y_advance
+    };
+    // Advance height 1000 + 30 -> y_advance -(1030).
+    assert_eq!(vadv(&vvar_font, Some(vec![0.25]), 1), -1030);
+    assert_eq!(vadv(&vvar_font, None, 1), -1000);
+    assert_eq!(vadv(&vvar_font, Some(vec![0.25]), 2), -1000);
+}
+
+#[test]
+fn long_runs_scale_the_operation_budget() {
+    // Ten lookups over a 64 KB run: about 2M operation charges, which the
+    // fixed 1,000,000 default budget rejected (LimitExceeded(Operations)).
+    let lookups: Vec<LookupDef> = (0..10)
+        .map(|_| LookupDef::new(1).sub(single_f1(&[66], 0)))
+        .collect();
+    let gsub = build_gsub(b"liga", lookups);
+    let base = crate::sfnt::testing::font_mapping("Long Run", &[('a', 'a')]).unwrap();
+    let font_bytes = crate::sfnt::testing::with_table(&base, *b"GSUB", gsub).unwrap();
+    let font = Font::from_bytes(&font_bytes).unwrap();
+    let text = "a".repeat(64 * 1024);
+    assert_eq!(text.len(), 65_536);
+    let glyphs = font
+        .shape_text_with_options(
+            &text,
+            &[],
+            |c| c,
+            ShapeContext::default(),
+            &ShapeOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(glyphs.len(), 65_536);
+    assert!(glyphs.iter().all(|g| g.gid == 66));
+    let scaled = ShapeLimits::for_input(text.len());
+    assert!(scaled.max_operations > ShapeLimits::default().max_operations);
+    assert_eq!(
+        scaled.max_operations,
+        ShapeLimits::default().max_operations + text.len() * ShapeLimits::OPERATIONS_PER_INPUT
+    );
+    assert_eq!(ShapeLimits::for_input(0), ShapeLimits::default());
+    // Explicit limits are not scaled: a tiny budget still aborts.
+    let tiny = ShapeOptions::new().with_limits(ShapeLimits {
+        max_operations: 5,
+        ..ShapeLimits::default()
+    });
+    assert_eq!(
+        font.shape_text_with_options("aaaa", &[], |c| c, ShapeContext::default(), &tiny)
+            .unwrap_err(),
+        ShapeError::LimitExceeded(ShapeLimit::Operations)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Bounds and malformed-table robustness
 // ---------------------------------------------------------------------------
 

@@ -20,10 +20,10 @@ All APIs are on `fontisan::sfnt::Font` (re-exported at `fontisan::sfnt`):
 | Vertical metrics | `Font::v_advance(gid)`, `Font::v_origin(gid)`, `Font::em_box()`, `Font::declared_em_box()`, `Font::ideographic_em_box()`, `Font::icf_box()` | `v_advance` from `vmtx` (else one em); `v_origin` from `VORG`, else glyph top + `vmtx` top side bearing, else the em box top. `em_box` is `(top, bottom)` + `EmBoxSource::{Ideographic, CapHeight, Assumed}`: `BASE` `idtp`/`ideo` (Han/kana/DFLT script rank), CJK one-em typo pair, cap-height centred, or 0.88 em assumed. `icf_box` is `BASE` `icft`/`icfb` (one side mirrored) else the em box inset by 5%. |
 | Features | `Font::features() -> FontFeatures` | union of GSUB and GPOS feature tags plus the `uiNameID` name of `ss01`..`ss20` (FeatureParams format 1). |
 | Instance PostScript name | `Font::instance_postscript_name(&[([u8;4], f32)]) -> Option<String>` | Adobe TN #5902: named instance `postScriptNameID` (used as it stands, legal chars only), else family prefix (ID 25 → 16 → 1) + subfamily; arbitrary point `_<decimal><tag>` per non-default axis; 63-character limit with digest last resort. `None` for a static font. |
-| Glyph lookup | `Font::glyph_for(c) -> u32`, `Font::first_glyph(&[char]) -> u32` | 0 = `.notdef`, through the font's chosen cmap subtable. |
+| Glyph lookup | `Font::glyph_for(c) -> u32`, `Font::first_glyph(&[char]) -> u32` | 0 = `.notdef`, through the best Unicode cmap subtable (`Cmap::best_mappings`: format 12 `(3,10)`/`(0,4)` preferred over format 4 `(3,1)`, the fontTools/skrifa selection). `Font::cmap()` and `Cmap::mappings()` keep the Ruby reference's `(3,10) -> (3,1) -> platform 0` selection for read goldens. |
 | Traits | `Font::traits() -> FaceTraits`, `sfnt::names::face_traits` | `weight` (OS/2 `usWeightClass`, else `head.macStyle` bold → 700, else style-name weight) and `italic` (OS/2 italic/oblique bits, `head.macStyle`, `post` italic angle, else style name). |
-| Coverage | `Font::codepoint_count() -> usize` | mapped non-`.notdef` codepoints in the font's chosen cmap subtable. |
-| Facts document | `Font::face_facts_json() -> Json`, `sfnt::face_facts_json(&Font)` (also `fontisan::face_facts_json`) | the canonical Ruby `Reference.facts` per-face schema: `index`, `format` (file format), `names`, `traits`, `kind`, `group`, `line_metrics`, `vertical`, `features`, `variable`, `axes` (raw 16.16 `min_raw`/`default_raw`/`max_raw`/`name_id`), `named_instance_count`, `coverage { codepoints }`. Font units are integers rounded half away from zero. Shared by the C ABI and the native bindings. |
+| Coverage | `Font::codepoint_count() -> usize`, `Font::coverage_ranges() -> Vec<(u32, u32)>` | mapped non-`.notdef` codepoints and sorted inclusive `(start, end)` coverage ranges (adjacent codepoints merged) in the best Unicode cmap subtable (format 12 preferred over format 4). |
+| Facts document | `Font::face_facts_json() -> Json`, `sfnt::face_facts_json(&Font)` (also `fontisan::face_facts_json`) | the canonical Ruby `Reference.facts` per-face schema: `index`, `format` (file format), `names`, `traits`, `kind`, `group`, `line_metrics`, `vertical`, `features`, `variable`, `axes` (raw 16.16 `min_raw`/`default_raw`/`max_raw`/`name_id`), `named_instance_count`, `coverage { codepoints, ranges }`. `coverage.ranges` is additive (index format v5 compatible): sorted inclusive `[start, end]` pairs from the best Unicode cmap, at most `MAX_COVERAGE_RANGES` (8,192) entries; when the face has more, only the first 8,192 ranges are emitted and `coverage.ranges_truncated` is `true` (absent otherwise). Font units are integers rounded half away from zero. Shared by the C ABI and the native bindings. |
 | Face index | `Font::face_index() -> usize` | the `font_index` the face was loaded with (collection member index; 0 for a plain font). |
 | Light scan | `fontisan::scan::scan_meta_path(path) -> Vec<MetaFace>`, `scan::scan_meta_bytes(&[u8])` | the `file_face_names` strategy: reads only the table directory plus `name`, `OS/2`, `meta`, `post` (and `cmap` only when the font declares no language or code page). Caps: 256 faces, 1 MiB `name`, 64 KiB small tables, 4 MiB `cmap`; faces without `glyf`/`CFF `/`CFF2`/`VARC` are skipped; a TTC is read face by face. `MetaFace` carries names, group/native, kind/PANOSE and `variable` (an `fvar` table exists). |
 
@@ -45,11 +45,28 @@ Over the existing glyph-run engine (`Font::shape_glyphs`):
   via U+FB00–U+FB04, kerning re-probed against the ligature, monospaced and
   Turkish/Azerbaijani dotless-i exemptions); `map` substitutes characters while
   clusters stay byte offsets.
+* `Font::shape_text_with_options(text, features, map, context, &ShapeOptions)`
+  (and the vertical form `shape_text_vertical_with_options`) — the same text
+  layer with explicit options: `ShapeOptions::variations` (normalized `fvar`
+  coordinates in `[-1, 1]`, see `Font::normalize_variations` for user-space
+  design coordinates through `fvar` + `avar`) reach GSUB FeatureVariations,
+  GPOS variation data and HVAR/VVAR advance deltas; `ShapeOptions::limits`
+  tunes the work budget. The default limits scale with `text.len()` through
+  `ShapeLimits::for_input` (a base budget plus a per-input allowance), so a
+  64 KB single run shapes; explicit limits are used as given.
 * `Font::shape_text_vertical(text, features, map, context)`
   — upright top-to-bottom: `vert` on by default (with HarfBuzz's global search
   over the FeatureList even when the chosen LangSys omits it), horizontal-only
   defaults off, `vkrn`/`vpal` when the caller turns them on, advances from
-  `vmtx` (negative `y_advance`), `x_advance` zero.
+  `vmtx` (negative `y_advance`; VVAR advance height deltas when variations are
+  given), `x_advance` zero.
+* `Font::shape_glyphs(&[ShapeGlyphInput], &ShapeOptions)` — the glyph-run
+  engine: GSUB/GPOS (with FeatureVariations and GPOS variation data at the
+  normalized coordinates), HVAR horizontal / VVAR vertical advance deltas.
+* `Font::normalize_variations(user_coords) -> Vec<f32>` — user-space `fvar`
+  coordinates in axis order (defaults for missing axes, clamped to the axis
+  range) normalized to `[-1, 1]` with the `avar` segment map (and `avar` v2
+  deltas) applied.
 * `ShapeContext { before, after, language, split_marks, unjoined }`,
   `RangedFeature { tag, enabled, start, end }`, `feature("liga" | "-kern" |
   "+ss01")`, `features_in(features, range)`.
@@ -62,11 +79,14 @@ Over the existing glyph-run engine (`Font::shape_glyphs`):
 This is the HarfBuzz-free text layer over our own GSUB/GPOS engine; the engine
 is not replaced with harfrust. Documented limits:
 
-* Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering, mark
-  reordering, Unicode normalization) is not performed. `ShapeContext::before` /
-  `after` are accepted but do not join across runs; `split_marks` is accepted
-  and ignored (clusters are byte offsets of each character).
-  `safe_tatweel_before` is always false; callers can use `joined_at`.
+* Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering,
+  mark reordering, Unicode normalization) is not performed. `ShapeContext::before` /
+  `after` are accepted but do not join across runs. Combining marks share
+  their base character's cluster by default (HarfBuzz's monotone graphemes);
+  `ShapeContext::split_marks` gives every character a cluster of its own
+  (`MonotoneCharacters`). `safe_tatweel_before` is true on the first glyph of
+  a cluster whose surrounding letters join (`joined_at`); vertical shaping
+  leaves it false.
 * Arabic contextual alternates are kept as given, except `calt` turned off over
   a letter with a kasra and a small low/high meem (InDesign's rule);
   `ShapeContext::unjoined` turns the joining forms and `rlig`/`calt` off for
@@ -77,11 +97,13 @@ is not replaced with harfrust. Documented limits:
   where a range ends mid-word. Without ranged features a run is shaped in one
   piece. A feature off for any byte of a segment is off for the segment (matching
   HarfBuzz for features that need every letter, such as `liga`).
-* Vertical shaping reads `vmtx`/`vhea` (not `VVAR`); GPOS offsets are relative
-  to the glyph's vertical origin as in HarfBuzz's finish step.
+* Vertical shaping reads `vmtx`/`vhea` with VVAR advance height deltas at
+  non-default variation coordinates; GPOS offsets are relative to the glyph's
+  vertical origin as in HarfBuzz's finish step.
 * `ShapeContext::language` maps a common subset of BCP 47 tags (plus
   `zh-Hans`/`zh-Hant`, `tr`, `az`, `crh`, `gag`, `kk`, `tt`, …); unknown tags
   leave the default LangSys.
+* AAT `morx`/`mort` tables are not processed (documented gap; see "Not ported").
 
 ## C ABI (additive, ABI version 3)
 
@@ -103,6 +125,7 @@ parameters only), using the handle's fully parsed face.
 
 Bundled OFL fonts and product defaults (`DEFAULT_FAMILY`, `FALLBACK_FAMILY`),
 the process-global `FontDb`, `FaceRef`, outline caches and `BezPath` rendering
-helpers, AAT `morx` handling, `harfrust` and its `VerticalFuncs`, document
+helpers, AAT `morx`/`mort` handling (documented shaping gap), `harfrust` and its
+`VerticalFuncs`, document
 font loading and filesystem policy (fontist), and editorial substitution tables
 (fontist).

@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use fontisan::audit;
 use fontisan::read;
-use fontisan::sfnt::{LoadingMode, Options};
+use fontisan::sfnt::{Font, LoadingMode, Options, ShapeContext};
 
 /// Measured in fontisan-phase0 (Phase 0 head):
 ///   bundle exec ruby -Ilib -e 'require "fontisan"; require "json";
@@ -516,4 +516,61 @@ fn woff2_widens_short_loca_when_padded_glyf_overflows() {
             );
         }
     }
+}
+
+/// Songti SC (face 1 of the macOS collection) has a format-4 `(3,1)` subtable
+/// mapping 31,246 codepoints and a format-12 `(0,4)` subtable mapping 32,965
+/// (the supplementary-plane ideographs included). The Ruby-parity `cmap()`
+/// selection picks `(3,1)`; the best-Unicode selector (`glyph_for`,
+/// `codepoint_count`, coverage ranges and text shaping) prefers format 12.
+/// Reference: fontTools `getBestCmap`, and HarfBuzz's own charmap.
+#[test]
+fn best_cmap_prefers_format_12_over_format_4_on_songti_sc() {
+    let Some(bytes) = [
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/Library/Fonts/Songti.ttc",
+    ]
+    .iter()
+    .find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let font = Font::load(&bytes, 1, Options::default()).unwrap();
+    let cmap = font.cmap().unwrap().unwrap();
+    // Ruby parity: `cmap()` keeps the (3,1) format 4 selection.
+    assert_eq!(cmap.mappings().len(), 31_246);
+    // Best Unicode cmap: (0,4) format 12 wins.
+    assert_eq!(cmap.best_mappings().len(), 32_965);
+    assert_eq!(font.codepoint_count(), 32_965);
+    for (c, want) in [
+        ('\u{20021}', 41_317),
+        ('\u{2003E}', 40_052),
+        ('\u{2FA07}', 25_470),
+    ] {
+        assert_eq!(font.glyph_for(c), want, "{c:?}");
+        assert_eq!(
+            cmap.best_mappings()
+                .iter()
+                .find(|&&(cp, _)| cp == c as u32)
+                .map(|&(_, g)| g),
+            Some(want),
+            "{c:?}"
+        );
+    }
+    // Text shaping maps supplementary-plane characters through the best cmap.
+    let glyphs = font
+        .shape_text(
+            "\u{20021}\u{2003E}\u{2FA07}",
+            &[],
+            |c| c,
+            ShapeContext::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        glyphs.iter().map(|g| g.gid).collect::<Vec<_>>(),
+        vec![41_317, 40_052, 25_470]
+    );
+    // Coverage ranges are sorted inclusive ranges and include the supplement.
+    let ranges = font.coverage_ranges();
+    assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0));
+    assert!(ranges.iter().any(|&(s, e)| s <= 0x20021 && 0x20021 <= e));
 }

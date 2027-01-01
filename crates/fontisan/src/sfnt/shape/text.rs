@@ -12,8 +12,12 @@
 //! * Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering,
 //!   mark reordering, normalization) is not performed: this is the HarfBuzz-free
 //!   text layer over our own GSUB/GPOS engine. `ShapeContext::before`/`after`
-//!   are accepted for API parity but do not join letters across runs;
-//!   `split_marks` is accepted and ignored (clusters stay at character starts).
+//!   are accepted for API parity but do not join letters across runs.
+//!   Combining marks share their base character's cluster by default
+//!   (HarfBuzz's monotone graphemes); `ShapeContext::split_marks` gives every
+//!   character a cluster of its own (`MonotoneCharacters`).
+//!   `safe_tatweel_before` is true on the first glyph of a cluster where the
+//!   letters on either side join (the same test as [`joined_at`]).
 //! * Arabic contextual alternates are kept as given, except `calt` turned off
 //!   over a letter with a kasra and a small meem (as InDesign does); the
 //!   `unjoined` switch turns the joining forms and `rlig`/`calt` off for
@@ -31,16 +35,17 @@
 //!   default LangSys.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::ops::Range;
 
 use unicode_bidi::BidiClass;
 use unicode_script::{Script, UnicodeScript};
 
+use super::super::cmap::BestCmap;
 use super::super::font::Font;
-use super::super::hmtx::Hmtx;
+use super::super::hmtx::HmtxAdvance;
 use super::super::layout::Tag;
-use super::{FeatureSetting, ShapeError, ShapeGlyphInput, ShapeOptions};
+use super::{FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimits, ShapeOptions};
 
 /// One positioned glyph of shaped text, in font units (y up).
 ///
@@ -57,8 +62,9 @@ pub struct TextGlyph {
     pub y_advance: i32,
     pub x_offset: i32,
     pub y_offset: i32,
-    /// Always false in this engine: complex-script joining is not performed
-    /// (see [`joined_at`] for the pure joining helper).
+    /// A tatweel can be inserted before this glyph: the first glyph of a
+    /// cluster whose surrounding letters join ([`joined_at`]). Always false
+    /// for vertical shaping.
     pub safe_tatweel_before: bool,
     /// Direction used for shaping (right-to-left runs).
     pub rtl: bool,
@@ -219,8 +225,10 @@ pub struct ShapeContext<'a> {
     pub before: &'a str,
     pub after: &'a str,
     pub language: Option<&'a str>,
-    /// Give every character a cluster of its own. Accepted for API parity;
-    /// clusters are already byte offsets of each character here.
+    /// Give every character a cluster of its own (HarfBuzz
+    /// `MonotoneCharacters`), so a style change on a combining mark can find
+    /// each glyph's own character. Off by default, where combining marks
+    /// share their base character's cluster (monotone graphemes).
     pub split_marks: bool,
     /// Letters of joining scripts (Arabic and the like) don't join: the joining
     /// forms, mandatory ligatures and contextual alternates are turned off.
@@ -745,43 +753,54 @@ fn merge_presentation_ligatures(
     *glyphs = out;
 }
 
-/// Map a character to its glyph id in the font's chosen cmap (0 = .notdef).
-fn glyph_map(font: &Font<'_>) -> HashMap<u32, u16> {
-    let mut map = HashMap::new();
-    if let Ok(Some(cmap)) = font.cmap() {
-        for (cp, gid) in cmap.mappings() {
-            if gid <= u32::from(u16::MAX) {
-                map.entry(cp).or_insert(gid as u16);
-            }
-        }
-    }
-    map
-}
+/// Direct-mapped size of the text shaper's char -> glyph cache.
+const GLYPH_CACHE_SIZE: usize = 256;
 
-fn hmtx_of(font: &Font<'_>) -> Option<Hmtx> {
-    let hhea = font.hhea().ok().flatten()?;
-    let maxp = font.maxp().ok().flatten()?;
-    font.hmtx(hhea.number_of_h_metrics, maxp.num_glyphs).ok()
+#[derive(Clone, Copy, Default)]
+struct GlyphCacheEntry {
+    /// Codepoint + 1 (`0` = empty slot).
+    key: u32,
+    gid: u32,
 }
 
 /// Cached cmap and hmtx lookups for one text-shaping call.
 struct TextShaper<'f, 'b> {
     font: &'f Font<'b>,
-    cmap: HashMap<u32, u16>,
-    hmtx: Option<Hmtx>,
+    /// The caller's options (variations, limits) with the limits scaled for
+    /// the text length when they are the default budget.
+    options: ShapeOptions,
+    /// Best Unicode cmap subtable lookup (format 12 preferred over format 4).
+    cmap: BestCmap<'f>,
+    glyph_cache: RefCell<[GlyphCacheEntry; GLYPH_CACHE_SIZE]>,
+    hmtx: Option<HmtxAdvance<'f>>,
 }
 
 impl<'f, 'b> TextShaper<'f, 'b> {
-    fn new(font: &'f Font<'b>) -> Self {
+    fn new(font: &'f Font<'b>, options: ShapeOptions) -> Self {
         Self {
             font,
-            cmap: glyph_map(font),
-            hmtx: hmtx_of(font),
+            options,
+            cmap: BestCmap::parse(font.table_data("cmap").unwrap_or(&[])),
+            glyph_cache: RefCell::new([GlyphCacheEntry::default(); GLYPH_CACHE_SIZE]),
+            hmtx: HmtxAdvance::for_font(font),
         }
     }
 
     fn glyph(&self, c: char) -> Option<u16> {
-        self.cmap.get(&(c as u32)).copied().filter(|&g| g != 0)
+        let cp = c as u32;
+        let key = cp + 1;
+        let slot = (cp as usize).wrapping_mul(0x9E37_79B1) & (GLYPH_CACHE_SIZE - 1);
+        let gid = {
+            let mut cache = self.glyph_cache.borrow_mut();
+            if cache[slot].key == key {
+                cache[slot].gid
+            } else {
+                let gid = self.cmap.glyph(cp);
+                cache[slot] = GlyphCacheEntry { key, gid };
+                gid
+            }
+        };
+        u16::try_from(gid).ok().filter(|&g| g != 0)
     }
 
     fn advance(&self, gid: u16) -> Option<i32> {
@@ -791,11 +810,30 @@ impl<'f, 'b> TextShaper<'f, 'b> {
             .map(i32::from)
     }
 
-    fn inputs(&self, text: &str, map: &dyn Fn(char) -> char) -> Vec<ShapeGlyphInput> {
+    fn inputs(
+        &self,
+        text: &str,
+        map: &dyn Fn(char) -> char,
+        split_marks: bool,
+    ) -> Vec<ShapeGlyphInput> {
+        let mut base = 0usize;
         text.char_indices()
-            .map(|(i, c)| ShapeGlyphInput {
-                glyph_id: u32::from(self.glyph(map(c)).unwrap_or(0)),
-                cluster: i as u32,
+            .map(|(i, c)| {
+                // Monotone graphemes (the default) give a combining mark the
+                // cluster of the base character it attaches to; `split_marks`
+                // (HarfBuzz `MonotoneCharacters`) gives every character its own.
+                let cluster = if split_marks {
+                    i
+                } else if i > 0 && unicode_bidi::bidi_class(c) == BidiClass::NSM {
+                    base
+                } else {
+                    base = i;
+                    i
+                };
+                ShapeGlyphInput {
+                    glyph_id: u32::from(self.glyph(map(c)).unwrap_or(0)),
+                    cluster: cluster as u32,
+                }
             })
             .collect()
     }
@@ -811,14 +849,12 @@ impl<'f, 'b> TextShaper<'f, 'b> {
         context: ShapeContext<'_>,
         vertical: bool,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
-        let inputs = self.inputs(text, map);
-        let mut options = ShapeOptions::new()
-            .with_script(script_tag(script))
-            .with_vertical(vertical);
-        if let Some(language) = context.language.and_then(language_system_tag) {
-            options = options.with_language(language);
-        }
+        let inputs = self.inputs(text, map, context.split_marks);
+        let mut options = self.options.clone();
+        options.script = Some(script_tag(script));
+        options.language = context.language.and_then(language_system_tag);
         options.features = settings.to_vec();
+        options.vertical = vertical;
         let shaped = self.font.shape_glyphs(&inputs, &options)?;
         Ok(shaped
             .glyphs
@@ -995,7 +1031,20 @@ impl<'f, 'b> TextShaper<'f, 'b> {
             for g in &mut glyphs {
                 g.cluster += range.start;
             }
+            let start = out.len();
             out.extend(glyphs);
+            // A tatweel can be inserted before a glyph where the letters on
+            // either side of its cluster join (the first glyph of each cluster
+            // only: a mark sharing its base's cluster is not a joining
+            // position). Only Arabic runs have joining letters.
+            if script == Script::Arabic {
+                let mut previous_cluster = None;
+                for g in &mut out[start..] {
+                    let first_of_cluster = previous_cluster != Some(g.cluster);
+                    g.safe_tatweel_before = first_of_cluster && joined_at(text, g.cluster);
+                    previous_cluster = Some(g.cluster);
+                }
+            }
         }
         Ok(out)
     }
@@ -1069,6 +1118,16 @@ impl<'f, 'b> TextShaper<'f, 'b> {
     }
 }
 
+/// The caller's options with the default work limits scaled for a text of
+/// `text_len` UTF-8 bytes; explicit limits are used as given.
+fn scaled_options(options: &ShapeOptions, text_len: usize) -> ShapeOptions {
+    let mut scaled = options.clone();
+    if scaled.limits == ShapeLimits::default() {
+        scaled.limits = ShapeLimits::for_input(text_len);
+    }
+    scaled
+}
+
 impl Font<'_> {
     /// Shape `text` with the font's GSUB and GPOS tables: UTF-8 to glyphs and
     /// byte-offset clusters, split into bidi and script runs, ranged features
@@ -1076,6 +1135,10 @@ impl Font<'_> {
     /// runs. `map` substitutes characters (e.g. uppercase for All Caps) while
     /// clusters stay byte offsets in `text`. See the module docs for the
     /// engine limits.
+    ///
+    /// The default work limits scale with the text length; use
+    /// [`Font::shape_text_with_options`] to pass variation coordinates or tune
+    /// the limits.
     pub fn shape_text(
         &self,
         text: &str,
@@ -1083,12 +1146,32 @@ impl Font<'_> {
         map: impl Fn(char) -> char,
         context: ShapeContext<'_>,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
-        TextShaper::new(self).shape_with_context(text, features, &map, context)
+        self.shape_text_with_options(text, features, map, context, &ShapeOptions::new())
+    }
+
+    /// [`Font::shape_text`] with explicit [`ShapeOptions`]: `variations` are
+    /// the normalized `fvar` coordinates used for FeatureVariations, GPOS
+    /// variation data and HVAR advance deltas (see
+    /// [`Font::normalize_variations`]); `limits` tune the work budget (the
+    /// default budget is scaled for `text.len()` bytes, an explicit
+    /// [`ShapeLimits`] is used as given). Script, language and vertical mode
+    /// are derived from the text and `context`.
+    pub fn shape_text_with_options(
+        &self,
+        text: &str,
+        features: &[RangedFeature],
+        map: impl Fn(char) -> char,
+        context: ShapeContext<'_>,
+        options: &ShapeOptions,
+    ) -> Result<Vec<TextGlyph>, ShapeError> {
+        TextShaper::new(self, scaled_options(options, text.len()))
+            .shape_with_context(text, features, &map, context)
     }
 
     /// Shape upright text top to bottom: `vert` on by default, vertical
-    /// advances from `vmtx` (else one em) as negative `y_advance`, `x_advance`
-    /// zero. `text` is shaped as one run (not split into direction runs).
+    /// advances from `vmtx` (else one em, with VVAR advance deltas when
+    /// variations are given) as negative `y_advance`, `x_advance` zero.
+    /// `text` is shaped as one run (not split into direction runs).
     pub fn shape_text_vertical(
         &self,
         text: &str,
@@ -1096,7 +1179,21 @@ impl Font<'_> {
         map: impl Fn(char) -> char,
         context: ShapeContext<'_>,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
-        TextShaper::new(self).shape_vertical(text, features, &map, context)
+        self.shape_text_vertical_with_options(text, features, map, context, &ShapeOptions::new())
+    }
+
+    /// [`Font::shape_text_vertical`] with explicit [`ShapeOptions`]
+    /// (`variations` and `limits`, as in [`Font::shape_text_with_options`]).
+    pub fn shape_text_vertical_with_options(
+        &self,
+        text: &str,
+        features: &[RangedFeature],
+        map: impl Fn(char) -> char,
+        context: ShapeContext<'_>,
+        options: &ShapeOptions,
+    ) -> Result<Vec<TextGlyph>, ShapeError> {
+        TextShaper::new(self, scaled_options(options, text.len()))
+            .shape_vertical(text, features, &map, context)
     }
 }
 
@@ -1120,6 +1217,32 @@ pub fn shape_text_vertical(
     context: ShapeContext<'_>,
 ) -> Result<Vec<TextGlyph>, ShapeError> {
     font.shape_text_vertical(text, features, map, context)
+}
+
+/// Shape `text` with `font` and explicit options (see
+/// [`Font::shape_text_with_options`]).
+pub fn shape_text_with_options(
+    font: &Font<'_>,
+    text: &str,
+    features: &[RangedFeature],
+    map: impl Fn(char) -> char,
+    context: ShapeContext<'_>,
+    options: &ShapeOptions,
+) -> Result<Vec<TextGlyph>, ShapeError> {
+    font.shape_text_with_options(text, features, map, context, options)
+}
+
+/// Shape `text` vertically with `font` and explicit options (see
+/// [`Font::shape_text_vertical_with_options`]).
+pub fn shape_text_vertical_with_options(
+    font: &Font<'_>,
+    text: &str,
+    features: &[RangedFeature],
+    map: impl Fn(char) -> char,
+    context: ShapeContext<'_>,
+    options: &ShapeOptions,
+) -> Result<Vec<TextGlyph>, ShapeError> {
+    font.shape_text_vertical_with_options(text, features, map, context, options)
 }
 
 #[cfg(test)]
@@ -1872,5 +1995,55 @@ mod tests {
             .shape_text_vertical("X", &[], |c| c, ShapeContext::default())
             .unwrap();
         assert_eq!((v[0].x_advance, v[0].y_advance), (0, -1000));
+    }
+
+    #[test]
+    fn combining_marks_share_or_split_clusters() {
+        let bytes =
+            crate::sfnt::testing::font_mapping("Marks", &[('a', 'a'), ('\u{0301}', 'b')]).unwrap();
+        let font = Font::from_bytes(&bytes).unwrap();
+        let combined = font
+            .shape_text("a\u{0301}", &[], |c| c, ShapeContext::default())
+            .unwrap();
+        assert_eq!(
+            combined.iter().map(|g| g.cluster).collect::<Vec<_>>(),
+            vec![0, 0]
+        );
+        let split = font
+            .shape_text(
+                "a\u{0301}",
+                &[],
+                |c| c,
+                ShapeContext {
+                    split_marks: true,
+                    ..ShapeContext::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            split.iter().map(|g| g.cluster).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn safe_tatweel_before_marks_joining_positions() {
+        let bytes =
+            crate::sfnt::testing::font_mapping("Arabic", &[('ب', 'b'), ('ـ', 'c')]).unwrap();
+        let font = Font::from_bytes(&bytes).unwrap();
+        let glyphs = font
+            .shape_text("بب", &[], |c| c, ShapeContext::default())
+            .unwrap();
+        assert_eq!(glyphs.len(), 2);
+        // Between the two letters a tatweel can be inserted; not before the
+        // first letter of the run.
+        assert!(!glyphs[0].safe_tatweel_before);
+        assert!(glyphs[1].safe_tatweel_before);
+        // A non-joining neighbour is not an insertion point.
+        let glyphs = font
+            .shape_text("اب", &[], |c| c, ShapeContext::default())
+            .unwrap();
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs.iter().all(|g| !g.safe_tatweel_before));
     }
 }

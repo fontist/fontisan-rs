@@ -126,7 +126,7 @@ impl<'a> Shaper<'a> {
         };
         let vf = ValueFormat::new(vf_bits);
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         match format {
@@ -178,7 +178,7 @@ impl<'a> Shaper<'a> {
                 };
                 let vf1 = ValueFormat::new(vf1);
                 let vf2 = ValueFormat::new(vf2);
-                let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+                let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
                     return Ok(None);
                 };
                 if index >= pair_set_count {
@@ -260,21 +260,20 @@ impl<'a> Shaper<'a> {
                 };
                 let vf1 = ValueFormat::new(vf1);
                 let vf2 = ValueFormat::new(vf2);
-                if binary::coverage_index_at(sub, cov_off, cur).is_none() {
+                if self.coverage_index_at(sub, cov_off, cur).is_none() {
                     return Ok(None);
                 }
                 let Some(second_idx) = self.next_accepted(pos, props)? else {
                     return Ok(None);
                 };
                 let second = self.glyphs[second_idx].id;
-                let Ok(class_def1) = binary::class_def_at(sub, class_def1_off) else {
+                let Some(class1) = self.class_of_cached(sub, class_def1_off, cur) else {
                     return Ok(None);
                 };
-                let Ok(class_def2) = binary::class_def_at(sub, class_def2_off) else {
+                let Some(class2) = self.class_of_cached(sub, class_def2_off, second) else {
                     return Ok(None);
                 };
-                let class1 = usize::from(binary::class_of(class_def1.as_ref(), cur));
-                let class2 = usize::from(binary::class_of(class_def2.as_ref(), second));
+                let (class1, class2) = (usize::from(class1), usize::from(class2));
                 if class1 >= class1_count || class2 >= class2_count {
                     return Ok(None);
                 }
@@ -316,7 +315,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(cur_index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(cur_index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if cur_index >= count {
@@ -336,7 +335,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let prev = self.glyphs[prev_idx].id;
-        let Some(prev_index) = binary::coverage_index_at(sub, cov_off, prev) else {
+        let Some(prev_index) = self.coverage_index_at(sub, cov_off, prev) else {
             return Ok(None);
         };
         if prev_index >= count {
@@ -464,14 +463,14 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(mark_index) = binary::coverage_index_at(sub, mark_cov, cur) else {
+        let Some(mark_index) = self.coverage_index_at(sub, mark_cov, cur) else {
             return Ok(None);
         };
         let Some(base_idx) = self.prev_accepted(pos, LookupProps::ignore_marks_only())? else {
             return Ok(None);
         };
         let base_id = self.glyphs[base_idx].id;
-        let Some(base_index) = binary::coverage_index_at(sub, base_cov, base_id) else {
+        let Some(base_index) = self.coverage_index_at(sub, base_cov, base_id) else {
             return Ok(None);
         };
         let Some(mark_array) = sub.get(usize::from(mark_array_off)..) else {
@@ -523,14 +522,14 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(mark_index) = binary::coverage_index_at(sub, mark_cov, cur) else {
+        let Some(mark_index) = self.coverage_index_at(sub, mark_cov, cur) else {
             return Ok(None);
         };
         let Some(base_idx) = self.prev_accepted(pos, LookupProps::ignore_marks_only())? else {
             return Ok(None);
         };
         let lig_id = self.glyphs[base_idx].id;
-        let Some(lig_index) = binary::coverage_index_at(sub, lig_cov, lig_id) else {
+        let Some(lig_index) = self.coverage_index_at(sub, lig_cov, lig_id) else {
             return Ok(None);
         };
         let Some(mark_array) = sub.get(usize::from(mark_array_off)..) else {
@@ -613,7 +612,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(mark1_index) = binary::coverage_index_at(sub, mark1_cov, cur) else {
+        let Some(mark1_index) = self.coverage_index_at(sub, mark1_cov, cur) else {
             return Ok(None);
         };
         let search_props = props.without_ignore_flags();
@@ -636,7 +635,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let prev_id = self.glyphs[prev_idx].id;
-        let Some(mark2_index) = binary::coverage_index_at(sub, mark2_cov, prev_id) else {
+        let Some(mark2_index) = self.coverage_index_at(sub, mark2_cov, prev_id) else {
             return Ok(None);
         };
         let Some(mark1_array) = sub.get(usize::from(mark1_array_off)..) else {

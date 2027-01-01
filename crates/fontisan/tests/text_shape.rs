@@ -277,6 +277,66 @@ fn source_sans_3_fallback_ligates_fi_when_its_own_liga_leaves_it() {
 }
 
 #[test]
+fn text_shaping_threads_variations_and_hvar() {
+    let Some(corpus) = corpus() else { return };
+    let bytes = std::fs::read(font_path(&corpus, "NotoSans[wdth,wght].ttf")).unwrap();
+    let font = Font::from_bytes(&bytes).unwrap();
+    // Design wght=700 normalizes (fvar + avar) to 0.60998535; wdth 100 stays 0.
+    let coords = font.normalize_variations(&[700.0, 100.0]);
+    assert_eq!(coords.len(), 2);
+    assert!(
+        (coords[0] - 0.609_985_35).abs() < 1e-5 && coords[1] == 0.0,
+        "{coords:?}"
+    );
+    let options = ShapeOptions::new().with_variations(coords);
+    let shaped = font
+        .shape_text_with_options(
+            "AV fi office",
+            &[],
+            |c| c,
+            ShapeContext::default(),
+            &options,
+        )
+        .unwrap();
+    // HarfBuzz at wght=700 (hb-shape --variations=wght=700): gids and
+    // advances including both HVAR advance deltas and GPOS pair kerning.
+    assert_eq!(
+        shaped.iter().map(|g| g.gid).collect::<Vec<_>>(),
+        vec![36, 57, 3, 1654, 3, 82, 1656, 70, 72]
+    );
+    assert_eq!(
+        shaped.iter().map(|g| g.x_advance).collect::<Vec<_>>(),
+        vec![652, 650, 260, 685, 260, 625, 1071, 516, 597]
+    );
+    // The default instance (no variations) keeps the default advances.
+    let default = font
+        .shape_text("AV fi office", &[], |c| c, ShapeContext::default())
+        .unwrap();
+    assert_eq!(
+        default.iter().map(|g| g.x_advance).collect::<Vec<_>>(),
+        vec![599, 600, 260, 602, 260, 605, 946, 480, 564]
+    );
+}
+
+#[test]
+fn explicit_limits_are_honoured_by_shape_text_with_options() {
+    let Some(corpus) = corpus() else { return };
+    let bytes = std::fs::read(font_path(&corpus, "SourceSans3-Regular.ttf")).unwrap();
+    let font = Font::from_bytes(&bytes).unwrap();
+    // The default budget is scaled for the text length (see the >= 64 KB
+    // single-run unit test in sfnt::shape::tests); explicit limits are not.
+    let tiny = ShapeOptions::new().with_limits(ShapeLimits {
+        max_operations: 5,
+        ..ShapeLimits::default()
+    });
+    assert_eq!(
+        font.shape_text_with_options("Hello", &[], |c| c, ShapeContext::default(), &tiny)
+            .unwrap_err(),
+        ShapeError::LimitExceeded(ShapeLimit::Operations)
+    );
+}
+
+#[test]
 fn features_in_and_feature_helpers() {
     let liga = feature("-liga").unwrap();
     assert!(!liga.enabled && liga.is_global());

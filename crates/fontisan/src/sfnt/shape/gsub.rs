@@ -32,7 +32,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         let new_id = match format {
@@ -74,7 +74,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if index >= seq_count {
@@ -151,7 +151,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if index >= set_count {
@@ -200,7 +200,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if index >= set_count {
@@ -414,7 +414,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         }
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         let mut p = 4usize;
