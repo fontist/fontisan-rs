@@ -752,22 +752,32 @@ impl<'a> Font<'a> {
 }
 
 impl Font<'_> {
-    /// Glyph id for `c` (0 = .notdef), through the font's chosen `cmap`
-    /// subtable (the same selection as [`Font::cmap`]).
+    /// Glyph id for `c` (0 = .notdef), through the best Unicode cmap subtable
+    /// (format 12 preferred over format 4; see [`Cmap::best_mappings`]).
     pub fn glyph_for(&self, c: char) -> u32 {
-        let Ok(Some(cmap)) = self.cmap() else {
+        let Some(raw) = self.table_data("cmap") else {
             return 0;
         };
-        cmap.mappings()
-            .into_iter()
-            .find(|(cp, _)| *cp == c as u32)
-            .map_or(0, |(_, gid)| gid)
+        super::cmap::BestCmap::parse(raw).glyph(c as u32)
     }
 
-    /// Number of mapped codepoints (non-.notdef) in the font's chosen cmap
-    /// subtable.
+    /// Number of mapped codepoints (non-.notdef) in the best Unicode cmap
+    /// subtable (format 12 preferred over format 4).
     pub fn codepoint_count(&self) -> usize {
-        self.cmap().ok().flatten().map_or(0, |c| c.mappings().len())
+        let Some(raw) = self.table_data("cmap") else {
+            return 0;
+        };
+        super::cmap::best_mappings_of(raw).len()
+    }
+
+    /// Sorted inclusive codepoint ranges covered by the best Unicode cmap
+    /// subtable (format 12 preferred over format 4), adjacent codepoints
+    /// merged: `(start, end)` pairs, both inclusive.
+    pub fn coverage_ranges(&self) -> Vec<(u32, u32)> {
+        let Some(raw) = self.table_data("cmap") else {
+            return Vec::new();
+        };
+        super::cmap::coverage_ranges_of(raw)
     }
 
     /// Glyph id of the first of `chars` the font has (0 = .notdef).

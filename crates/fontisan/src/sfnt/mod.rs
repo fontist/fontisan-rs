@@ -88,7 +88,7 @@ pub use shape::{
     DEFAULT_FEATURES, FeatureSetting, RangedFeature, ShapeContext, ShapeError, ShapeGlyphInput,
     ShapeLimit, ShapeLimits, ShapeOptions, ShapeResult, ShapeTableInfo, ShapedGlyph, TextGlyph,
     feature, features_in, is_rtl, joined_at, joins_next, joins_prev, shape_bytes, shape_text,
-    shape_text_vertical,
+    shape_text_vertical, shape_text_vertical_with_options, shape_text_with_options,
 };
 pub use stat::Stat;
 pub use tables::{Head, Hhea, Maxp, Name, NameRecord, Os2, Post, Snapshot, Value};

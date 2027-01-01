@@ -168,6 +168,103 @@ impl<'a> VarStore<'a> {
     }
 }
 
+/// A DeltaSetIndexMap (`HVAR`/`VVAR` advance mappings): maps a glyph id to a
+/// `(outer, inner)` index in an ItemVariationStore.
+struct DeltaSetIndexMap<'a> {
+    data: &'a [u8],
+    entry_format: u8,
+    count: usize,
+    entries_at: usize,
+    entry_size: usize,
+}
+
+impl<'a> DeltaSetIndexMap<'a> {
+    fn parse(table: &'a [u8], offset: usize) -> Option<Self> {
+        let map = table.get(offset..)?;
+        let format = *map.first()?;
+        let entry_format = *map.get(1)?;
+        let (count, entries_at) = match format {
+            0 => (usize::from(u16_at(map, 2)?), 4usize),
+            1 => (u32_at(map, 2)? as usize, 6usize),
+            _ => return None,
+        };
+        let entry_size = usize::from((entry_format & 0x30) >> 4) + 1;
+        // The entry array must lie inside the table; a hostile count is
+        // rejected rather than clamped silently.
+        map.get(entries_at..entries_at.checked_add(count.checked_mul(entry_size)?)?)?;
+        Some(Self {
+            data: map,
+            entry_format,
+            count,
+            entries_at,
+            entry_size,
+        })
+    }
+
+    /// The `(outer, inner)` index for `gid`: past the map's last entry the
+    /// last entry repeats (HarfBuzz `hb_font_get_variation_glyph`).
+    fn map(&self, gid: u16) -> Option<(u32, u32)> {
+        let last = self.count.checked_sub(1)?;
+        let index = usize::from(gid).min(last);
+        let at = self
+            .entries_at
+            .checked_add(index.checked_mul(self.entry_size)?)?;
+        let bytes = self.data.get(at..at + self.entry_size)?;
+        let entry = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+        let inner_bits = u32::from(self.entry_format & 0x0F) + 1;
+        let inner_mask = if inner_bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << inner_bits) - 1
+        };
+        Some((entry >> inner_bits, entry & inner_mask))
+    }
+}
+
+/// `HVAR` (horizontal advance width) / `VVAR` (vertical advance height)
+/// variation data: an ItemVariationStore plus the optional advance mapping at
+/// offset 8 of the table (both tables share the same header layout for it).
+pub(super) struct MetricVariations<'a> {
+    store: VarStore<'a>,
+    map: Option<DeltaSetIndexMap<'a>>,
+}
+
+impl<'a> MetricVariations<'a> {
+    pub(super) fn parse(table: &'a [u8]) -> Option<Self> {
+        if table.len() < 12 {
+            return None;
+        }
+        let store_offset = u32_at(table, 4)? as usize;
+        if u16_at(table, 0)? != 1 {
+            return None;
+        }
+        let store = VarStore::parse(table, store_offset)?;
+        let map_offset = u32_at(table, 8)? as usize;
+        let map = if map_offset == 0 {
+            None
+        } else {
+            Some(DeltaSetIndexMap::parse(table, map_offset)?)
+        };
+        Some(Self { store, map })
+    }
+
+    /// Rounded advance delta for `gid` at F2DOT14 `coords`; zero when the
+    /// index is out of range or the store yields nothing.
+    pub(super) fn advance_delta(&self, gid: u16, coords: &[i32]) -> i32 {
+        let Some((outer, inner)) = self
+            .map
+            .as_ref()
+            .map_or(Some((0, u32::from(gid))), |m| m.map(gid))
+        else {
+            return 0;
+        };
+        let (Ok(outer), Ok(inner)) = (u16::try_from(outer), u16::try_from(inner)) else {
+            return 0;
+        };
+        self.store.delta(outer, inner, coords).round() as i32
+    }
+}
+
 /// One VariationRegionAxis tent evaluation (HarfBuzz `VarRegionAxis::evaluate`).
 fn axis_factor(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
     if peak == 0 || coord == peak {
