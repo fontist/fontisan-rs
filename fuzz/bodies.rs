@@ -31,7 +31,9 @@ use fontisan::convert::woff2::encode_woff2_with_quality;
 use fontisan::convert::{self as convert_mod, SourceType, Target};
 use fontisan::ffi::{self, FontisanHeader, FontisanRequest, FontisanResult, FontisanStatus};
 use fontisan::sfnt::edition5;
-use fontisan::sfnt::{Font, Format, LoadingMode, Options, detect_format, face_count};
+use fontisan::sfnt::{
+    Font, Format, LoadingMode, Options, ShapeContext, detect_format, face_count, feature,
+};
 use fontisan::{instance, subset, validation, woff};
 use std::collections::BTreeMap;
 
@@ -103,6 +105,23 @@ pub fn font_tables(data: &[u8]) {
         if let Ok(Some(cmap)) = font.cmap() {
             let _ = (cmap.subtable_formats(), cmap.codepoints());
         }
+        // Face facts (DesignCraft split): names, kind, group, metrics, features, TN 5902.
+        let names = font.face_names();
+        let family = names.as_ref().map(|n| n.family.clone()).unwrap_or_default();
+        let _ = (
+            font.kind(),
+            font.group(&family),
+            font.line_metrics(),
+            font.em_box(),
+            font.declared_em_box(),
+            font.ideographic_em_box(),
+            font.icf_box(),
+            font.v_advance(0),
+            font.v_origin(0),
+            font.features(),
+            font.instance_postscript_name(&[(*b"wght", 400.0), (*b"wdth", 100.0)]),
+            font.first_glyph(&['A', '一']),
+        );
         if let Ok(Some(colr)) = font.colr() {
             let _ = (colr.num_color_glyphs(), colr.color_glyph_ids());
             let _ = (colr.var_index_map(), colr.clip_list());
@@ -209,6 +228,19 @@ pub fn font_layout(data: &[u8]) {
         for t in [font.gsub(), font.gpos()].into_iter().flatten().flatten() {
             walk(&t);
         }
+        // Text-level shaping over the glyph-run engine.
+        let _ = font.shape_text("AV fi office", &[], |c| c, ShapeContext::default());
+        let _ = font.shape_text_vertical("一、", &[], |c| c, ShapeContext::default());
+        let _ = font.shape_text(
+            "fi fi",
+            &[feature("-liga").unwrap()],
+            |c| c,
+            ShapeContext {
+                language: Some("tr-TR"),
+                unjoined: true,
+                ..ShapeContext::default()
+            },
+        );
     });
 }
 
@@ -2958,6 +2990,14 @@ pub const OPS: &[(&str, u32, &str)] = &[
     ("OP_IFT_ENCODE", ffi::OP_IFT_ENCODE, "ffi_ift"),
     ("OP_IFT_APPLY", ffi::OP_IFT_APPLY, "ffi_ift"),
     ("OP_EDITION5", ffi::OP_EDITION5, "edition5"),
+    ("OP_FACE_FACTS", ffi::OP_FACE_FACTS, "ffi_face_facts"),
+    (
+        "OP_INSTANCE_PSNAME",
+        ffi::OP_INSTANCE_PSNAME,
+        "ffi_face_facts",
+    ),
+    ("OP_SCAN_META", ffi::OP_SCAN_META, "ffi_face_facts"),
+    ("OP_SHAPE_TEXT", ffi::OP_SHAPE_TEXT, "ffi_face_facts"),
 ];
 
 /// (name, body) for every target; the mutation test iterates this, and its length
@@ -2990,4 +3030,59 @@ pub const TARGETS: &[(&str, Body)] = &[
     ("ffi_outline_hashes", ffi_outline_hashes),
     ("ffi_ift", ffi_ift),
     ("edition5", edition5),
+    ("ffi_face_facts", ffi_face_facts),
 ];
+
+/// Face-fact, instance-name, light-scan and text-shaping C ABI ops
+/// (`OP_FACE_FACTS`, `OP_INSTANCE_PSNAME`, `OP_SCAN_META`, `OP_SHAPE_TEXT`).
+pub fn ffi_face_facts(data: &[u8]) {
+    let (raw, s, font) = split(data, 6);
+    if let Some(raw) = raw {
+        call_op(ffi::OP_FACE_FACTS, 0, raw);
+        call_op(ffi::OP_INSTANCE_PSNAME, 0, raw);
+        call_op(ffi::OP_SHAPE_TEXT, 0, raw);
+        return;
+    }
+    let mut facts = vec![0u8; 16];
+    facts.extend_from_slice(font);
+    call_op(ffi::OP_FACE_FACTS, 0, &facts);
+
+    let count = u32::from(sel(s, 0) & 3);
+    let mut ps = be32(0).to_vec();
+    ps.extend_from_slice(&be32(count));
+    for i in 0..count as usize {
+        ps.extend_from_slice(b"wght");
+        ps.extend_from_slice(&(i32::from(sel(s, 1 + i)) << 8).to_be_bytes());
+    }
+    ps.extend_from_slice(font);
+    call_op(ffi::OP_INSTANCE_PSNAME, 0, &ps);
+
+    // Light scan of the font written to a scratch file.
+    let scratch = Scratch::new(font, 0, 0);
+    let path = scratch.0.join("a.ttf");
+    call_op(ffi::OP_SCAN_META, 0, path.to_string_lossy().as_bytes());
+
+    // Shape text: font length, face index, font, then the shape parameters.
+    let text = "AV fi office";
+    let mut shape = be32(font.len() as u32).to_vec();
+    shape.extend_from_slice(&be32(0));
+    shape.extend_from_slice(font);
+    let flags = u32::from(sel(s, 2) & 3);
+    let feature_count = u32::from(sel(s, 3) & 3);
+    let language_len = u32::from(sel(s, 4) & 7);
+    shape.extend_from_slice(&be32(flags));
+    shape.extend_from_slice(&be32(feature_count));
+    shape.extend_from_slice(&be32(language_len));
+    shape.extend_from_slice(&be32(u32::from(sel(s, 5) % 3)));
+    let tags: [&[u8; 4]; 4] = [b"liga", b"kern", b"ss01", b"vert"];
+    for i in 0..feature_count as usize {
+        shape.extend_from_slice(tags[i % tags.len()]);
+        shape.extend_from_slice(&be32(0));
+        shape.extend_from_slice(&be32(u32::MAX));
+        shape.extend_from_slice(&be32(u32::from(sel(s, 5 + i % 4) & 1)));
+    }
+    let lang = b"tr-TR   ";
+    shape.extend_from_slice(&lang[..language_len as usize]);
+    shape.extend_from_slice(text.as_bytes());
+    call_op(ffi::OP_SHAPE_TEXT, 0, &shape);
+}

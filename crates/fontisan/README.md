@@ -76,4 +76,39 @@ is engine-allocated and read-only, so callers built against the earlier 64-byte 
 unaffected; `header.struct_size >= 72` (64-bit) says the field is present. Values are append
 only.
 
+## Face facts and text shaping
+
+Pure per-face facts from font bytes (DesignCraft split; adapted code carries
+its MIT notice in `NOTICE`; details in `docs/face_facts.md` in the repository):
+
+* `Font::face_names()` — typographic over legacy names, WWS names, localized
+  family/style aliases, legacy family split, full and PostScript names;
+  `sfnt::names::{norm, base_style, same_style, style_weight, style_italic}`.
+* `Font::traits()` — weight and italic (`FaceTraits`); `Font::codepoint_count()`.
+* `Font::face_facts_json()` — the canonical `Reference.facts` per-face JSON
+  document (index, format, names, traits, kind, group, line metrics, vertical
+  boxes, features, axes with raw 16.16 values, coverage); shared by the C ABI
+  `OP_FACE_FACTS` and native bindings.
+* `Font::kind()` — format, class (`FontClass`) and PANOSE; `panose_distance`.
+* `Font::group(family)` — menu group (`FontGroup`) and native CJK family name.
+* `Font::line_metrics()`, `Font::v_advance(gid)`, `Font::v_origin(gid)`,
+  `Font::em_box()`, `Font::icf_box()` — line and vertical metrics, ideographic
+  em box (`BASE`/OS/2/cap-height/assumed) and ICF box.
+* `Font::features()` — GSUB+GPOS feature tags and `ss01`..`ss20` UI names.
+* `Font::instance_postscript_name(coords)` — Adobe TN #5902 instance names.
+* `scan::scan_meta_path(path)` / `scan::scan_meta_bytes(bytes)` — light
+  table-directory scan (`name`/`OS/2`/`meta`/`post`, `cmap` only when needed)
+  returning `MetaFace` rows.
+* `Font::shape_text` / `Font::shape_text_vertical` — text-level shaping over
+  the GSUB/GPOS glyph-run engine: UTF-8 byte clusters, bidi/script runs, ranged
+  features, BCP 47 `locl` languages, presentation-ligature fallback, vertical
+  (`vert`, `vmtx`) shaping. HarfBuzz-free; engine limits are documented in
+  `sfnt::shape::text` (no complex-script reordering/Arabic joining, ranged
+  features split runs).
+* `sfnt::testing` (feature `testing`) — synthetic font builders for tests.
+
+C ABI additions (ABI version 3, additive op codes): `OP_FACE_FACTS` (17),
+`OP_INSTANCE_PSNAME` (18), `OP_SCAN_META` (19) and `OP_SHAPE_TEXT` (20), also
+available on font handles (except the path-based `OP_SCAN_META`).
+
 Minimum supported Rust version: 1.85. License: BSD-3-Clause.
