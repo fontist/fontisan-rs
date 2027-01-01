@@ -6,6 +6,7 @@
 //! is absent, so the test runs on macOS and skips cleanly elsewhere.
 use fontisan::sfnt::{Font, Options, ShapeContext, shape_text};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn field(g: &Value, key: &str) -> i64 {
     g[key].as_i64().unwrap_or_else(|| panic!("missing {key}"))
@@ -24,6 +25,15 @@ fn complex_script_shaping_matches_the_reference_goldens() {
             eprintln!("SKIPPED: {label} ({} absent)", path);
             continue;
         };
+        if let Some(want) = case["font_sha256"].as_str() {
+            let got = format!("{:x}", Sha256::digest(&bytes));
+            if got != want {
+                eprintln!(
+                    "SKIPPED: {label} (installed font {path} differs from the reference macOS font)"
+                );
+                continue;
+            }
+        }
         let index = case["index"].as_u64().unwrap() as usize;
         let font = Font::load(&bytes, index, Options::default())
             .unwrap_or_else(|e| panic!("{label}: load {path}: {e}"));

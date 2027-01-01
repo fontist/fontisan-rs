@@ -222,7 +222,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_lam_alef",
@@ -244,7 +245,8 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_phrase_split",
@@ -466,7 +468,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_phrase_unjoined",
@@ -698,7 +701,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_before",
@@ -750,7 +754,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_after",
@@ -802,7 +807,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_tatweel",
@@ -854,7 +860,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "sf_tatweel2",
@@ -896,7 +903,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   },
   {
    "label": "geeza_phrase",
@@ -1108,7 +1116,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "4635da30cd91a6152585db632ed83b808c54d75c20d3c079234a7d94e1f28079"
   },
   {
    "label": "geeza_lam_alef",
@@ -1130,7 +1139,8 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "4635da30cd91a6152585db632ed83b808c54d75c20d3c079234a7d94e1f28079"
   },
   {
    "label": "geeza_split",
@@ -1342,7 +1352,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "4635da30cd91a6152585db632ed83b808c54d75c20d3c079234a7d94e1f28079"
   },
   {
    "label": "geeza_tatweel",
@@ -1384,7 +1395,8 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "4635da30cd91a6152585db632ed83b808c54d75c20d3c079234a7d94e1f28079"
   },
   {
    "label": "deva",
@@ -1496,7 +1508,8 @@
      "rtl": false,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "ff0ecc152f129b2eeac811347b13cd956da3ef38e6d2822e087f8c0d1ef818b2"
   },
   {
    "label": "deva_split",
@@ -1608,7 +1621,8 @@
      "rtl": false,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "ff0ecc152f129b2eeac811347b13cd956da3ef38e6d2822e087f8c0d1ef818b2"
   },
   {
    "label": "deva_mark_reorder",
@@ -1640,7 +1654,8 @@
      "rtl": false,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "ff0ecc152f129b2eeac811347b13cd956da3ef38e6d2822e087f8c0d1ef818b2"
   },
   {
    "label": "arial_arabic",
@@ -1842,7 +1857,8 @@
      "rtl": true,
      "safe_tatweel_before": true
     }
-   ]
+   ],
+   "font_sha256": "525979822591a3447cfc49d943d6f7683508e25543407871c0ed8fed05fd2bd9"
   },
   {
    "label": "arial_lam_alef",
@@ -1864,7 +1880,8 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "525979822591a3447cfc49d943d6f7683508e25543407871c0ed8fed05fd2bd9"
   },
   {
    "label": "arialhb_hebrew",
@@ -1966,7 +1983,8 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "45844259d86c0f2ea1b2446ecf34be47491b09d868f2f996672396ffe505f3f3"
   },
   {
    "label": "songti_cjk",
@@ -2058,7 +2076,8 @@
      "rtl": false,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "6873ac2ccab5c2e74d87d6b690f3773098dd6a6238805363a3b3567f2caf6f47"
   },
   {
    "label": "sf_mark_reorder",
@@ -2090,7 +2109,9 @@
      "rtl": true,
      "safe_tatweel_before": false
     }
-   ]
+   ],
+   "font_sha256": "508a3d8812f7f75901bdeee5c14fb1afb2abd3514554f291b4787a3ea4560e6d"
   }
- ]
+ ],
+ "reference_system": "macOS system fonts shipped 2023-11-03 (Darwin 23.1.0); cases whose installed font hash differs are skipped"
 }
