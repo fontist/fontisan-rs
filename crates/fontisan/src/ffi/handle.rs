@@ -369,6 +369,31 @@ impl HandleInner {
                     FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
                 })
             }
+            super::OP_FACE_FACTS => {
+                if !input.is_empty() {
+                    return Err(params::bad("handle face facts takes no input"));
+                }
+                let full = self.full_font().map_err(outline_load_failure)?;
+                Ok(full.face_facts_json().render().into_bytes())
+            }
+            super::OP_INSTANCE_PSNAME => {
+                let (coords, rest) = super::facts_ops::parse_coords(input)?;
+                if !rest.is_empty() {
+                    return Err(params::bad(
+                        "handle instance psname input has unexpected trailing bytes",
+                    ));
+                }
+                let full = self.full_font().map_err(outline_load_failure)?;
+                Ok(full
+                    .instance_postscript_name(&coords)
+                    .unwrap_or_default()
+                    .into_bytes())
+            }
+            super::OP_SHAPE_TEXT => {
+                let params = super::facts_ops::parse_shape_params(input)?;
+                let full = self.full_font().map_err(outline_load_failure)?;
+                super::facts_ops::shape_glyphs_json(full, &params)
+            }
             op => Err(FfiError::new(
                 FontisanStatus::UnknownOp,
                 format!("op {op} is not a handle operation"),
@@ -484,6 +509,10 @@ pub unsafe extern "C" fn fontisan_handle_open(
 /// * `OP_CONVERT` — the 16-byte target/source-hint/timestamp prefix.
 /// * `OP_SUBSET` — the 16-byte profile/glyph-count prefix + glyph ids.
 /// * `OP_INSTANCE` — the axis list.
+/// * `OP_FACE_FACTS` — no input; the face facts JSON of the handle's face.
+/// * `OP_INSTANCE_PSNAME` — `u32 BE axis count N`, N x (tag[4], i32 BE 16.16).
+/// * `OP_SHAPE_TEXT` — the shape parameters (flags, feature count, language
+///   length, map mode, features, language, text); the handle supplies the font.
 ///
 /// Convert/subset/instance operate on the handle's source bytes with the same
 /// semantics as the stateless ops; read/outline/glyph_ids/audit use the
