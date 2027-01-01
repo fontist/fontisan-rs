@@ -67,6 +67,7 @@ impl<'a> Shaper<'a> {
         let mut x_off = 0i32;
         let mut y_off = 0i32;
         let mut x_adv = 0i32;
+        let mut y_adv = 0i32;
         let mut p = 0usize;
         for bit in [
             0x0001u16, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080,
@@ -82,24 +83,19 @@ impl<'a> Shaper<'a> {
                 0x0001 => x_off = sat_add(x_off, i32::from(raw_value as i16)),
                 0x0002 => y_off = sat_add(y_off, i32::from(raw_value as i16)),
                 0x0004 => x_adv = sat_add(x_adv, i32::from(raw_value as i16)),
-                // yAdvance applies only to vertical writing.
-                0x0008 => {}
-                0x0010 => {
-                    if raw_value != 0 {
-                        x_off = sat_add(x_off, self.device_delta_int(base, raw_value));
-                    }
+                0x0008 => y_adv = sat_add(y_adv, i32::from(raw_value as i16)),
+                0x0010 if raw_value != 0 => {
+                    x_off = sat_add(x_off, self.device_delta_int(base, raw_value));
                 }
-                0x0020 => {
-                    if raw_value != 0 {
-                        y_off = sat_add(y_off, self.device_delta_int(base, raw_value));
-                    }
+                0x0020 if raw_value != 0 => {
+                    y_off = sat_add(y_off, self.device_delta_int(base, raw_value));
                 }
-                0x0040 => {
-                    if raw_value != 0 {
-                        x_adv = sat_add(x_adv, self.device_delta_int(base, raw_value));
-                    }
+                0x0040 if raw_value != 0 => {
+                    x_adv = sat_add(x_adv, self.device_delta_int(base, raw_value));
                 }
-                0x0080 => {}
+                0x0080 if raw_value != 0 => {
+                    y_adv = sat_add(y_adv, self.device_delta_int(base, raw_value));
+                }
                 _ => {}
             }
             p += 2;
@@ -107,7 +103,15 @@ impl<'a> Shaper<'a> {
         let glyph = &mut self.glyphs[glyph_idx];
         glyph.x_offset = sat_add(glyph.x_offset, x_off);
         glyph.y_offset = sat_add(glyph.y_offset, y_off);
-        glyph.x_advance = sat_add(glyph.x_advance, x_adv);
+        // HarfBuzz's GPOS value records apply the advance for the run's axis
+        // only, and subtract the font's yAdvance (so a negative value, as Noto
+        // Sans JP's vpal writes, shortens the downward advance): horizontal
+        // runs keep y_advance 0 and vertical runs keep x_advance 0.
+        if self.vertical.is_some() {
+            glyph.y_advance = sat_sub(glyph.y_advance, y_adv);
+        } else {
+            glyph.x_advance = sat_add(glyph.x_advance, x_adv);
+        }
         Ok(())
     }
 

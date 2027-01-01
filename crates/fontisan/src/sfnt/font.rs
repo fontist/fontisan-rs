@@ -221,6 +221,8 @@ pub struct Font<'a> {
     /// Borrowed for sfnt input; owned when WOFF/WOFF2 input was decoded.
     bytes: Cow<'a, [u8]>,
     format: Format,
+    /// Face index within the font file (`font_index` as loaded; 0 for plain fonts).
+    face_index: usize,
     options: Options,
     pub sfnt_version: u32,
     /// Offset of this face's table directory in `bytes` (0 for a single sfnt,
@@ -257,7 +259,7 @@ impl<'a> Font<'a> {
             .ok_or_else(|| Error::new(ErrorClass::InvalidFont, UNKNOWN_FORMAT))?;
         match format {
             Format::Ttf | Format::Otf => {
-                let mut f = Self::read_directory(bytes, 0, format, options)
+                let mut f = Self::read_directory(bytes, 0, 0, format, options)
                     .map_err(|e| e.wrap_load(format.font_type()))?;
                 f.read_table_data(options.lazy)?;
                 Ok(f)
@@ -274,8 +276,13 @@ impl<'a> Font<'a> {
                     ));
                 }
                 // Ruby's collection path neither wraps errors nor honours `lazy`.
-                let mut f =
-                    Self::read_directory(bytes, offs[font_index] as usize, format, options)?;
+                let mut f = Self::read_directory(
+                    bytes,
+                    offs[font_index] as usize,
+                    font_index,
+                    format,
+                    options,
+                )?;
                 f.read_table_data(false)?;
                 Ok(f)
             }
@@ -287,7 +294,7 @@ impl<'a> Font<'a> {
                 let (at, len) = crate::dfont::member(bytes, font_index)?;
                 let end = (at + len).min(bytes.len());
                 let face = &bytes[at.min(end)..end];
-                let mut f = Self::read_directory(face, 0, format, options)?;
+                let mut f = Self::read_directory(face, 0, font_index, format, options)?;
                 f.read_table_data(false)?;
                 Ok(f)
             }
@@ -332,7 +339,7 @@ impl<'a> Font<'a> {
                 }
             },
         };
-        let mut f = Self::read_directory(Cow::Owned(decoded), 0, format, options)?;
+        let mut f = Self::read_directory(Cow::Owned(decoded), 0, font_index, format, options)?;
         if format == Format::Woff2 {
             f.woff2_header = Some(super::Woff2Header::parse(bytes)?);
         }
@@ -343,6 +350,7 @@ impl<'a> Font<'a> {
     fn read_directory(
         bytes: impl Into<Cow<'a, [u8]>>,
         at: usize,
+        face_index: usize,
         format: Format,
         options: Options,
     ) -> Result<Self, Error> {
@@ -370,6 +378,7 @@ impl<'a> Font<'a> {
         Ok(Self {
             bytes,
             format,
+            face_index,
             options,
             sfnt_version,
             directory_offset: at,
@@ -457,6 +466,12 @@ impl<'a> Font<'a> {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+    /// Face index within the font file this face was loaded from (0 for a
+    /// single font, the collection member index for TTC/OTC/WOFF2 collections
+    /// and dfont).
+    pub fn face_index(&self) -> usize {
+        self.face_index
     }
     /// The bytes backing this face: the source sfnt, or the decoded sfnt for
     /// WOFF/WOFF2 input. A TTC/Otc face shares the whole collection file.
@@ -733,6 +748,35 @@ impl<'a> Font<'a> {
                 TableSummary { tag, length, error }
             })
             .collect()
+    }
+}
+
+impl Font<'_> {
+    /// Glyph id for `c` (0 = .notdef), through the font's chosen `cmap`
+    /// subtable (the same selection as [`Font::cmap`]).
+    pub fn glyph_for(&self, c: char) -> u32 {
+        let Ok(Some(cmap)) = self.cmap() else {
+            return 0;
+        };
+        cmap.mappings()
+            .into_iter()
+            .find(|(cp, _)| *cp == c as u32)
+            .map_or(0, |(_, gid)| gid)
+    }
+
+    /// Number of mapped codepoints (non-.notdef) in the font's chosen cmap
+    /// subtable.
+    pub fn codepoint_count(&self) -> usize {
+        self.cmap().ok().flatten().map_or(0, |c| c.mappings().len())
+    }
+
+    /// Glyph id of the first of `chars` the font has (0 = .notdef).
+    pub fn first_glyph(&self, chars: &[char]) -> u32 {
+        chars
+            .iter()
+            .map(|c| self.glyph_for(*c))
+            .find(|g| *g != 0)
+            .unwrap_or(0)
     }
 }
 
