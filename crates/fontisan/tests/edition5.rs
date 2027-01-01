@@ -530,15 +530,12 @@ fn wide_fixture_reads_audits_converts_and_instances_beyond_65535_glyphs() {
         let mut out = std::ptr::null_mut();
         let status = unsafe { fontisan_call(&req, &mut out) };
         assert_eq!(status, FontisanStatus::Ok as i32);
-        assert!(!out.is_null(), "a successful op returns a result block");
-        let r = unsafe { &*out };
-        let payload = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) };
-        let v: Value = serde_json::from_slice(payload).unwrap();
+        let payload = ffi_payload(status, out);
+        let v: Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(v["features"]["wide_glyphs"], true);
         assert_eq!(v["glyph_count"], 65537);
         assert_eq!(v["extended_tables"][0], "MAXP");
         assert_eq!(v["validation"].as_array().unwrap().len(), 0);
-        unsafe { fontisan_result_free(out) };
 
         // OP_GLYPH_IDS consults DMAP for the 24-bit glyph id.
         let mut buf = Vec::new();
@@ -558,12 +555,21 @@ fn wide_fixture_reads_audits_converts_and_instances_beyond_65535_glyphs() {
         let mut out = std::ptr::null_mut();
         let status = unsafe { fontisan_call(&req, &mut out) };
         assert_eq!(status, FontisanStatus::Ok as i32);
-        assert!(!out.is_null(), "a successful op returns a result block");
-        let r = unsafe { &*out };
-        let payload = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) };
-        assert_eq!(payload, &65536u32.to_be_bytes());
-        unsafe { fontisan_result_free(out) };
+        let payload = ffi_payload(status, out);
+        assert_eq!(payload, 65536u32.to_be_bytes());
     }
+}
+
+/// Copies a successful C ABI result payload out of the FFI block and frees it.
+#[cfg(feature = "ffi")]
+fn ffi_payload(status: i32, out: *mut fontisan::ffi::FontisanResult) -> Vec<u8> {
+    use fontisan::ffi::{FontisanResult, fontisan_result_free};
+    assert!(!out.is_null(), "a successful op returns a result block");
+    let r = unsafe { &*out as &FontisanResult };
+    assert_eq!(r.status, status);
+    let payload = unsafe { std::slice::from_raw_parts(r.payload, r.payload_len) }.to_vec();
+    unsafe { fontisan_result_free(out) };
+    payload
 }
 
 /// Pins the `read` document's 5th-edition summaries for the fixtures in

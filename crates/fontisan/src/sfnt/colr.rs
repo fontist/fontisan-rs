@@ -24,6 +24,7 @@
 use super::cursor::Cursor;
 use super::error::{Error, ErrorClass};
 use super::font::Font;
+use std::collections::HashSet;
 
 /// `LayerRecord::FOREGROUND_COLOR` (the palette index meaning "use text color").
 pub const FOREGROUND_COLOR: u16 = 0xFFFF;
@@ -272,7 +273,7 @@ impl DeltaSetIndexMap {
 }
 
 /// What kind of COLR structure or reference problem a [`ColrIssue`] reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColrIssueKind {
     /// A glyph ID at or past `maxp.numGlyphs`.
     GlyphId,
@@ -1221,6 +1222,7 @@ impl Colr {
             num_glyphs,
             palette_entries,
             issues: Vec::new(),
+            seen: HashSet::new(),
         };
         v.run();
         v.issues
@@ -1232,15 +1234,15 @@ struct Validator<'a> {
     num_glyphs: u32,
     palette_entries: Option<usize>,
     issues: Vec<ColrIssue>,
+    seen: HashSet<(ColrIssueKind, String)>,
 }
 
 impl Validator<'_> {
     fn push(&mut self, kind: ColrIssueKind, message: String) {
-        if !self
-            .issues
-            .iter()
-            .any(|i| i.kind == kind && i.message == message)
-        {
+        // A HashSet keeps duplicate suppression O(1): a malformed COLR can
+        // report hundreds of thousands of issues, which made the old linear
+        // scan quadratic and turned the fuzz input into a multi-second hang.
+        if self.seen.insert((kind, message.clone())) {
             self.issues.push(ColrIssue { kind, message });
         }
     }
