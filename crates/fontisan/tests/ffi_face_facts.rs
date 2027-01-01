@@ -21,8 +21,7 @@ fn request(op: u32, flags: u32, input: &[u8]) -> FontisanRequest {
 fn call_raw(req: &FontisanRequest) -> (i32, Vec<u8>) {
     let mut out = ptr::null_mut();
     let status = unsafe { fontisan_call(req, &mut out) };
-    assert!(!out.is_null(), "result block is always allocated");
-    let r = unsafe { &*out };
+    let r = unsafe { out.as_ref() }.expect("result block is always allocated");
     let payload = if r.payload.is_null() || r.payload_len == 0 {
         Vec::new()
     } else {
@@ -296,8 +295,7 @@ fn handle_ops_match_stateless_payloads() {
         let req = request(op, 0, input);
         let mut out: *mut FontisanResult = ptr::null_mut();
         let status = unsafe { fontisan_handle_call(handle, &req, &mut out) };
-        assert!(!out.is_null());
-        let r = unsafe { &*out };
+        let r = unsafe { out.as_ref() }.expect("result block is always allocated");
         let payload = if r.payload.is_null() || r.payload_len == 0 {
             Vec::new()
         } else {
