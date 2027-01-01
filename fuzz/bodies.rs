@@ -2435,12 +2435,16 @@ fn instance_property_call(input: &[u8], coords: &[([u8; 4], f64)], font: &[u8]) 
                 lazy: false,
             },
         ) {
-            if let Ok(Some(maxp)) = in_font.maxp() {
+            // The engine's profile count prefers the 5th-edition MAXP over the
+            // legacy maxp, so the property must too (a font may carry both and
+            // disagree).
+            if let Ok(Some(glyph_count)) = in_font.glyph_count() {
                 if let Ok(entries) = parse_directory(&payload) {
                     if let Some(out_maxp) = table_data(&entries, b"maxp") {
                         if let Some(got) = be_u16(out_maxp, 4) {
                             assert_eq!(
-                                got, maxp.num_glyphs,
+                                u32::from(got),
+                                glyph_count,
                                 "instance C ABI output glyph count differs from the input"
                             );
                         }
