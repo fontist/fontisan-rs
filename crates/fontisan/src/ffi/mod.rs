@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 mod batch;
+mod facts_ops;
 mod handle;
 mod params;
 mod read_ops;
@@ -204,6 +205,29 @@ pub const OP_IFT_APPLY: u32 = 15;
 /// "avar", "validation"}` (the engine's edition-5 feature document and check
 /// findings). Additive; load failures use the `READ_FAILED` error surface.
 pub const OP_EDITION5: u32 = 16;
+/// Face facts (additive, ABI 3): `input` = 16-byte prefix (u32 BE face index,
+/// 12 reserved) then the font bytes; payload = JSON object of the face's
+/// names, kind (format/class/PANOSE), menu group, line metrics, vertical
+/// em/ICF boxes, feature inventory (tags + stylistic set names) and variation
+/// axes. Load failures use the `READ_FAILED` surface.
+pub const OP_FACE_FACTS: u32 = 17;
+/// Instance PostScript name (Adobe TN #5902; additive, ABI 3): `input` = u32 BE
+/// face index, u32 BE axis count N, N x (4-byte axis tag, i32 BE 16.16 user
+/// value), then the font bytes; payload = the UTF-8 PostScript name (empty
+/// when the font is static).
+pub const OP_INSTANCE_PSNAME: u32 = 18;
+/// Light table-directory scan (additive, ABI 3): `input` = UTF-8 path of one
+/// font file; payload = packed JSON rows, one per face with an outline table
+/// (family, style, legacy names, WWS names, localized aliases, full and
+/// PostScript names, menu group and native CJK family, kind/PANOSE, variable).
+pub const OP_SCAN_META: u32 = 19;
+/// Text-level shaping (additive, ABI 3): `input` = u32 BE font length F, u32 BE
+/// face index, F font bytes, then `flags u32` (bit 0 vertical, bit 1 unjoined),
+/// `feature_count u32`, `language_len u32`, `map_mode u32` (0 identity, 1
+/// uppercase, 2 lowercase), `feature_count` x 16-byte features (`tag[4]`,
+/// `start u32`, `end u32`, `enabled u32`), `language_len` UTF-8 BCP 47
+/// bytes, then UTF-8 text. Payload = JSON `{"glyphs":[...]}`.
+pub const OP_SHAPE_TEXT: u32 = 20;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -646,6 +670,25 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                     let compat = crate::ift::CompatibilityId(compatibility_id);
                     crate::ift::apply_patch(font, patch, url, format, &compat).map_err(failed)
                 }
+            }
+        }
+        OP_FACE_FACTS | OP_INSTANCE_PSNAME | OP_SCAN_META | OP_SHAPE_TEXT => {
+            if req.input.is_null() && req.input_len != 0 {
+                return Err(FfiError::new(
+                    FontisanStatus::InvalidArgument,
+                    "input is null with non-zero length",
+                ));
+            }
+            let input: &[u8] = if req.input_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
+            };
+            match req.op {
+                OP_FACE_FACTS => facts_ops::face_facts(input),
+                OP_INSTANCE_PSNAME => facts_ops::instance_psname(input),
+                OP_SCAN_META => facts_ops::scan_meta(input),
+                _ => facts_ops::shape_text(input),
             }
         }
         op => Err(FfiError::new(

@@ -115,6 +115,41 @@ enum {
  * {"features", "extended_tables", "glyph_count", "varc", "avar", "validation"}.
  * Additive (new op code). Load failures use the FONTISAN_E_READ_FAILED surface. */
 #define FONTISAN_OP_EDITION5 16u
+/* Face facts (additive, ABI 3): input = 16-byte prefix (u32 BE face index, 12 reserved) + font
+ * bytes (ttf/otf/ttc/otc/woff/woff2). payload = the canonical per-face facts JSON (Ruby
+ * Reference.facts schema; Font::face_facts_json()):
+ * {"index":N,"format":"ttf",
+ *  "names":{family,style,legacy_family,legacy_style,legacy_family_split,wws,family_aliases,
+ *  style_aliases,full_name,postscript_name} | null,
+ *  "traits":{weight,italic},
+ *  "kind":{format,class,panose[10]},
+ *  "group":{group,native},
+ *  "line_metrics":{units_per_em,ascent,descent,leading,typo_ascent,cap_height,x_height} | null,
+ *  "vertical":{em_box:[top,bottom],em_box_source,declared_em_box,ideographic_em_box,icf_box},
+ *  "features":{tags:[...],stylistic_sets:{"1":"name",...}},
+ *  "variable":bool,"axes":[{tag,min_raw,default_raw,max_raw,name_id}],"named_instance_count":N,
+ *  "coverage":{codepoints:N}}.
+ * Font units are integers rounded half away from zero; axes carry raw 16.16 values.
+ * Load failures use FONTISAN_E_READ_FAILED. */
+#define FONTISAN_OP_FACE_FACTS 17u
+/* Instance PostScript name (Adobe TN #5902; additive, ABI 3): input = u32 BE face index,
+ * u32 BE axis count N, N x (4-byte axis tag, i32 BE 16.16 user value), then font bytes.
+ * payload = UTF-8 PostScript name; empty payload when the font is static (None). */
+#define FONTISAN_OP_INSTANCE_PSNAME 18u
+/* Light table-directory scan (additive, ABI 3): input = UTF-8 path of one font file.
+ * payload = packed rows (as OP_READ): u32 BE row count, then per row u32 BE length + UTF-8 JSON
+ * {index,family,style,legacy_family,legacy_style,legacy_family_split,wws,family_aliases,
+ *  style_aliases,full_name,postscript_name,group,native,format,class,panose,variable}.
+ * Reads only the table directory and name/OS/2/meta/post (cmap when needed); caps: 256 faces,
+ * 1 MiB name, 64 KiB small tables, 4 MiB cmap; faces without an outline table are skipped. */
+#define FONTISAN_OP_SCAN_META 19u
+/* Text-level shaping (additive, ABI 3): input = u32 BE font length F, u32 BE face index, F font
+ * bytes, then shape parameters: flags u32 (bit 0 vertical, bit 1 unjoined), feature_count u32,
+ * language_len u32, map_mode u32 (0 identity, 1 uppercase, 2 lowercase), feature_count x 16-byte
+ * features (tag[4], start u32, end u32, enabled u32 0/1), language_len UTF-8 BCP 47 bytes, then
+ * UTF-8 text. payload = JSON {"glyphs":[{gid,cluster,x_advance,y_advance,x_offset,y_offset,rtl,
+ * safe_tatweel_before},...]}. Shaping failures use FONTISAN_E_CONVERT_FAILED. */
+#define FONTISAN_OP_SHAPE_TEXT 20u
 #define FONTISAN_OP_READ 8u
 #define FONTISAN_OP_AUDIT 9u
 #define FONTISAN_OP_SCAN 10u
@@ -286,6 +321,10 @@ typedef struct {
  * without running. */
 int32_t fontisan_batch(const fontisan_batch_options *options,
                        fontisan_result **out);
+
+/* Additive handle ops (ABI 3): OP_FACE_FACTS (no input), OP_INSTANCE_PSNAME (u32 BE axis count
+ * N + N x (tag[4], i32 BE 16.16); no font bytes) and OP_SHAPE_TEXT (shape parameters only; no
+ * font length, face index or font bytes). Payloads match the stateless ops. */
 
 #ifdef __cplusplus
 }
