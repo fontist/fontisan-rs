@@ -594,9 +594,9 @@ impl GlyphPatches {
         let mut data_blob: Vec<u8> = Vec::new();
         let mut offsets = Vec::with_capacity(offsets_count);
         offsets.push(offsets_start + offsets_count * 4);
-        for t in 0..self.tables.len() {
-            for g in 0..glyph_count {
-                data_blob.extend_from_slice(&self.data[t][g]);
+        for table in &self.data {
+            for glyph in table {
+                data_blob.extend_from_slice(glyph);
                 offsets.push(offsets_start + offsets_count * 4 + data_blob.len());
             }
         }

@@ -410,10 +410,8 @@ fn vertical_tables(tables: &Tables) -> Option<(VheaProfile, VmtxProfile, u32)> {
     }?;
     let (data, extended) = if let Some(d) = get(tables, b"VMTX") {
         (d, true)
-    } else if let Some(d) = get(tables, b"vmtx") {
-        (d, false)
     } else {
-        return None;
+        (get(tables, b"vmtx")?, false)
     };
     let count = maxp_from_tables(tables).ok()?.num_glyphs;
     let vmtx = VmtxProfile::parse(data, vhea.number_of_long_ver_metrics, count, extended).ok()?;
