@@ -146,7 +146,8 @@ always exists).
 | `opentype` | `font_book` | full | `OpenTypeValidator` checks |
 | `web_font` | `basic` | full | `WebFontValidator` checks |
 | `audit_default` | — | full | the 21 default audit checks (`type: check`) |
-| `fontspector` | — | full | the 41 Fontspector universal checks (`type: check`) |
+| `fontspector` | — | full | the 229-check Fontspector parity union (`type: check`: 153 implemented, 76 context-skipped) |
+| `hint_bytecode` | — | full | the bounded TrueType bytecode and CFF hint check (`hinting_bytecode`; threshold `warning`) |
 | `structural`, `ots`, `layout`, `variable`, `hinting`, `spec`, `per_table` | — | full | audit sub-profiles (check lists) |
 | `indexability` | `basic` | metadata | legacy indexability profile (threshold `error`) |
 | `usability` | `font_book` | full | legacy usability profile (threshold `warning`) |
@@ -158,6 +159,40 @@ always exists).
 
 `web` is the one legacy/audit name collision; its unified definition is the
 union (web-font requirements plus the two web audit checks).
+
+## Fontspector parity
+
+The `fontspector` profile is the 229-check union of upstream Fontspector's
+`opentype`, `universal` and `googlefonts` checks (audited against
+`googlefonts/fontspector` `main` at `3e2236c`, crate versions
+`profile-opentype` 1.9.2, `profile-universal` 1.10.3 and
+`profile-googlefonts` 1.10.4):
+
+* Upstream `opentype` has 52 checks; `universal` includes `opentype` for 130
+  checks (78 universal-only + 52 OpenType); its crate also registers
+  `fontbureau/ytlc_sanity` without adding it to a profile (the "~131" figure);
+  `googlefonts` includes `universal` and excludes six checks in its profile,
+  running 223 of the 229 union checks.
+* The union of the three profiles is 229 unique check ids: 52 `opentype/*` +
+  78 universal-only + 99 googlefonts-only (87 `googlefonts/*` + 12 others),
+  with no missing or extra ids. The profile also keeps the six checks
+  upstream's `googlefonts` profile excludes (`adobefonts/STAT_strings`,
+  `cmap/format_12`, `empty_letters`, `no_mac_entries`,
+  `typographic_family_name`, `vtt_volt_data`) and both
+  `adobefonts/STAT_strings` and `STAT_strings`.
+* 153 checks are implemented; 76 are deliberate per-font context skips
+  (`audit::fontspector::CONTEXT_SKIPPED`, the same ids Ruby marks with
+  `Checks::ContextSkippedCheck`): 40 collection/sibling-font checks, 19
+  side-car file checks (`DESCRIPTION`/`METADATA.pb`/`LICENSE`), 9
+  project-configuration checks, 4 network checks, 2 filename/repository path
+  checks and 2 checks needing an external shaping/interpolation engine. They
+  stay registered under their verbatim ids and return no issues, as
+  Fontspector does without that context.
+* `crates/fontisan/tests/fontspector_profile.rs` pins the 229 / 153 / 76
+  counts, the profile-registry parity and the silent skip set;
+  `crates/fontisan/tests/fontspector_parity.rs` compares the Rust audit
+  output against the Ruby corpus goldens. The embedded `fontspector.yml` is
+  byte-identical to the Ruby mirror.
 
 ## Entry points
 

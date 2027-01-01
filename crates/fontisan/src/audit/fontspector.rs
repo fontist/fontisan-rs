@@ -644,6 +644,98 @@ pub const REGISTRY: &[(&str, CheckFn)] = &[
     ),
 ];
 
+/// The 76 Fontspector checks whose inputs the per-font audit does not carry:
+/// a collection of sibling fonts, side-car files (`DESCRIPTION`,
+/// `METADATA.pb`, `LICENSE`/`OFL.txt`), file paths, network access, project
+/// configuration, or an external shaping/interpolation engine. They stay
+/// registered under their verbatim ids and deliberately return no issues
+/// (Fontspector skips them without that context), mirroring Ruby's
+/// `ContextSkippedCheck` base class; the other 153 checks of the 229-check
+/// profile are implemented.
+pub const CONTEXT_SKIPPED: &[&str] = &[
+    "family/uniqueness_first_31_characters",
+    "family/vertical_metrics",
+    "family/win_ascent_and_descent",
+    "field_values",
+    "file_size",
+    "fontdata_namecheck",
+    "googlefonts/article/images",
+    "googlefonts/axes_match",
+    "googlefonts/canonical_filename",
+    "googlefonts/cjk_vertical_metrics_regressions",
+    "googlefonts/description/broken_links",
+    "googlefonts/description/eof_linebreak",
+    "googlefonts/description/git_url",
+    "googlefonts/description/has_article",
+    "googlefonts/description/has_unsupported_elements",
+    "googlefonts/description/min_length",
+    "googlefonts/description/no_free_word",
+    "googlefonts/description/urls",
+    "googlefonts/description/valid_html",
+    "googlefonts/family/equal_codepoint_coverage",
+    "googlefonts/family/file_size",
+    "googlefonts/family/has_license",
+    "googlefonts/family/italics_have_roman_counterparts",
+    "googlefonts/family/tnum_horizontal_metrics",
+    "googlefonts/font_copyright",
+    "googlefonts/glyph_coverage",
+    "googlefonts/glyphsets/shape_languages",
+    "googlefonts/license/OFL_body_text",
+    "googlefonts/license/OFL_copyright",
+    "googlefonts/metadata/axes",
+    "googlefonts/metadata/broken_links",
+    "googlefonts/metadata/can_render_samples",
+    "googlefonts/metadata/category",
+    "googlefonts/metadata/consistent_repo_urls",
+    "googlefonts/metadata/consistent_with_fonts",
+    "googlefonts/metadata/copyright",
+    "googlefonts/metadata/designer_profiles",
+    "googlefonts/metadata/escaped_strings",
+    "googlefonts/metadata/family_directory_name",
+    "googlefonts/metadata/familyname",
+    "googlefonts/metadata/has_regular",
+    "googlefonts/metadata/license",
+    "googlefonts/metadata/primary_script",
+    "googlefonts/metadata/regular_is_400",
+    "googlefonts/metadata/reserved_font_name",
+    "googlefonts/metadata/subsets_correct",
+    "googlefonts/metadata/unreachable_subsetting",
+    "googlefonts/metadata/valid_primary_script_language",
+    "googlefonts/metadata/validate",
+    "googlefonts/metadata/weightclass",
+    "googlefonts/name/license",
+    "googlefonts/repo/ascii_filenames",
+    "googlefonts/repo/dirname_matches_nameid_1",
+    "googlefonts/repo/vf_has_static_fonts",
+    "googlefonts/tofu",
+    "googlefonts/version_bump",
+    "googlefonts/vertical_metrics_regressions",
+    "has_features",
+    "has_glyphs",
+    "has_unicodes",
+    "interpolation_issues",
+    "opentype/STAT/ital_axis",
+    "opentype/family/bold_italic_unique_for_nameid1",
+    "opentype/family/consistent_family_name",
+    "opentype/family/equal_font_versions",
+    "opentype/family/max_4_fonts_per_family_name",
+    "opentype/family/panose_familytype",
+    "opentype/family/underline_thickness",
+    "opentype/family/unique_names",
+    "opentype/varfont/family_axis_ranges",
+    "opentype/vendor_id",
+    "shaping/forbidden",
+    "shaping/regression",
+    "typographic_family_name",
+    "universal/required_name_ids",
+    "varfont/consistent_axes",
+];
+
+/// Whether `code` is a deliberate per-font no-op (see [`CONTEXT_SKIPPED`]).
+pub fn context_skipped(code: &str) -> bool {
+    CONTEXT_SKIPPED.binary_search(&code).is_ok()
+}
+
 /// Run every fontspector check; a check that errs becomes a fatal
 /// `"Check <code> failed to execute: <Class>: <message>"` issue.
 pub fn run_checks(font: &Font<'_>) -> Vec<Issue> {

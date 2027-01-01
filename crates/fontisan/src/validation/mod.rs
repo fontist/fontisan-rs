@@ -175,6 +175,7 @@ mod tests {
     #[test]
     fn every_profile_parses_and_imports_resolve() {
         let names = profile_names().unwrap();
+        assert_eq!(names.len(), 21);
         assert!(names.contains(&"default"));
         assert!(names.contains(&"fontspector"));
         for name in names {
