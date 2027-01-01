@@ -22,6 +22,16 @@ fn to_cff(cmds: &[Cmd]) -> Vec<Cff> {
         match *c {
             Cmd::Move(x, y) => out.push(Cff::Move(rnd(x), rnd(y))),
             Cmd::Line(x, y) => out.push(Cff::Line(rnd(x), rnd(y))),
+            Cmd::Cubic(c1x, c1y, c2x, c2y, x, y) => {
+                out.push(Cff::Curve([
+                    rnd(c1x),
+                    rnd(c1y),
+                    rnd(c2x),
+                    rnd(c2y),
+                    rnd(x),
+                    rnd(y),
+                ]));
+            }
             Cmd::Quad(cx, cy, x, y) => {
                 let (px, py) = out
                     .iter()

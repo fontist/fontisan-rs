@@ -1,7 +1,11 @@
 # Substrate evaluation: read-fonts 0.46 / skrifa 0.49 (card 1b)
 
-Spike only. `read-fonts =0.46.0` and `skrifa =0.49.0` are dev-dependencies of
-`fontisan`; no production adapter uses them yet (1c-1f build those).
+Spike only. `read-fonts =0.46.0` is a production dependency (cmap subtables)
+and `skrifa =0.49.0` became a production dependency for ISO/IEC 14496-22:2026
+(5th edition) instancing: VARC composites, cubic/conic `glyf` outlines,
+`avar` version 2 normalization and the uppercase extended tables (see
+`docs/edition5.md`). The legacy 1c-1f models remain hand-rolled for Ruby
+error-surface parity.
 
 Expected values: goldens did not exist yet (card 0b), so they come from the Ruby
 reference at fontisan `0ea515c` via `scripts/spike-expected.rb`, committed as

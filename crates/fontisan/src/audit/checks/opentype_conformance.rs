@@ -16,7 +16,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     let mut required_tags = vec![
         "head", "hhea", "maxp", "hmtx", "name", "post", "cmap", "OS/2",
     ];
-    if font.has_table("glyf") {
+    if font.has_edition5_table("glyf") {
         required_tags.extend(["glyf", "loca"]);
     } else if font.has_table("CFF2") {
         required_tags.push("CFF2");
@@ -24,7 +24,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
         required_tags.push("CFF ");
     }
     for tag in required_tags {
-        if !font.has_table(tag) {
+        if !font.has_edition5_table(tag) {
             issues.push(
                 Issue::new(
                     CODE,
@@ -37,7 +37,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
 
     // validate_loca_format
-    if font.has_table("head") && font.has_table("loca") {
+    if font.has_table("head") && font.has_edition5_table("loca") {
         let receiver = match font.format() {
             Format::Woff => Some("an instance of Fontisan::WoffFont"),
             Format::Woff2 => Some("an instance of Fontisan::Woff2Font"),
@@ -50,14 +50,23 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
             ));
         }
         let head = need(font.head(), "index_to_loc_format")?;
-        let loca_entry = font.entries().iter().find(|e| &e.tag == b"loca");
+        let extended_pair = font.has_table("GLYF");
+        let loca_tag: &[u8; 4] = if extended_pair { b"LOCA" } else { b"loca" };
+        let loca_entry = font.entries().iter().find(|e| &e.tag == loca_tag);
         // `loca` is nil when its data starts past EOF
-        if let (Some(entry), true) = (loca_entry, font.table_readable("loca")) {
+        if let (Some(entry), true) = (
+            loca_entry,
+            font.table_readable(if extended_pair { "LOCA" } else { "loca" }),
+        ) {
             let format = head.index_to_loc_format;
             // `maxp&.num_glyphs.to_i`: a missing maxp counts as 0 glyphs
-            let num_glyphs = match font.maxp().map_err(crate::audit::ruby::check_error)? {
-                Some(m) => u64::from(m.num_glyphs),
-                None => 0,
+            let num_glyphs = if extended_pair {
+                u64::from(font.glyph_count().ok().flatten().unwrap_or(0))
+            } else {
+                match font.maxp().map_err(crate::audit::ruby::check_error)? {
+                    Some(m) => u64::from(m.num_glyphs),
+                    None => 0,
+                }
             };
             if num_glyphs != 0 {
                 let expected = if format == 0 {
@@ -83,13 +92,13 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
 
     // validate_hhea_metrics
-    if font.has_table("hhea") && font.has_table("maxp") {
+    if font.has_edition5_table("hhea") && font.has_edition5_table("maxp") {
         let hhea = font
-            .hhea()
+            .hhea_profile()
             .map_err(crate::audit::ruby::check_error)?
             .ok_or_else(|| nil_method("number_of_h_metrics"))?;
         let maxp = font
-            .maxp()
+            .maxp_profile()
             .map_err(crate::audit::ruby::check_error)?
             .ok_or_else(|| nil_method("num_glyphs"))?;
         let (metrics, glyphs) = (hhea.number_of_h_metrics, maxp.num_glyphs);

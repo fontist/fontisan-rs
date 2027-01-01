@@ -27,7 +27,9 @@ impl LoadingMode {
         }
     }
     fn allows(self, tag: &str) -> bool {
-        self == Self::Full || METADATA_TABLES.contains(&tag)
+        // The 5th edition's uppercase MAXP/HHEA stand in for maxp/hhea, which
+        // are metadata tables.
+        self == Self::Full || METADATA_TABLES.contains(&tag) || matches!(tag, "MAXP" | "HHEA")
     }
 }
 
@@ -406,7 +408,9 @@ impl<'a> Font<'a> {
             .entries
             .iter()
             .copied()
-            .filter(|e| METADATA_TABLES.iter().any(|t| e.tag_is(t)))
+            .filter(|e| {
+                METADATA_TABLES.iter().any(|t| e.tag_is(t)) || e.tag_is("MAXP") || e.tag_is("HHEA")
+            })
             .collect();
         ents.sort_by_key(|e| e.offset);
         let mut i = 0;
@@ -512,8 +516,11 @@ impl<'a> Font<'a> {
             return self.table_data(tag);
         }
         // WOFF2 rebuilds the transformed glyf/loca only when the mode loads them
-        // (fonttools-test-woff2 has no glyf outlines in its metadata goldens).
-        if self.format != Format::Woff && (tag == "glyf" || tag == "loca") {
+        // (fonttools-test-woff2 has no glyf outlines in its metadata goldens);
+        // the 5th-edition GLYF/LOCA pair is gated the same way.
+        if self.format != Format::Woff
+            && (tag == "glyf" || tag == "loca" || tag == "GLYF" || tag == "LOCA")
+        {
             return self.table_data(tag);
         }
         // The decoded store holds every table whatever the eager/lazy setting.
@@ -709,6 +716,12 @@ impl<'a> Font<'a> {
                             "cmap" => self.cmap().err(),
                             "CFF " => self.cff_header_error(),
                             "CFF2" => self.cff2_error(),
+                            "MAXP" => self.maxp_extended().err(),
+                            "HHEA" => self.hhea_extended().err(),
+                            "VHEA" => self.vhea_extended().err(),
+                            "GVAR" => self.gvar_extended().err(),
+                            "VARC" => self.varc().err(),
+                            "DMAP" => self.dmap().err(),
                             _ => None,
                         };
                         match err {

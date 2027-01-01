@@ -1,15 +1,17 @@
 //! `ot_hhea` (Ruby `HheaCheck`).
-use crate::audit::ruby::need;
 use crate::audit::types::{CheckError, Issue, Severity};
 use crate::sfnt::Font;
 
 pub const CODE: &str = "ot_hhea";
 
 pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
-    if !font.has_table("hhea") {
+    if !font.has_edition5_table("hhea") {
         return Ok(vec![]);
     }
-    let h = need(font.hhea(), "ascent")?;
+    let h = font
+        .hhea_profile()
+        .map_err(crate::audit::ruby::check_error)?
+        .ok_or_else(|| crate::audit::ruby::nil_method("ascent"))?;
     let mut v = Vec::new();
     if h.ascent <= 0 {
         v.push(

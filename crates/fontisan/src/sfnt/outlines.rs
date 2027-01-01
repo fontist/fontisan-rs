@@ -14,7 +14,7 @@ mod glyf;
 mod points;
 
 use super::error::{Error, ErrorClass};
-use super::font::Font;
+use super::font::{Font, LoadingMode};
 pub use cff::CffState;
 pub(crate) use cff2::{
     RegionAxis as Cff2RegionAxis, VarStore as Cff2VarStore, parse_all as parse_cff2,
@@ -282,13 +282,29 @@ impl Outlines<'_> {
         };
         let mut components = Vec::new();
         loop {
-            let header = take(&mut pos, 4).ok_or_else(|| {
+            let flags_data = take(&mut pos, 2).ok_or_else(|| {
                 corrupted(format!(
                     "Insufficient component header data for compound glyph {glyph_id}"
                 ))
             })?;
-            let flags = u16::from_be_bytes([header[0], header[1]]);
-            let glyph_index = u16::from_be_bytes([header[2], header[3]]);
+            let flags = u16::from_be_bytes([flags_data[0], flags_data[1]]);
+            let (glyph_index, glyph_index_wide) = if flags & COMPONENT_GID_IS_24_BIT != 0 {
+                let gid = take(&mut pos, 3).ok_or_else(|| {
+                    corrupted(format!(
+                        "Insufficient component header data for compound glyph {glyph_id}"
+                    ))
+                })?;
+                let wide = (u32::from(gid[0]) << 16) | (u32::from(gid[1]) << 8) | u32::from(gid[2]);
+                (wide as u16, wide)
+            } else {
+                let gid = take(&mut pos, 2).ok_or_else(|| {
+                    corrupted(format!(
+                        "Insufficient component header data for compound glyph {glyph_id}"
+                    ))
+                })?;
+                let idx = u16::from_be_bytes([gid[0], gid[1]]);
+                (idx, u32::from(idx))
+            };
             let (arg1, arg2) = if flags & COMPONENT_ARG_1_AND_2_ARE_WORDS == 0 {
                 let data = take(&mut pos, 2).ok_or_else(|| {
                     corrupted(format!(
@@ -344,6 +360,7 @@ impl Outlines<'_> {
             components.push(GlyfComponent {
                 flags,
                 glyph_index,
+                glyph_index_wide,
                 arg1,
                 arg2,
                 scale_x,
@@ -390,7 +407,7 @@ impl Outlines<'_> {
             )));
         }
         for component in &components {
-            if component.glyph_index as usize == glyph_id {
+            if component.glyph_id() as usize == glyph_id {
                 return Err(corrupted(format!(
                     "Circular reference: compound glyph {glyph_id} references itself"
                 )));
@@ -472,12 +489,19 @@ pub const COMPONENT_WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
 pub const COMPONENT_USE_MY_METRICS: u16 = 0x0200;
 /// Component flag: outlines overlap.
 pub const COMPONENT_OVERLAP_COMPOUND: u16 = 0x0400;
+/// Component flag: the component glyph id is 24-bit (ISO/IEC 14496-22:2026).
+pub const COMPONENT_GID_IS_24_BIT: u16 = 0x2000;
 
 /// One component of a composite `glyf` glyph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyfComponent {
     pub flags: u16,
+    /// Low 16 bits of the component glyph id (the legacy field's width; the
+    /// full id on a 5th-edition `GID_IS_24_BIT` component is
+    /// [`Self::glyph_id`]).
     pub glyph_index: u16,
+    /// The full component glyph id: 24-bit when `GID_IS_24_BIT` is set.
+    pub glyph_index_wide: u32,
     pub arg1: i16,
     pub arg2: i16,
     pub scale_x: f64,
@@ -487,6 +511,11 @@ pub struct GlyfComponent {
 }
 
 impl GlyfComponent {
+    /// The full component glyph id (24-bit for a `GID_IS_24_BIT` component).
+    pub fn glyph_id(&self) -> u32 {
+        self.glyph_index_wide
+    }
+
     pub fn args_are_xy(&self) -> bool {
         self.flags & COMPONENT_ARGS_ARE_XY_VALUES != 0
     }
@@ -608,6 +637,41 @@ impl Font<'_> {
     /// mode lets us read. glyf+loca win over CFF, which wins over CFF2 (the
     /// facade's order). A malformed table is an `Err` shaped like Ruby's.
     pub fn outlines(&self) -> Result<Option<Outlines<'_>>, Error> {
+        // ISO/IEC 14496-22:2026: GLYF/LOCA are selected as a pair; a present
+        // GLYF never falls back to the legacy loca offsets.
+        if self.has_table("GLYF") && self.mode() != LoadingMode::Metadata {
+            let Some(glyf) = self.raw_table_data("GLYF") else {
+                return Err(Error::new(
+                    ErrorClass::CorruptedTable,
+                    "GLYF is present but unreadable",
+                ));
+            };
+            let loca = self.raw_table_data("LOCA").ok_or_else(|| {
+                Error::new(
+                    ErrorClass::CorruptedTable,
+                    "GLYF is present without LOCA; the extended outline tables are selected as a pair",
+                )
+            })?;
+            let head = self
+                .head()?
+                .ok_or_else(|| Error::new(ErrorClass::NoMethod, "undefined method for nil"))?;
+            let num_glyphs = match self.maxp_profile()? {
+                Some(m) => m.num_glyphs,
+                None => super::edition5::extended::loca_glyph_count(loca, head.index_to_loc_format)
+                    .unwrap_or(0),
+            };
+            let glyphs = super::edition5::extended::glyf_ranges(
+                glyf,
+                loca,
+                head.index_to_loc_format,
+                num_glyphs,
+            )?;
+            return Ok(Some(Outlines {
+                kind: OutlineKind::Glyf,
+                glyphs,
+                cff: None,
+            }));
+        }
         let glyf = self.raw_table_data("glyf");
         let loca = self.raw_table_data("loca");
         if let (Some(glyf), Some(loca)) = (glyf, loca) {

@@ -221,7 +221,7 @@ fn single_to_collection_error(tables: &Tables, target: Target) -> ConvertError {
     // `needs_outline_conversion?` maps ttc -> :glyf, otc -> :cff, dfont ->
     // nil and picks the source outline with `tables.key?("glyf") ? :glyf :
     // :cff`.
-    let source_glyf = has(tables, b"glyf");
+    let source_glyf = has(tables, b"glyf") || has(tables, b"GLYF");
     let no_outline_conversion = match target {
         Target::Ttc => source_glyf,
         Target::Otc => !source_glyf,
@@ -255,7 +255,12 @@ fn single_to_collection_error(tables: &Tables, target: Target) -> ConvertError {
 /// Ruby's `OutlineConverter#validate_source_tables`: `head`, `hhea`, `maxp`, in that order.
 fn require_core_tables(tables: &Tables) -> Result<(), ConvertError> {
     for tag in [b"head", b"hhea", b"maxp"] {
-        if !has(tables, tag) {
+        let extended: &[u8; 4] = match tag {
+            b"hhea" => b"HHEA",
+            b"maxp" => b"MAXP",
+            _ => b"HEAD",
+        };
+        if !has(tables, tag) && !has(tables, extended) {
             return Err(ConvertError::transform(format!(
                 "Font missing required {} table",
                 String::from_utf8_lossy(tag)
@@ -464,7 +469,9 @@ pub fn convert_with_options(
             }
         }
     }
-    let has_gvar = has(&tables, b"gvar");
+    let has_glyf = has(&tables, b"glyf") || has(&tables, b"GLYF");
+    let has_gvar = has(&tables, b"gvar") || has(&tables, b"GVAR");
+    let edition5_outline = has(&tables, b"GLYF") || has(&tables, b"VARC") || has(&tables, b"DMAP");
     let variation_gvar = is_variable && has_gvar;
     let variation_cff2 = is_variable && !has_gvar && has(&tables, b"CFF2");
     let variable = variation_gvar || variation_cff2;
@@ -481,7 +488,7 @@ pub fn convert_with_options(
         // raised in the instance step above like Ruby's.
         Target::Svg => svg::generate(&write_font(&tables, sfnt_version)),
         Target::Type1 => {
-            if has(&tables, b"glyf") {
+            if has_glyf {
                 t1_from_glyf::ttf_to_type1(&tables)
             } else {
                 t1_from_sfnt::otf_to_type1(&tables)
@@ -490,26 +497,30 @@ pub fn convert_with_options(
         Target::Woff => Ok(woff1::encode(&tables)),
         Target::Ttf | Target::Otf => {
             let want_glyf = target == Target::Ttf;
-            if want_glyf
-                && !has(&tables, b"glyf")
-                && !has(&tables, b"CFF ")
-                && !has(&tables, b"CFF2")
-            {
+            if want_glyf && !has_glyf && !has(&tables, b"CFF ") && !has(&tables, b"CFF2") {
                 // Ruby's `FormatConverter#detect_format` on an outline-less source.
                 return Err(ConvertError::transform(
                     "Cannot detect font format: missing both CFF and glyf tables",
                 ));
             }
-            if has(&tables, b"glyf") && !want_glyf {
+            if has_glyf && !want_glyf {
                 // glyf -> CFF outline conversion: variable TrueType sources
                 // become CFF2 with blend charstrings, static ones CFF1.
-                if !has(&tables, b"loca") {
+                if !(has(&tables, b"loca") || has(&tables, b"LOCA")) {
                     return Err(ConvertError::transform(
                         "TrueType font missing required glyf or loca table",
                     ));
                 }
                 require_core_tables(&tables)?;
                 if is_variable {
+                    if edition5_outline {
+                        // The CFF2 variation writer only reads the legacy
+                        // glyf/gvar pair; 5th-edition variable fonts must be
+                        // instanced before an outline-flavour conversion.
+                        return Err(ConvertError::transform(
+                            "5th-edition variable fonts cannot be converted to CFF2; instance to a static font first",
+                        ));
+                    }
                     let converted = variation::ttf_to_cff2(&tables, true)
                         .map_err(|e| ConvertError::transform(e.message))?;
                     validate_output_font(&converted, 0x4F54_544F)?;
@@ -521,7 +532,7 @@ pub fn convert_with_options(
             }
             // 1h-o2t: CFF/CFF2 -> glyf conversion. Ruby's OutlineConverter
             // detects CFF2 before CFF1 and validates the CFF2 source first.
-            if want_glyf && !has(&tables, b"glyf") && has(&tables, b"CFF2") {
+            if want_glyf && !has_glyf && has(&tables, b"CFF2") {
                 if let Some(data) = tables
                     .iter()
                     .find(|(t, _)| t == b"CFF2")
@@ -536,14 +547,14 @@ pub fn convert_with_options(
                 validate_output_font(&ttf, 0x0001_0000)?;
                 return Ok(write_font(&ttf, 0x0001_0000));
             }
-            if want_glyf && !has(&tables, b"glyf") && has(&tables, b"CFF ") {
+            if want_glyf && !has_glyf && has(&tables, b"CFF ") {
                 require_core_tables(&tables)?;
                 let ttf = outline_o2t::convert(&tables)?;
                 validate_output_font(&ttf, 0x0001_0000)?;
                 return Ok(write_font(&ttf, 0x0001_0000));
             }
             // end 1h-o2t
-            if has(&tables, b"glyf") != want_glyf {
+            if has_glyf != want_glyf {
                 // Only a CFF2-flavoured source reaches here (glyf wanted, none present,
                 // no CFF/CFF2 table). Ruby's source check rejects it.
                 return Err(ConvertError::transform(

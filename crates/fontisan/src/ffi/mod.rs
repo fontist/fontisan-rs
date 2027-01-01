@@ -199,6 +199,11 @@ pub const OP_IFT_ENCODE: u32 = 14;
 /// the extended sfnt. Failure status `ConvertFailed`, message
 /// `<ruby class>: <message>`.
 pub const OP_IFT_APPLY: u32 = 15;
+/// 5th-edition (ISO/IEC 14496-22:2026) inspection: `input` = font bytes;
+/// payload = JSON `{"features", "extended_tables", "glyph_count", "varc",
+/// "avar", "validation"}` (the engine's edition-5 feature document and check
+/// findings). Additive; load failures use the `READ_FAILED` error surface.
+pub const OP_EDITION5: u32 = 16;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -555,6 +560,25 @@ unsafe fn dispatch(req: *const FontisanRequest) -> Result<Vec<u8>, FfiError> {
                 .map_err(|e| {
                     FfiError::new(FontisanStatus::ConvertFailed, e.to_string()).with_kind(e.kind())
                 })
+        }
+        OP_EDITION5 => {
+            if req.input.is_null() && req.input_len != 0 {
+                return Err(FfiError::new(
+                    FontisanStatus::InvalidArgument,
+                    "input is null with non-zero length",
+                ));
+            }
+            let input: &[u8] = if req.input_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(req.input, req.input_len) }
+            };
+            let font = crate::sfnt::Font::load(input, 0, crate::sfnt::Options::default())
+                .map_err(crate::t1::read_surface_if_type1)
+                .map_err(|e| read_ops::failed(&e))?;
+            Ok(crate::sfnt::edition5::report_json(&font)
+                .render()
+                .into_bytes())
         }
         OP_READ | OP_AUDIT | OP_SCAN | OP_AUDIT_DIR => {
             if req.input.is_null() && req.input_len != 0 {

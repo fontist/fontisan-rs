@@ -106,7 +106,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     }
 
     // validate_companion_tables
-    if font.has_table("glyf") && !font.has_table("gvar") {
+    if font.has_edition5_table("glyf") && !font.has_edition5_table("gvar") {
         issues.push(
             Issue::new(
                 CODE,

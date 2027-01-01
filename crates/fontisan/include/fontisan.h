@@ -111,6 +111,10 @@ enum {
  *        is set); flags: FONTISAN_AUDIT_VALIDATE, FONTISAN_AUDIT_FONTSPECTOR,
  *        FONTISAN_AUDIT_PROFILE. One row per file:
  *        {path, status ok|unsupported|error, reports | error:{class,message,causes}}. */
+/* 5th-edition (ISO/IEC 14496-22:2026) inspection: input = font bytes; payload = JSON
+ * {"features", "extended_tables", "glyph_count", "varc", "avar", "validation"}.
+ * Additive (new op code). Load failures use the FONTISAN_E_READ_FAILED surface. */
+#define FONTISAN_OP_EDITION5 16u
 #define FONTISAN_OP_READ 8u
 #define FONTISAN_OP_AUDIT 9u
 #define FONTISAN_OP_SCAN 10u

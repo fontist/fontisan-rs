@@ -1,0 +1,575 @@
+[
+  {
+    "cmap": {
+      "count": 3,
+      "sha256": "6e258c126a139c50d130e4fca44c8262f50cbe35298fa968cc2574b0f225cd64",
+      "subtable_formats": [
+        4
+      ]
+    },
+    "edition5": {
+      "avar2": false,
+      "cubic_glyf": true,
+      "extended_tables": [],
+      "glyph_count": 4,
+      "glyph_data_format": 1,
+      "varc": false,
+      "wide_glyphs": false
+    },
+    "fixture": "cubic.ttf",
+    "format": "ttf",
+    "header_fields": {
+      "OS/2": {
+        "ach_vend_id": "????",
+        "fs_selection": 0,
+        "fs_type": 4,
+        "panose": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "s_cap_height": 0,
+        "s_family_class": 0,
+        "s_typo_ascender": 800,
+        "s_typo_descender": -200,
+        "s_typo_line_gap": 0,
+        "sx_height": 0,
+        "ul_code_page_range1": 0,
+        "ul_code_page_range2": 0,
+        "ul_unicode_range1": 0,
+        "ul_unicode_range2": 0,
+        "ul_unicode_range3": 0,
+        "ul_unicode_range4": 0,
+        "us_break_char": 32,
+        "us_default_char": 0,
+        "us_first_char_index": 0,
+        "us_last_char_index": 0,
+        "us_max_context": 0,
+        "us_weight_class": 400,
+        "us_width_class": 5,
+        "us_win_ascent": 800,
+        "us_win_descent": 200,
+        "version": 3,
+        "x_avg_char_width": 500,
+        "y_strikeout_position": 0,
+        "y_strikeout_size": 0,
+        "y_subscript_x_offset": 0,
+        "y_subscript_x_size": 0,
+        "y_subscript_y_offset": 0,
+        "y_subscript_y_size": 0,
+        "y_superscript_x_offset": 0,
+        "y_superscript_x_size": 0,
+        "y_superscript_y_offset": 0,
+        "y_superscript_y_size": 0
+      },
+      "head": {
+        "checksum_adjustment": 4167173095,
+        "created_raw": 3680000000,
+        "flags": 11,
+        "font_direction_hint": 2,
+        "font_revision_raw": 65536,
+        "glyph_data_format": 1,
+        "index_to_loc_format": 1,
+        "lowest_rec_ppem": 8,
+        "mac_style": 0,
+        "magic_number": 1594834165,
+        "modified_raw": 3680000000,
+        "units_per_em": 1000,
+        "version_raw": 65536,
+        "x_max": 998,
+        "x_min": 0,
+        "y_max": 710,
+        "y_min": 0
+      },
+      "hhea": {
+        "advance_width_max": 500,
+        "ascent": 800,
+        "caret_offset": 0,
+        "caret_slope_rise": 1,
+        "caret_slope_run": 0,
+        "descent": -200,
+        "line_gap": 0,
+        "metric_data_format": 0,
+        "min_left_side_bearing": 0,
+        "min_right_side_bearing": 0,
+        "number_of_h_metrics": 4,
+        "version_raw": 65536,
+        "x_max_extent": 0
+      },
+      "maxp": {
+        "max_component_depth": 1,
+        "max_component_elements": 1,
+        "max_composite_contours": 0,
+        "max_composite_points": 0,
+        "max_contours": 1,
+        "max_function_defs": 0,
+        "max_instruction_defs": 0,
+        "max_points": 6,
+        "max_size_of_instructions": 0,
+        "max_stack_elements": 64,
+        "max_storage": 0,
+        "max_twilight_points": 0,
+        "max_zones": 2,
+        "num_glyphs": 4,
+        "version_raw": 65536
+      }
+    },
+    "hmtx_metrics": {
+      "count": 4,
+      "sha256": "28f2794c6983f96f817b4d080633451216f9bfe9262defd885fc9b76c94ff36e"
+    },
+    "outlines": {
+      "count": 4,
+      "digest": "ed476ac93d314f8a5c7fbacc3ede6ac44d6164e2e3e458a1a0fdd072b1231d33",
+      "kind": "glyf"
+    }
+  },
+  {
+    "cmap": {
+      "count": 2,
+      "sha256": "672bf960b5adfc2b570cf936115e2fa5726ee3e248c9260db264399aec91becd",
+      "subtable_formats": [
+        4
+      ]
+    },
+    "edition5": {
+      "avar2": true,
+      "avar_table": {
+        "axis_index_map": true,
+        "var_store": true,
+        "version": [
+          2,
+          0
+        ]
+      },
+      "cubic_glyf": false,
+      "extended_tables": [],
+      "glyph_count": 3,
+      "glyph_data_format": 0,
+      "varc": false,
+      "wide_glyphs": false
+    },
+    "fixture": "avar2.ttf",
+    "format": "ttf",
+    "header_fields": {
+      "OS/2": {
+        "ach_vend_id": "????",
+        "fs_selection": 0,
+        "fs_type": 4,
+        "panose": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "s_cap_height": 0,
+        "s_family_class": 0,
+        "s_typo_ascender": 800,
+        "s_typo_descender": -200,
+        "s_typo_line_gap": 0,
+        "sx_height": 0,
+        "ul_code_page_range1": 0,
+        "ul_code_page_range2": 0,
+        "ul_unicode_range1": 0,
+        "ul_unicode_range2": 0,
+        "ul_unicode_range3": 0,
+        "ul_unicode_range4": 0,
+        "us_break_char": 32,
+        "us_default_char": 0,
+        "us_first_char_index": 0,
+        "us_last_char_index": 0,
+        "us_max_context": 0,
+        "us_weight_class": 400,
+        "us_width_class": 5,
+        "us_win_ascent": 800,
+        "us_win_descent": 200,
+        "version": 3,
+        "x_avg_char_width": 500,
+        "y_strikeout_position": 0,
+        "y_strikeout_size": 0,
+        "y_subscript_x_offset": 0,
+        "y_subscript_x_size": 0,
+        "y_subscript_y_offset": 0,
+        "y_subscript_y_size": 0,
+        "y_superscript_x_offset": 0,
+        "y_superscript_x_size": 0,
+        "y_superscript_y_offset": 0,
+        "y_superscript_y_size": 0
+      },
+      "head": {
+        "checksum_adjustment": 296572881,
+        "created_raw": 3680000000,
+        "flags": 11,
+        "font_direction_hint": 2,
+        "font_revision_raw": 65536,
+        "glyph_data_format": 0,
+        "index_to_loc_format": 1,
+        "lowest_rec_ppem": 8,
+        "mac_style": 0,
+        "magic_number": 1594834165,
+        "modified_raw": 3680000000,
+        "units_per_em": 1000,
+        "version_raw": 65536,
+        "x_max": 500,
+        "x_min": 0,
+        "y_max": 400,
+        "y_min": -200
+      },
+      "hhea": {
+        "advance_width_max": 500,
+        "ascent": 800,
+        "caret_offset": 0,
+        "caret_slope_rise": 1,
+        "caret_slope_run": 0,
+        "descent": -200,
+        "line_gap": 0,
+        "metric_data_format": 0,
+        "min_left_side_bearing": 0,
+        "min_right_side_bearing": 0,
+        "number_of_h_metrics": 3,
+        "version_raw": 65536,
+        "x_max_extent": 0
+      },
+      "maxp": {
+        "max_component_depth": 0,
+        "max_component_elements": 0,
+        "max_composite_contours": 0,
+        "max_composite_points": 0,
+        "max_contours": 1,
+        "max_function_defs": 0,
+        "max_instruction_defs": 0,
+        "max_points": 4,
+        "max_size_of_instructions": 0,
+        "max_stack_elements": 64,
+        "max_storage": 0,
+        "max_twilight_points": 0,
+        "max_zones": 2,
+        "num_glyphs": 3,
+        "version_raw": 65536
+      }
+    },
+    "hmtx_metrics": {
+      "count": 3,
+      "sha256": "19ab9bd21e9b9ff6bb0c683e2d92775bcb0b71cda8e30086a1d0a1283f75281b"
+    },
+    "outlines": {
+      "count": 3,
+      "digest": "7cda91ca9d6d77335a743d87ea45c7a66fdca97697bc69cd8cb1eeb37825af5e",
+      "kind": "glyf"
+    }
+  },
+  {
+    "cmap": {
+      "count": 4,
+      "sha256": "1b9c5101e696f5137651a3f83d851dc295578ba634e4da197874ea0f8a5c9770",
+      "subtable_formats": [
+        4
+      ]
+    },
+    "edition5": {
+      "avar2": false,
+      "cubic_glyf": false,
+      "extended_tables": [],
+      "glyph_count": 5,
+      "glyph_data_format": 0,
+      "varc": true,
+      "varc_table": {
+        "axis_indices": 1,
+        "components": 4,
+        "conditions": 1,
+        "covered_glyphs": 2,
+        "multi_var_store": true,
+        "version": [
+          1,
+          0
+        ]
+      },
+      "wide_glyphs": false
+    },
+    "fixture": "varc.ttf",
+    "format": "ttf",
+    "header_fields": {
+      "OS/2": {
+        "ach_vend_id": "????",
+        "fs_selection": 0,
+        "fs_type": 4,
+        "panose": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "s_cap_height": 0,
+        "s_family_class": 0,
+        "s_typo_ascender": 800,
+        "s_typo_descender": -200,
+        "s_typo_line_gap": 0,
+        "sx_height": 0,
+        "ul_code_page_range1": 0,
+        "ul_code_page_range2": 0,
+        "ul_unicode_range1": 0,
+        "ul_unicode_range2": 0,
+        "ul_unicode_range3": 0,
+        "ul_unicode_range4": 0,
+        "us_break_char": 32,
+        "us_default_char": 0,
+        "us_first_char_index": 0,
+        "us_last_char_index": 0,
+        "us_max_context": 0,
+        "us_weight_class": 400,
+        "us_width_class": 5,
+        "us_win_ascent": 800,
+        "us_win_descent": 200,
+        "version": 3,
+        "x_avg_char_width": 500,
+        "y_strikeout_position": 0,
+        "y_strikeout_size": 0,
+        "y_subscript_x_offset": 0,
+        "y_subscript_x_size": 0,
+        "y_subscript_y_offset": 0,
+        "y_subscript_y_size": 0,
+        "y_superscript_x_offset": 0,
+        "y_superscript_x_size": 0,
+        "y_superscript_y_offset": 0,
+        "y_superscript_y_size": 0
+      },
+      "head": {
+        "checksum_adjustment": 1544346966,
+        "created_raw": 3680000000,
+        "flags": 11,
+        "font_direction_hint": 2,
+        "font_revision_raw": 65536,
+        "glyph_data_format": 0,
+        "index_to_loc_format": 1,
+        "lowest_rec_ppem": 8,
+        "mac_style": 0,
+        "magic_number": 1594834165,
+        "modified_raw": 3680000000,
+        "units_per_em": 1000,
+        "version_raw": 65536,
+        "x_max": 100,
+        "x_min": 0,
+        "y_max": 100,
+        "y_min": 0
+      },
+      "hhea": {
+        "advance_width_max": 500,
+        "ascent": 800,
+        "caret_offset": 0,
+        "caret_slope_rise": 1,
+        "caret_slope_run": 0,
+        "descent": -200,
+        "line_gap": 0,
+        "metric_data_format": 0,
+        "min_left_side_bearing": 0,
+        "min_right_side_bearing": 0,
+        "number_of_h_metrics": 5,
+        "version_raw": 65536,
+        "x_max_extent": 0
+      },
+      "maxp": {
+        "max_component_depth": 0,
+        "max_component_elements": 0,
+        "max_composite_contours": 0,
+        "max_composite_points": 0,
+        "max_contours": 1,
+        "max_function_defs": 0,
+        "max_instruction_defs": 0,
+        "max_points": 4,
+        "max_size_of_instructions": 0,
+        "max_stack_elements": 64,
+        "max_storage": 0,
+        "max_twilight_points": 0,
+        "max_zones": 2,
+        "num_glyphs": 5,
+        "version_raw": 65536
+      }
+    },
+    "hmtx_metrics": {
+      "count": 5,
+      "sha256": "2f79d2949bccbd8de191ed90140ae3e706911ba850514bd083e75b56e566a987"
+    },
+    "outlines": {
+      "count": 5,
+      "digest": "b5dd0f0e1082765eabe51c4decef63f6037eddaed507fdbcff8c7a051db42bfd",
+      "kind": "glyf"
+    }
+  },
+  {
+    "cmap": {
+      "count": 1,
+      "sha256": "03e3c2420f5066a5fa6e36735ed8cc4f6a251046263e1a6024f009deeee3b952",
+      "subtable_formats": [
+        12,
+        15
+      ]
+    },
+    "edition5": {
+      "avar2": false,
+      "cubic_glyf": false,
+      "dmap_table": {
+        "format15_subtables": 1,
+        "mappings": 1,
+        "num_tables": 2,
+        "version": 0
+      },
+      "extended_tables": [
+        "MAXP",
+        "GLYF",
+        "LOCA",
+        "HHEA",
+        "HMTX",
+        "GVAR",
+        "DMAP"
+      ],
+      "glyph_count": 65537,
+      "glyph_data_format": 0,
+      "gvar_table": {
+        "axis_count": 1,
+        "flags": 0,
+        "glyph_count": 65537,
+        "glyphs_with_data": 1,
+        "shared_tuple_count": 0,
+        "version": [
+          1,
+          0
+        ]
+      },
+      "varc": false,
+      "wide_glyphs": true
+    },
+    "fixture": "wide.ttf",
+    "format": "ttf",
+    "header_fields": {
+      "OS/2": {
+        "ach_vend_id": "????",
+        "fs_selection": 0,
+        "fs_type": 4,
+        "panose": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "s_cap_height": 0,
+        "s_family_class": 0,
+        "s_typo_ascender": 800,
+        "s_typo_descender": -200,
+        "s_typo_line_gap": 0,
+        "sx_height": 0,
+        "ul_code_page_range1": 0,
+        "ul_code_page_range2": 0,
+        "ul_unicode_range1": 0,
+        "ul_unicode_range2": 0,
+        "ul_unicode_range3": 0,
+        "ul_unicode_range4": 0,
+        "us_break_char": 32,
+        "us_default_char": 0,
+        "us_first_char_index": 0,
+        "us_last_char_index": 0,
+        "us_max_context": 0,
+        "us_weight_class": 400,
+        "us_width_class": 5,
+        "us_win_ascent": 800,
+        "us_win_descent": 200,
+        "version": 3,
+        "x_avg_char_width": 500,
+        "y_strikeout_position": 0,
+        "y_strikeout_size": 0,
+        "y_subscript_x_offset": 0,
+        "y_subscript_x_size": 0,
+        "y_subscript_y_offset": 0,
+        "y_subscript_y_size": 0,
+        "y_superscript_x_offset": 0,
+        "y_superscript_x_size": 0,
+        "y_superscript_y_offset": 0,
+        "y_superscript_y_size": 0
+      },
+      "head": {
+        "checksum_adjustment": 3650101318,
+        "created_raw": 3680000000,
+        "flags": 11,
+        "font_direction_hint": 2,
+        "font_revision_raw": 65536,
+        "glyph_data_format": 0,
+        "index_to_loc_format": 0,
+        "lowest_rec_ppem": 8,
+        "mac_style": 0,
+        "magic_number": 1594834165,
+        "modified_raw": 3680000000,
+        "units_per_em": 1000,
+        "version_raw": 65536,
+        "x_max": 450,
+        "x_min": 0,
+        "y_max": 425,
+        "y_min": 0
+      },
+      "hhea": {
+        "advance_width_max": 500,
+        "ascent": 800,
+        "caret_offset": 0,
+        "caret_slope_rise": 1,
+        "caret_slope_run": 0,
+        "descent": -200,
+        "line_gap": 0,
+        "metric_data_format": 0,
+        "min_left_side_bearing": 0,
+        "min_right_side_bearing": 0,
+        "number_of_h_metrics": 1,
+        "version_raw": 65536,
+        "x_max_extent": 0
+      },
+      "maxp": {
+        "max_component_depth": 1,
+        "max_component_elements": 1,
+        "max_composite_contours": 0,
+        "max_composite_points": 0,
+        "max_contours": 1,
+        "max_function_defs": 0,
+        "max_instruction_defs": 0,
+        "max_points": 4,
+        "max_size_of_instructions": 0,
+        "max_stack_elements": 64,
+        "max_storage": 0,
+        "max_twilight_points": 0,
+        "max_zones": 2,
+        "num_glyphs": 65537,
+        "version_raw": 65536
+      }
+    },
+    "hmtx_metrics": {
+      "count": 65537,
+      "sha256": "1c4c8fd5641cb9a0d6ad17dbed29c2f2db99c5f342958b391de79a2f10475215"
+    },
+    "outlines": {
+      "count": 65537,
+      "digest": "05059a30969aaa18d8e6bef5b69846e5b7fe1689669821615b8909fc51b02c56",
+      "kind": "glyf"
+    }
+  }
+]

@@ -103,6 +103,7 @@ impl<'a> Interpreter<'a> {
             x: x.round() as i32,
             y: y.round() as i32,
             on_curve,
+            cubic: false,
         }
     }
 

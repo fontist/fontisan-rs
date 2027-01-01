@@ -94,12 +94,14 @@ fn check_post(font: &Font<'_>, out: &mut Vec<Issue>) -> Result<(), CheckError> {
 }
 
 fn check_maxp(font: &Font<'_>, out: &mut Vec<Issue>) -> Result<(), CheckError> {
-    if !font.has_table("maxp") {
+    if !font.has_edition5_table("maxp") {
         out.push(missing("maxp"));
         return Ok(());
     }
-    let n = u32::from(need(font.maxp(), "num_glyphs")?.num_glyphs);
-    if n > MAX_GLYPHS {
+    let maxp = need(font.maxp_profile(), "num_glyphs")?;
+    let n = maxp.num_glyphs;
+    // The 65,535 glyph cap belongs to the 4th edition; a 24-bit MAXP lifts it.
+    if !maxp.extended && n > MAX_GLYPHS {
         out.push(
             Issue::new(
                 CODE,
@@ -142,12 +144,20 @@ fn check_name(font: &Font<'_>, out: &mut Vec<Issue>) -> Result<(), CheckError> {
 }
 
 fn check_cmap(font: &Font<'_>, out: &mut Vec<Issue>) -> Result<(), CheckError> {
-    if !font.has_table("cmap") {
+    if !font.has_edition5_table("cmap") {
         out.push(missing("cmap"));
         return Ok(());
     }
-    let cmap = need(font.cmap(), "unicode_mappings")?;
-    if cmap.codepoints().is_empty() {
+    let empty = if font.has_table("DMAP") {
+        font.effective_mappings()
+            .map_err(crate::audit::ruby::check_error)?
+            .is_empty()
+    } else {
+        need(font.cmap(), "unicode_mappings")?
+            .codepoints()
+            .is_empty()
+    };
+    if empty {
         out.push(
             Issue::new(
                 CODE,
@@ -192,7 +202,7 @@ fn check_os2(font: &Font<'_>, out: &mut Vec<Issue>) -> Result<(), CheckError> {
 }
 
 fn check_outlines(font: &Font<'_>, out: &mut Vec<Issue>) {
-    if font.has_table("glyf") || font.has_table("CFF ") || font.has_table("CFF2") {
+    if font.has_edition5_table("glyf") || font.has_table("CFF ") || font.has_table("CFF2") {
         return;
     }
     out.push(

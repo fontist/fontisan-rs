@@ -11,7 +11,7 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
     match &req.kind {
         RequirementKind::TablesRequired { tables } => Ok(tables
             .iter()
-            .filter(|tag| !font.has_table(tag))
+            .filter(|tag| !font.has_edition5_table(tag))
             .map(|tag| {
                 Issue::new(
                     &req.id,
@@ -118,7 +118,7 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
             Ok(raise(req, format!("All of {list} must be non-zero"), table))
         }
         RequirementKind::FieldNonempty { table, field } => {
-            if !font.has_table(table) {
+            if !font.has_edition5_table(table) {
                 return Ok(vec![]);
             }
             let Some(v) = table_field(font, table, field)? else {
@@ -187,10 +187,10 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
             Ok(vec![])
         }
         RequirementKind::CmapUnicodeMapping => {
-            let Some(cmap) = cmap_of(font)? else {
+            let Some(mappings) = mappings_of(font)? else {
                 return Ok(vec![]);
             };
-            if cmap.mappings().is_empty() {
+            if mappings.is_empty() {
                 return Ok(raise(
                     req,
                     "cmap table has no Unicode mapping".to_string(),
@@ -200,10 +200,10 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
             Ok(vec![])
         }
         RequirementKind::CmapBmpCoverage => {
-            let Some(cmap) = cmap_of(font)? else {
+            let Some(mappings) = mappings_of(font)? else {
                 return Ok(vec![]);
             };
-            if cmap.mappings().iter().any(|(cp, _)| *cp <= 0xFFFF) {
+            if mappings.iter().any(|(cp, _)| *cp <= 0xFFFF) {
                 return Ok(vec![]);
             }
             Ok(raise(
@@ -213,10 +213,15 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
             ))
         }
         RequirementKind::CmapFormat4 => {
-            let Some(cmap) = cmap_of(font)? else {
+            let Some(formats) = cmap_formats_of(font)? else {
                 return Ok(vec![]);
             };
-            if cmap.subtable_formats().contains(&4) {
+            // A 5th-edition DMAP carries the full Unicode repertoire with
+            // format 12 (and format 15 UVS) subtables; format 4 is optional
+            // there.
+            let dmap_unicode =
+                font.has_table("DMAP") && formats.iter().any(|f| matches!(f, 12 | 13));
+            if formats.contains(&4) || dmap_unicode {
                 return Ok(vec![]);
             }
             Ok(raise(
@@ -226,17 +231,17 @@ pub fn evaluate(font: &Font<'_>, req: &Requirement) -> Result<Vec<Issue>, CheckE
             ))
         }
         RequirementKind::CmapGlyphIndices => {
-            let Some(cmap) = cmap_of(font)? else {
+            let Some(mappings) = mappings_of(font)? else {
                 return Ok(vec![]);
             };
-            if !font.has_table("maxp") {
+            if !font.has_edition5_table("maxp") {
                 return Ok(vec![]);
             }
-            let Some(maxp) = font.maxp().map_err(to_check)? else {
+            let Some(glyphs) = font.glyph_count().map_err(to_check)? else {
                 return Ok(vec![]);
             };
-            let n = i64::from(maxp.num_glyphs);
-            for (cp, gid) in cmap.mappings() {
+            let n = i64::from(glyphs);
+            for (cp, gid) in mappings {
                 if i64::from(gid) >= n {
                     return Ok(raise(
                         req,
@@ -366,7 +371,7 @@ fn field_list(table: &str, fields: &[String]) -> String {
 /// The integer value of `table.field`; `Ok(None)` when the table is absent (the
 /// rule is skipped) or the field does not exist for this table version.
 fn int_for(font: &Font<'_>, table: &str, field: &str) -> Result<Option<i64>, CheckError> {
-    if !font.has_table(table) {
+    if !font.has_edition5_table(table) {
         return Ok(None);
     }
     match table_field(font, table, field)? {
@@ -386,7 +391,7 @@ fn values_of(
     table: &str,
     fields: &[String],
 ) -> Result<Option<Vec<ModelValue>>, CheckError> {
-    if !font.has_table(table) {
+    if !font.has_edition5_table(table) {
         return Ok(None);
     }
     let mut values = Vec::with_capacity(fields.len());
@@ -413,6 +418,22 @@ fn cmap_of(font: &Font<'_>) -> Result<Option<crate::sfnt::Cmap>, CheckError> {
     font.cmap().map_err(to_check)
 }
 
+/// The effective mappings: `DMAP`-before-`cmap` when a DMAP table is present
+/// (5th edition), else the legacy `cmap` path.
+fn mappings_of(font: &Font<'_>) -> Result<Option<Vec<(u32, u32)>>, CheckError> {
+    if font.has_table("DMAP") {
+        return font.effective_mappings().map(Some).map_err(to_check);
+    }
+    Ok(cmap_of(font)?.map(|c| c.mappings()))
+}
+
+fn cmap_formats_of(font: &Font<'_>) -> Result<Option<Vec<u16>>, CheckError> {
+    if font.has_table("DMAP") {
+        return font.effective_cmap_formats().map(Some).map_err(to_check);
+    }
+    Ok(cmap_of(font)?.map(|c| c.subtable_formats()))
+}
+
 /// The glyf outlines a requirement reads, or why it cannot: `Skip` when the
 /// font has no glyf outlines (or no loca to read them through), `Unreadable`
 /// when the glyf/loca/head tables fail to parse. An `ArgumentError` (e.g. the
@@ -424,7 +445,7 @@ enum GlyfRead<'a> {
 }
 
 fn glyf_read<'a>(font: &'a Font<'_>) -> Result<GlyfRead<'a>, CheckError> {
-    if !font.has_table("glyf") {
+    if !font.has_edition5_table("glyf") {
         return Ok(GlyfRead::Skip);
     }
     match font.outlines() {

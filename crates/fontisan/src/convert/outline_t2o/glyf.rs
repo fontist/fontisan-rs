@@ -13,6 +13,8 @@ pub(super) enum Cmd {
     Move(f64, f64),
     Line(f64, f64),
     Quad(f64, f64, f64, f64),
+    /// A cubic Bézier segment (glyf format 1 `CUBIC` off-curve controls).
+    Cubic(f64, f64, f64, f64, f64, f64),
 }
 
 struct Rd<'a> {
@@ -41,7 +43,7 @@ struct Simple {
 
 struct Comp {
     flags: u16,
-    index: u16,
+    index: u32,
     matrix: [f64; 6],
 }
 
@@ -147,11 +149,24 @@ fn parse_compound(data: &[u8], id: usize) -> R<Vec<Comp>> {
     let mut r = Rd { d: data, p: 10 };
     let mut comps = Vec::new();
     loop {
-        let h = r.take(4).ok_or(format!(
+        let h = r.take(2).ok_or(format!(
             "Insufficient component header data for compound glyph {id}"
         ))?;
         let flags = u16::from_be_bytes([h[0], h[1]]);
-        let index = u16::from_be_bytes([h[2], h[3]]);
+        // ISO/IEC 14496-22:2026: GID_IS_24_BIT (0x2000) makes the component
+        // glyph index 24-bit. The caller checks the glyph count <= 65,535 for
+        // CFF, so a wide id is rejected when the outline is resolved.
+        let index = if flags & 0x2000 != 0 {
+            let g = r.take(3).ok_or(format!(
+                "Insufficient component header data for compound glyph {id}"
+            ))?;
+            (u32::from(g[0]) << 16) | (u32::from(g[1]) << 8) | u32::from(g[2])
+        } else {
+            let g = r.take(2).ok_or(format!(
+                "Insufficient component header data for compound glyph {id}"
+            ))?;
+            u32::from(u16::from_be_bytes([g[0], g[1]]))
+        };
         let arg_err = format!("Insufficient argument data for compound glyph {id}");
         let (a1, a2) = if flags & 1 == 0 {
             let b = r.take(2).ok_or(arg_err)?;
@@ -208,7 +223,7 @@ fn parse_compound(data: &[u8], id: usize) -> R<Vec<Comp>> {
             "Compound glyph {id} has multiple components with USE_MY_METRICS flag"
         ));
     }
-    if comps.iter().any(|c| usize::from(c.index) == id) {
+    if comps.iter().any(|c| c.index as usize == id) {
         return Err(format!(
             "Circular reference: compound glyph {id} references itself"
         ));
@@ -331,12 +346,12 @@ impl<'a> GlyfTable<'a> {
         visited.insert(id);
         let mut out = Vec::new();
         for c in comps {
-            let sub = match self.glyph(usize::from(c.index))? {
+            let sub = match self.glyph(c.index as usize)? {
                 None => continue,
                 Some(Glyph::Simple(s)) if s.num_contours == 0 => continue,
                 Some(Glyph::Simple(s)) => simple_commands(&s),
                 Some(Glyph::Compound(cc)) => {
-                    self.resolve(usize::from(c.index), &cc, &visited, depth + 1)?
+                    self.resolve(c.index as usize, &cc, &visited, depth + 1)?
                 }
             };
             let [a, b, cc, d, e, f] = c.matrix;
@@ -349,6 +364,14 @@ impl<'a> GlyfTable<'a> {
                     Cmd::Quad(cx, cy, x, y) => {
                         Cmd::Quad(tx(cx, cy), ty(cx, cy), tx(x, y), ty(x, y))
                     }
+                    Cmd::Cubic(c1x, c1y, c2x, c2y, x, y) => Cmd::Cubic(
+                        tx(c1x, c1y),
+                        ty(c1x, c1y),
+                        tx(c2x, c2y),
+                        ty(c2x, c2y),
+                        tx(x, y),
+                        ty(x, y),
+                    ),
                 });
             }
         }
@@ -358,6 +381,9 @@ impl<'a> GlyfTable<'a> {
 
 /// `Outline.from_truetype` (close_path commands are dropped: CFF ignores them).
 fn simple_commands(s: &Simple) -> Vec<Cmd> {
+    if s.flags.iter().any(|f| f & 0x80 != 0) {
+        return mixed_commands(s);
+    }
     let mut out = Vec::new();
     for ci in 0..s.num_contours {
         let start = if ci == 0 { 0 } else { s.ends[ci - 1] + 1 };
@@ -385,6 +411,55 @@ fn simple_commands(s: &Simple) -> Vec<Cmd> {
                 } else {
                     out.push(Cmd::Quad(p.0, p.1, first.0, first.1));
                 }
+            }
+        }
+    }
+    out
+}
+
+/// Mixed cubic/conic contours (glyf format 1): decompose with the 5th
+/// edition curve rules and emit line/quadratic/cubic commands. Coordinates
+/// stay f64 so the CFF writer rounds them like the quadratic path.
+fn mixed_commands(s: &Simple) -> Vec<Cmd> {
+    use crate::sfnt::edition5::curves::{CurveSegment, contour_segments};
+    use crate::sfnt::{Contour, Point};
+    let mut out = Vec::new();
+    for ci in 0..s.num_contours {
+        let start = if ci == 0 { 0 } else { s.ends[ci - 1] + 1 };
+        let end = s.ends[ci];
+        let points: Vec<Point> = (start..=end)
+            .map(|i| Point {
+                x: s.xs[i],
+                y: s.ys[i],
+                on_curve: s.flags[i] & 1 != 0,
+                cubic: s.flags[i] & 0x80 != 0,
+            })
+            .collect();
+        let contour = Contour {
+            points,
+            cubic: false,
+        };
+        let Some(start) = crate::sfnt::edition5::curves::contour_start(&contour) else {
+            continue;
+        };
+        out.push(Cmd::Move(f64::from(start.x), f64::from(start.y)));
+        for seg in contour_segments(&contour) {
+            match seg {
+                CurveSegment::Line(x, y) => out.push(Cmd::Line(f64::from(x), f64::from(y))),
+                CurveSegment::Quad(cx, cy, x, y) => out.push(Cmd::Quad(
+                    f64::from(cx),
+                    f64::from(cy),
+                    f64::from(x),
+                    f64::from(y),
+                )),
+                CurveSegment::Cubic(c1x, c1y, c2x, c2y, x, y) => out.push(Cmd::Cubic(
+                    f64::from(c1x),
+                    f64::from(c1y),
+                    f64::from(c2x),
+                    f64::from(c2y),
+                    f64::from(x),
+                    f64::from(y),
+                )),
             }
         }
     }
