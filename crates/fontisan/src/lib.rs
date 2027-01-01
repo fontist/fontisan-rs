@@ -14,6 +14,7 @@ pub mod dfont;
 mod error_kind;
 pub mod hints;
 pub use error_kind::ErrorKind;
+pub mod ift;
 pub mod indexability;
 pub mod instance;
 pub mod json;

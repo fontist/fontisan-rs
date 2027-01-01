@@ -115,6 +115,28 @@ enum {
 #define FONTISAN_OP_AUDIT 9u
 #define FONTISAN_OP_SCAN 10u
 #define FONTISAN_OP_AUDIT_DIR 11u
+/* W3C Incremental Font Transfer (IFT; W3C CR draft 2025-11-18). Additive ops.
+ * IFT_INSPECT: input = font bytes (ttf/otf/woff/woff2); payload = JSON
+ *   {incremental, valid, tables:[...], issues:[...]} (crate::ift::inspect_bytes).
+ * IFT_ENCODE: Table Keyed encoding over a code point segmentation.
+ *   input = 8-byte options header (u8 Brotli quality 0=default, u8 patch format
+ *   0=default (2 = Table Keyed partial invalidation; 1 = full), 6 reserved 0),
+ *   u32 BE base count, base u32 BE code points, u32 BE segment count, each
+ *   segment: u32 BE count + u32 BE code points, then font bytes.
+ *   payload = u32 BE manifest length, manifest JSON (initial_font_size,
+ *   initial_font_sha256, compatibility_id, initial_codepoint_count,
+ *   initial_codepoint_ranges, patch_count, patches:[{url,id_type,id,format,
+ *   format_name,compatibility_id,size,sha256,added_codepoint_count,
+ *   added_codepoint_ranges,target_codepoint_count}]), u32 BE blob count, then
+ *   each blob (u32 BE length + bytes): blob 0 = initial font, blobs 1.. =
+ *   patches in manifest order.
+ * IFT_APPLY: input = u32 BE patch format (1/2 Table Keyed, 3 Glyph Keyed),
+ *   16-byte compatibility ID, u32 BE URL length + UTF-8 patch URL, u32 BE
+ *   patch length + patch bytes, then base font bytes; payload = extended sfnt.
+ * IFT failures use FONTISAN_E_CONVERT_FAILED with "<ruby class>: <message>". */
+#define FONTISAN_OP_IFT_INSPECT 13u
+#define FONTISAN_OP_IFT_ENCODE 14u
+#define FONTISAN_OP_IFT_APPLY 15u
 #define FONTISAN_READ_METADATA 1u
 #define FONTISAN_READ_LAZY 2u
 #define FONTISAN_AUDIT_VALIDATE 1u

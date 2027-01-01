@@ -13,6 +13,9 @@
 //!   `cmap.glyph_id`, `hmtx.metric_count`, `layout.offset`
 //! * `colr.glyph_id`, `colr.palette_index`, `colr.var_index`, `colr.paint`,
 //!   `colr.clip`, `colr.order` (COLR structure and references)
+//! * `ift.patch_map`, `ift.iftx_without_ift`, `ift.compatibility_id`,
+//!   `ift.charstrings`, `ift.structure` (fonts carrying `IFT `/`IFTX` tables;
+//!   see `crate::ift::validate_font`)
 //!
 //! Malformed tables never fail the check: parse failures become structured
 //! `strict_spec` issues (`<table>.parse`). WOFF/WOFF2 input is validated over
@@ -47,8 +50,24 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     check_hmtx(font, raw, hhea.as_ref(), maxp.as_ref(), &mut sink);
     check_layout(font, raw, &mut sink);
     check_colr(font, maxp.as_ref(), &mut sink);
+    check_ift(font, &mut sink);
 
     Ok(sink.issues)
+}
+
+/// IFT/IFTX patch map validation (W3C Incremental Font Transfer) folded into
+/// the strict profile. Non-incremental fonts emit nothing.
+fn check_ift(font: &Font<'_>, sink: &mut Sink) {
+    for issue in crate::ift::validate_font(font) {
+        let location: &'static str = match issue.kind {
+            "parse" => "ift.patch_map",
+            "iftx_without_ift" => "ift.iftx_without_ift",
+            "compatibility_id" => "ift.compatibility_id",
+            kind if kind.starts_with("cff") => "ift.charstrings",
+            _ => "ift.structure",
+        };
+        sink.error(location, issue.message);
+    }
 }
 
 #[derive(Default)]

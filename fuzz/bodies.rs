@@ -398,8 +398,8 @@ fn call_op(op: u32, flags: u32, input: &[u8]) {
 /// well-formed prefix has rotted cannot pass by only ever hitting the error path.
 ///
 /// OP_INSTANCE is driven by the small variable-font seed `vf-mini-*.ttf`.
-pub static OK_BY_OP: [std::sync::atomic::AtomicUsize; 13] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
+pub static OK_BY_OP: [std::sync::atomic::AtomicUsize; 16] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
 
 fn be32(v: u32) -> [u8; 4] {
     v.to_be_bytes()
@@ -2765,6 +2765,110 @@ pub fn ffi_batch(data: &[u8]) {
     assert_eq!(status, FontisanStatus::BadMagic as i32);
 }
 
+struct IftScenario {
+    initial_font: Vec<u8>,
+    encode_input: Vec<u8>,
+    apply_prefix: Vec<u8>,
+}
+
+/// The known-good IFT scenario used to drive `OP_IFT_ENCODE` / `OP_IFT_APPLY`
+/// with a real patch: the committed seed font, an empty base definition and
+/// one segment (0x2e). Built once per process.
+fn ift_scenario() -> Option<&'static IftScenario> {
+    static SCENARIO: std::sync::OnceLock<Option<IftScenario>> = std::sync::OnceLock::new();
+    SCENARIO
+        .get_or_init(|| {
+            const SEED_FONT: &[u8] = include_bytes!("seeds/names-mac-and-windows-mixed.ttf");
+            let options = fontisan::ift::IftEncodeOptions {
+                brotli_quality: 1,
+                ..fontisan::ift::IftEncodeOptions::default()
+            };
+            let encoding = fontisan::ift::encode(SEED_FONT, &[], &[vec![0x2e]], &options).ok()?;
+            let patch = encoding.patches.first()?;
+            let mut encode_input = vec![1u8, 0, 0, 0, 0, 0, 0, 0];
+            encode_input.extend_from_slice(&be32(0));
+            encode_input.extend_from_slice(&be32(1));
+            encode_input.extend_from_slice(&be32(1));
+            encode_input.extend_from_slice(&be32(0x2e));
+            encode_input.extend_from_slice(SEED_FONT);
+            let mut apply_prefix = Vec::new();
+            apply_prefix.extend_from_slice(&be32(2));
+            apply_prefix.extend_from_slice(&patch.compatibility_id.0);
+            apply_prefix.extend_from_slice(&be32(patch.url.len() as u32));
+            apply_prefix.extend_from_slice(patch.url.as_bytes());
+            apply_prefix.extend_from_slice(&be32(patch.bytes.len() as u32));
+            apply_prefix.extend_from_slice(&patch.bytes);
+            Some(IftScenario {
+                initial_font: encoding.initial_font,
+                encode_input,
+                apply_prefix,
+            })
+        })
+        .as_ref()
+}
+
+/// IFT C ABI ops: inspect, encode and apply (issue #72).
+pub fn ffi_ift(data: &[u8]) {
+    // Once per process, run a well-formed request for every IFT op so the
+    // mutation test's OK_BY_OP check sees each one succeed.
+    static SCENARIO_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SCENARIO_RAN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if let Some(sc) = ift_scenario() {
+            call_op(ffi::OP_IFT_INSPECT, 0, &sc.initial_font);
+            call_op(ffi::OP_IFT_ENCODE, 0, &sc.encode_input);
+            let mut apply = sc.apply_prefix.clone();
+            apply.extend_from_slice(&sc.initial_font);
+            call_op(ffi::OP_IFT_APPLY, 0, &apply);
+        }
+    }
+
+    let (raw, s, font) = split(data, 6);
+    if let Some(raw) = raw {
+        call_op(ffi::OP_IFT_INSPECT, 0, raw);
+        call_op(ffi::OP_IFT_ENCODE, 0, raw);
+        call_op(ffi::OP_IFT_APPLY, 0, raw);
+        return;
+    }
+    call_op(ffi::OP_IFT_INSPECT, 0, font);
+    if font.len() <= 16 * 1024 {
+        // Encode: options header, selector-chosen base/segment code points, font.
+        let mut input = vec![1u8, u8::from(sel(s, 0) & 1 != 0), 0, 0, 0, 0, 0, 0];
+        let base: Vec<u32> = if sel(s, 1) & 1 == 0 {
+            vec![u32::from(sel(s, 2))]
+        } else {
+            Vec::new()
+        };
+        let mut segments: Vec<Vec<u32>> = Vec::new();
+        if !base.is_empty() && sel(s, 3) & 1 == 0 {
+            segments.push(vec![u32::from(sel(s, 4))]);
+        }
+        input.extend_from_slice(&be32(base.len() as u32));
+        for cp in &base {
+            input.extend_from_slice(&be32(*cp));
+        }
+        input.extend_from_slice(&be32(segments.len() as u32));
+        for seg in &segments {
+            input.extend_from_slice(&be32(seg.len() as u32));
+            for cp in seg {
+                input.extend_from_slice(&be32(*cp));
+            }
+        }
+        input.extend_from_slice(font);
+        call_op(ffi::OP_IFT_ENCODE, 0, &input);
+
+        // Apply the scenario patch prefix against the fuzzed base font (or a
+        // zeroed compatibility ID when the selector asks for a mismatch).
+        if let Some(sc) = ift_scenario() {
+            let mut apply = sc.apply_prefix.clone();
+            if sel(s, 0) & 2 != 0 {
+                apply[4..20].fill(0);
+            }
+            apply.extend_from_slice(font);
+            call_op(ffi::OP_IFT_APPLY, 0, &apply);
+        }
+    }
+}
+
 /// Every `extern "C"` function in the crate and the targets that call it. A test
 /// compares this with the sources, so a new symbol cannot be added unfuzzed.
 pub const EXTERN_SYMBOLS: &[(&str, &[&str])] = &[
@@ -2799,6 +2903,9 @@ pub const OPS: &[(&str, u32, &str)] = &[
     ("OP_AUDIT", ffi::OP_AUDIT, "ffi_audit"),
     ("OP_SCAN", ffi::OP_SCAN, "ffi_scan"),
     ("OP_AUDIT_DIR", ffi::OP_AUDIT_DIR, "ffi_audit_dir"),
+    ("OP_IFT_INSPECT", ffi::OP_IFT_INSPECT, "ffi_ift"),
+    ("OP_IFT_ENCODE", ffi::OP_IFT_ENCODE, "ffi_ift"),
+    ("OP_IFT_APPLY", ffi::OP_IFT_APPLY, "ffi_ift"),
 ];
 
 /// (name, body) for every target; the mutation test iterates this, and its length
@@ -2829,4 +2936,5 @@ pub const TARGETS: &[(&str, Body)] = &[
     ("ffi_batch", ffi_batch),
     ("ffi_glyph_ids", ffi_glyph_ids),
     ("ffi_outline_hashes", ffi_outline_hashes),
+    ("ffi_ift", ffi_ift),
 ];

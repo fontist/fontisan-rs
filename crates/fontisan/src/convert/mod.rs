@@ -151,7 +151,7 @@ impl Target {
 
 /// An sfnt's tables in directory order (a repeated tag keeps its first
 /// position and its last data, like a Ruby hash).
-pub(crate) type Tables = Vec<([u8; 4], Vec<u8>)>;
+pub type Tables = Vec<([u8; 4], Vec<u8>)>;
 
 /// Strict directory read, as Ruby's convert, instance, audit and read paths behave:
 /// a table running past the end of the file rejects the font.
