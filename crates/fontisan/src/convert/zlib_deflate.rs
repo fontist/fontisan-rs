@@ -1164,7 +1164,12 @@ mod tests {
     use super::*;
 
     fn hex(data: &[u8]) -> String {
-        data.iter().map(|b| format!("{b:02x}")).collect()
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(data.len() * 2);
+        for b in data {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 
     #[test]

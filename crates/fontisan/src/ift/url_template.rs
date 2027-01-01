@@ -67,7 +67,7 @@ pub fn encode_base64url(input: &[u8]) -> String {
         let b0 = u32::from(chunk[0]);
         let b1 = chunk.get(1).copied().map_or(0, u32::from);
         let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let n = b0 << 16 | b1 << 8 | b2;
+        let n = (b0 << 16) | (b1 << 8) | b2;
         let chars = [
             (n >> 18) & 0x3F,
             (n >> 12) & 0x3F,

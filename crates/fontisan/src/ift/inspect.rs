@@ -47,7 +47,7 @@ fn id_json(id: &super::EntryId) -> Json {
         super::EntryId::String(bytes) => obj! {
             "type" => "string",
             "value" => String::from_utf8_lossy(bytes).into_owned(),
-            "hex" => bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "hex" => hex(bytes),
         },
     }
 }
@@ -117,7 +117,12 @@ fn entry_json(entry: &super::PatchMapEntry) -> Json {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn table_json(tag: &'static str, raw: Option<&[u8]>) -> Json {

@@ -478,6 +478,12 @@ pub(crate) fn instance_tables_edition5(
             "Font missing required head table",
         ));
     }
+    if get(tables, b"head").is_some_and(|d| d.len() < 54) {
+        return Err(ConvertError::new(
+            TABLE_CLASS,
+            "head table is too short for indexToLocFormat",
+        ));
+    }
     for (legacy, ext, name) in [
         (b"hhea", b"HHEA", "hhea"),
         (b"hmtx", b"HMTX", "hmtx"),
