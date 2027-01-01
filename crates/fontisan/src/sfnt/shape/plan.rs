@@ -348,7 +348,7 @@ pub(crate) fn plan_layout(
 
     // HarfBuzz allocates bits in tag order; sorting keeps assignments
     // deterministic and independent of the request order.
-    merged.sort_by(|a, b| a.tag.cmp(&b.tag));
+    merged.sort_by_key(|a| a.tag);
 
     let mut plan = LayoutPlan {
         global_mask: GLOBAL_BIT,
