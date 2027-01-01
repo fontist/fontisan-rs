@@ -23,7 +23,7 @@ pub mod scan;
 pub mod sfnt;
 pub use sfnt::{
     FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimit, ShapeLimits, ShapeOptions,
-    ShapeResult, ShapeTableInfo, ShapedGlyph, shape_bytes,
+    ShapeResult, ShapeTableInfo, ShapedGlyph, face_facts_json, shape_bytes,
 };
 pub mod subset;
 mod t1;

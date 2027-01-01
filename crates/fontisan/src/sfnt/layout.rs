@@ -686,6 +686,14 @@ impl LayoutTable {
         FeatureTable::parse(non_empty(list, i64::from(record.feature_offset))?).ok()
     }
 
+    /// The raw Feature table bytes a FeatureRecord points at (starting at the
+    /// table's own `featureParamsOffset` field). Additive helper for readers
+    /// that interpret the feature parameters (e.g. stylistic set UI names).
+    pub fn feature_bytes(&self, record: &FeatureRecord) -> Option<&[u8]> {
+        let list = self.feature_list_bytes()?;
+        non_empty(list, i64::from(record.feature_offset))
+    }
+
     /// The typed LookupList (`None` without a readable LookupList section).
     pub fn lookup_list(&self) -> Option<LookupList> {
         LookupList::parse(self.lookup_list_bytes()?).ok()

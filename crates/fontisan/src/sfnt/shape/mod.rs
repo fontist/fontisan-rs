@@ -29,10 +29,16 @@
 //!   script reordering (Indic/Khmer/Myanmar/USE, Arabic mark reordering) are
 //!   the caller's responsibility and are not performed here. Glyph order in
 //!   the output matches the input order.
-//! * Horizontal shaping only. `y_advance` starts at zero and vertical metrics
-//!   (vmtx/vhea) are not read; vertical features are not enabled by default.
-//! * Base advances come from `hmtx`; HVAR variation deltas on advance widths
-//!   are not applied (variation coordinates affect layout tables only).
+//! * Horizontal shaping by default (`y_advance` zero, base advances from
+//!   `hmtx`). `ShapeOptions::vertical` shapes top to bottom: advances come from
+//!   `vmtx` (negative `y_advance`), `x_advance` starts at zero and the caller
+//!   enables the vertical features (`vert`, `vkrn`, `vpal`); the text layer
+//!   [`text`] does this for you.
+//! * Text-level shaping (UTF-8 clusters, bidi/script runs, ranged features,
+//!   `locl` languages, presentation-ligature fallback) lives in [`text`] over
+//!   this glyph-run engine; it does not do complex-script shaping.
+//! * HVAR variation deltas on advance widths are not applied (variation
+//!   coordinates affect layout tables only).
 //! * Hinting Device tables (formats 1-3, ppem-based) contribute zero; there is
 //!   no ppem input. VariationIndex device tables (format 0x8000) are evaluated
 //!   against the GDEF ItemVariationStore.
@@ -53,6 +59,7 @@
 mod binary;
 mod gpos;
 mod gsub;
+mod text;
 mod varstore;
 
 use super::font::Font;
@@ -62,6 +69,10 @@ use binary::{GdefInfo, LayoutTableInfo, LookupInfo, LookupProps, Matcher};
 use varstore::VarStore;
 
 pub use binary::DEFAULT_FEATURES;
+pub use text::{
+    RangedFeature, ShapeContext, TextGlyph, feature, features_in, is_rtl, joined_at, joins_next,
+    joins_prev, shape_text, shape_text_vertical,
+};
 
 /// A user feature setting (the last setting for a tag wins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +221,10 @@ pub struct ShapeOptions {
     /// `None` shapes at the default instance.
     pub variations: Option<Vec<f32>>,
     pub limits: ShapeLimits,
+    /// Shape upright text top to bottom: advances come from `vmtx` (negative
+    /// `y_advance`), `x_advance` starts at zero, and the caller enables the
+    /// vertical features (`vert`, `vkrn`, `vpal`). Off by default (horizontal).
+    pub vertical: bool,
 }
 
 impl ShapeOptions {
@@ -239,6 +254,12 @@ impl ShapeOptions {
 
     pub fn with_limits(mut self, limits: ShapeLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Shape upright text top to bottom (vertical advances from `vmtx`).
+    pub fn with_vertical(mut self, vertical: bool) -> Self {
+        self.vertical = vertical;
         self
     }
 }
@@ -297,6 +318,9 @@ impl Font<'_> {
                 Glyph::new(id, g.cluster, gdef.glyph_class(id))
             })
             .collect();
+        let vertical = options
+            .vertical
+            .then(|| super::metrics::VerticalAdvances::new(self));
         let mut shaper = Shaper {
             glyphs,
             gdef,
@@ -304,6 +328,7 @@ impl Font<'_> {
             gsub,
             gpos,
             hmtx,
+            vertical,
             coords: coords.clone(),
             coords_nonzero,
             limits: options.limits,
@@ -428,6 +453,8 @@ struct Shaper<'a> {
     gsub: Option<&'a [u8]>,
     gpos: Option<&'a [u8]>,
     hmtx: Option<Hmtx>,
+    /// Vertical advances when shaping top to bottom (`vmtx`, else one em).
+    vertical: Option<super::metrics::VerticalAdvances>,
     coords: Vec<i32>,
     coords_nonzero: bool,
     limits: ShapeLimits,
@@ -488,7 +515,15 @@ impl<'a> Shaper<'a> {
     }
 
     fn init_advances(&mut self) {
-        if let Some(hmtx) = &self.hmtx {
+        if let Some(vertical) = &self.vertical {
+            // Vertical text advances down the line (negative y, HarfBuzz's y-up
+            // sign); HarfBuzz subtracts the origin from the offsets and the
+            // caller adds it back, so offsets stay GPOS deltas.
+            for glyph in &mut self.glyphs {
+                glyph.x_advance = 0;
+                glyph.y_advance = -(vertical.advance(u32::from(glyph.id)).round() as i32);
+            }
+        } else if let Some(hmtx) = &self.hmtx {
             for glyph in &mut self.glyphs {
                 glyph.x_advance = hmtx
                     .advance_width(u32::from(glyph.id))

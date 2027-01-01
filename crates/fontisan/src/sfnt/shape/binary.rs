@@ -704,6 +704,24 @@ pub(super) fn resolve_layout(
             lookups.extend(feature_lookups(index));
         }
     }
+    // HarfBuzz's vertical shaping enables `vert` with a global search: the
+    // feature applies even when the chosen script's LangSys does not list it.
+    if options.vertical && !seen_tags.contains(b"vert") {
+        let vert_enabled = options
+            .features
+            .iter()
+            .rev()
+            .find(|f| f.tag == *b"vert")
+            .is_none_or(|f| f.enabled);
+        if vert_enabled {
+            if let Some(index) = feature_records.iter().position(|r| r.tag == *b"vert") {
+                let tag = *b"vert";
+                seen_tags.push(tag);
+                info.features.push(tag);
+                lookups.extend(feature_lookups(index as u16));
+            }
+        }
+    }
     lookups.sort_unstable();
     lookups.dedup();
     rvrn_lookups.sort_unstable();

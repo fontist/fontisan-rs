@@ -638,3 +638,265 @@ pub fn scan_dir(root: &std::path::Path) -> std::io::Result<Vec<Row>> {
         .flat_map(|p| scan_path(p))
         .collect())
 }
+
+// ---- light table-directory scan (`file_face_names` strategy) ----------------
+
+/// Caps on what a (possibly damaged) file can make the light scan read.
+const META_MAX_FACES: usize = 256;
+const META_MAX_NAME_TABLE: u32 = 1 << 20;
+const META_MAX_SMALL_TABLE: u32 = 64 << 10;
+const META_MAX_CMAP: u32 = 4 << 20;
+/// The tables glyph outlines are drawn from.
+const OUTLINE_TABLES: [&[u8; 4]; 4] = [b"glyf", b"CFF ", b"CFF2", b"VARC"];
+
+/// What the light scan reads of one face in a font file: its names, its font
+/// menu group, its kind and PANOSE numbers. Only the table directory and the
+/// tables that name and classify the face are read (`name`, `OS/2`, `meta`,
+/// `post`; `cmap` only when the font declares no language or code page).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaFace {
+    /// Face index within the file (collection member index; 0 for a single font).
+    pub index: u32,
+    /// Typographic family (ID 16) else legacy family (ID 1), English or first.
+    pub family: String,
+    /// Typographic style (ID 17) else legacy style (ID 2), `"Regular"` when absent.
+    pub style: String,
+    pub legacy_family: Option<String>,
+    pub legacy_style: Option<String>,
+    /// Whether the legacy family (ID 1) and typographic family (ID 16) disagree
+    /// in a language they share.
+    pub legacy_family_split: bool,
+    /// WWS family and style names (IDs 21/22) when they differ from `family`/`style`.
+    pub wws: Option<(String, String)>,
+    pub family_aliases: Vec<String>,
+    pub style_aliases: Vec<String>,
+    pub full_name: Option<String>,
+    pub postscript_name: Option<String>,
+    /// Font menu group (Western / CJK) and the native CJK family name.
+    pub group: crate::sfnt::FontGroup,
+    pub native: Option<String>,
+    /// Format, class and PANOSE numbers (no outline fallback: the light scan
+    /// does not read outlines).
+    pub kind: crate::sfnt::FaceKind,
+    /// The font has an `fvar` table (variable font).
+    pub variable: bool,
+}
+
+impl MetaFace {
+    /// The row as a JSON object (the C ABI `OP_SCAN_META` row).
+    pub fn to_json(&self) -> Json {
+        let string_list = |v: &[String]| Json::Arr(v.iter().cloned().map(Json::Str).collect());
+        Json::Obj(vec![
+            ("index", Json::Int(i64::from(self.index))),
+            ("family", Json::Str(self.family.clone())),
+            ("style", Json::Str(self.style.clone())),
+            ("legacy_family", opt_str(&self.legacy_family)),
+            ("legacy_style", opt_str(&self.legacy_style)),
+            ("legacy_family_split", Json::Bool(self.legacy_family_split)),
+            (
+                "wws",
+                self.wws.as_ref().map_or(Json::Null, |(f, s)| {
+                    Json::Arr(vec![Json::Str(f.clone()), Json::Str(s.clone())])
+                }),
+            ),
+            ("family_aliases", string_list(&self.family_aliases)),
+            ("style_aliases", string_list(&self.style_aliases)),
+            ("full_name", opt_str(&self.full_name)),
+            ("postscript_name", opt_str(&self.postscript_name)),
+            ("group", Json::Str(self.group.as_str().into())),
+            ("native", opt_str(&self.native)),
+            ("format", Json::Str(self.kind.format.as_str().into())),
+            ("class", Json::Str(self.kind.class.as_str().into())),
+            (
+                "panose",
+                Json::Arr(self.kind.panose.iter().map(|b| Json::from(*b)).collect()),
+            ),
+            ("variable", Json::Bool(self.variable)),
+        ])
+    }
+}
+
+fn be16_at(b: &[u8], at: usize) -> Option<u16> {
+    b.get(at..at + 2).map(|s| u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn be32_at(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4)
+        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Bounded random-access reads over a file or byte slice.
+struct LightReader<R> {
+    inner: R,
+}
+
+impl<R: std::io::Read + std::io::Seek> LightReader<R> {
+    fn read_at(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        self.inner.seek(std::io::SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len];
+        self.inner.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
+fn read_meta_table<R: std::io::Read + std::io::Seek>(
+    reader: &mut LightReader<R>,
+    records: &[([u8; 4], u64, u32)],
+    tag: &[u8; 4],
+    max: u32,
+) -> Option<Vec<u8>> {
+    let (_, offset, len) = records.iter().find(|(t, _, _)| t == tag)?;
+    if *len > max {
+        return None;
+    }
+    reader.read_at(*offset, *len as usize)
+}
+
+fn scan_meta_face<R: std::io::Read + std::io::Seek>(
+    reader: &mut LightReader<R>,
+    index: u32,
+    start: u64,
+) -> Option<MetaFace> {
+    let dir = reader.read_at(start, 12)?;
+    if dir.len() < 12 {
+        return None;
+    }
+    let num_tables = usize::from(be16_at(&dir, 4)?);
+    let rec_bytes = reader.read_at(start.checked_add(12)?, num_tables.checked_mul(16)?)?;
+    let records: Vec<([u8; 4], u64, u32)> = rec_bytes
+        .chunks_exact(16)
+        .filter_map(|rec| {
+            let tag = [rec[0], rec[1], rec[2], rec[3]];
+            let offset = u64::from(be32_at(rec, 8)?);
+            let len = be32_at(rec, 12)?;
+            Some((tag, offset, len))
+        })
+        .collect();
+    // Faces drawn from other tables (Apple's `hvgl`, bitmaps) would draw nothing.
+    if !records.iter().any(|(t, _, _)| OUTLINE_TABLES.contains(&t)) {
+        return None;
+    }
+    let name_bytes = read_meta_table(reader, &records, b"name", META_MAX_NAME_TABLE)?;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![(*b"name", name_bytes)];
+    if let Some(d) = read_meta_table(reader, &records, b"OS/2", META_MAX_SMALL_TABLE) {
+        tables.push((*b"OS/2", d));
+    }
+    if let Some(d) = read_meta_table(reader, &records, b"meta", META_MAX_SMALL_TABLE) {
+        tables.push((*b"meta", d));
+    }
+    if let Some(d) = read_meta_table(reader, &records, b"post", META_MAX_SMALL_TABLE) {
+        tables.push((*b"post", d));
+    }
+    let mut bytes = crate::sfnt::assemble_for_scan(tables.clone())?;
+    let first_names = {
+        let font = Font::from_bytes(&bytes).ok()?;
+        font.face_names()?
+    };
+    let need_cmap = {
+        let font = Font::from_bytes(&bytes).ok()?;
+        crate::sfnt::declared_group(&font, &first_names.family).is_none()
+    };
+    if need_cmap {
+        if let Some(cmap) = read_meta_table(reader, &records, b"cmap", META_MAX_CMAP) {
+            tables.push((*b"cmap", cmap));
+            bytes = crate::sfnt::assemble_for_scan(tables)?;
+        }
+    }
+    let font = Font::from_bytes(&bytes).ok()?;
+    let names = font.face_names()?;
+    let group = crate::sfnt::group::classify(&font, &names.family);
+    let os2 = font.os2().ok().flatten();
+    let panose = os2.as_ref().map_or([0u8; 10], |t| t.panose);
+    let ibm = os2
+        .as_ref()
+        .map_or(0, |t| ((t.s_family_class as u16) >> 8) as u8);
+    let fixed = font
+        .post()
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.is_fixed_pitch != 0);
+    let has = |t: &[u8; 4]| records.iter().any(|(tag, _, _)| tag == t);
+    let format = crate::sfnt::kind::format_from_tags(has);
+    let kind = crate::sfnt::FaceKind {
+        format,
+        class: crate::sfnt::kind::classify(&panose, ibm, fixed, &names.family),
+        panose,
+    };
+    let variable = records.iter().any(|(t, _, _)| t == b"fvar");
+    Some(MetaFace {
+        index,
+        family: names.family,
+        style: names.style,
+        legacy_family: names.legacy_family,
+        legacy_style: names.legacy_style,
+        legacy_family_split: names.legacy_family_split,
+        wws: names.wws,
+        family_aliases: names.family_aliases,
+        style_aliases: names.style_aliases,
+        full_name: names.full_name,
+        postscript_name: names.postscript_name,
+        group: group.group,
+        native: group.native,
+        kind,
+        variable,
+    })
+}
+
+fn scan_meta_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut LightReader<R>,
+) -> Vec<MetaFace> {
+    let Some(head) = reader.read_at(0, 12) else {
+        return Vec::new();
+    };
+    // A collection lists where each face's table directory starts.
+    let starts: Vec<u64> = if head.starts_with(b"ttcf") {
+        let n = be32_at(&head, 8).unwrap_or(0).min(META_MAX_FACES as u32) as usize;
+        let Some(slice) = 4usize
+            .checked_mul(n)
+            .and_then(|len| reader.read_at(12, len))
+        else {
+            return Vec::new();
+        };
+        slice
+            .chunks_exact(4)
+            .map(|c| u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .collect()
+    } else {
+        vec![0]
+    };
+    starts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, start)| scan_meta_face(reader, i as u32, start))
+        .collect()
+}
+
+/// Light table-directory scan of a font file (the DesignCraft `file_face_names`
+/// strategy): the names, font menu group and kind of every face, reading only
+/// the table directories and `name`, `OS/2`, `meta`, `post` (and `cmap` when
+/// the font declares no language or code page). Caps: 256 faces, 1 MiB `name`,
+/// 64 KiB small tables, 4 MiB `cmap`. Faces without an outline table are left
+/// out; an unreadable or malformed file yields no faces.
+pub fn scan_meta_path(path: &std::path::Path) -> Vec<MetaFace> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    scan_meta_file(file)
+}
+
+/// [`scan_meta_path`] over an already opened file.
+pub(crate) fn scan_meta_file(file: std::fs::File) -> Vec<MetaFace> {
+    let mut reader = LightReader { inner: file };
+    scan_meta_reader(&mut reader)
+}
+
+/// [`scan_meta_path`] over font bytes already in memory.
+pub fn scan_meta_bytes(bytes: &[u8]) -> Vec<MetaFace> {
+    let mut reader = LightReader {
+        inner: std::io::Cursor::new(bytes),
+    };
+    scan_meta_reader(&mut reader)
+}
