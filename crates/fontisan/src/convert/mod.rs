@@ -648,7 +648,7 @@ mod tests {
     #[test]
     fn a_zero_table_sfnt_to_woff_errors_instead_of_writing_an_undecodable_file() {
         let input = [0u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(convert(&input, Target::Woff, SourceType::Ttf, 0).is_err());
+        assert!(convert(&input, Target::Woff, SourceType::Ttc, 0).is_err());
     }
 
     #[test]
