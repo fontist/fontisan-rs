@@ -7,25 +7,75 @@
 //! [`Font::shape_text_vertical`] shapes upright text top to bottom: `vert` on
 //! by default, advances from `vmtx`.
 //!
+//! # Complex-script shaping
+//!
+//! Runs of joining scripts (Arabic, Syriac, N'Ko, Mandaic, Mongolian, Adlam
+//! and the other scripts in `arabic::is_joining_script`) and of the Indic
+//! scripts (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu,
+//! Kannada, Malayalam, Sinhala) shape through the planned masked engine path:
+//!
+//! * **Arabic joining**: the Unicode Joining_Type state machine assigns each
+//!   letter its OpenType joining form (`isol`, `init`, `medi`, `fina`, and
+//!   the Syriac `fin2`/`fin3`/`med2`) as a per-glyph feature mask; the font's
+//!   `rlig`/`ccmp`/`locl`/`rclt` lookups then form ligatures such as lam-alef.
+//!   Joining reads `ShapeContext::before`/`after` (up to five characters on
+//!   each side) so runs cut out of a word keep the right forms, and
+//!   `safe_tatweel_before` comes from the joining machine. `unjoined` turns
+//!   the joining forms, `rlig` and `calt` off.
+//! * **Mark reordering**: combining marks are stably sorted by the standard
+//!   modified combining class (Unicode canonical classes with the Hebrew,
+//!   Arabic Shadda, Telugu, Thai, Lao and Tibetan permutations), with the
+//!   Arabic TR53 modifier-mark and Hebrew meteg reordering rules. Marks share
+//!   their base character's cluster by default (monotone graphemes);
+//!   `ShapeContext::split_marks` gives every character a cluster of its own
+//!   (`MonotoneCharacters`).
+//! * **Indic reordering**: characters get their Indic syllabic and positional
+//!   categories from UCD; a syllable machine splits the run; initial
+//!   reordering finds the base consonant (asking the `rphf`/`pref`/`blwf`/
+//!   `pstf`/`vatu` lookups whether they would substitute), moves matras and
+//!   forms the reph; the basic features (`nukt`, `akhn`, `rphf`, `rkrf`,
+//!   `pref`, `blwf`, `abvf`, `half`, `pstf`, `vatu`, `cjct`) apply masked in
+//!   order; final reordering moves pre-base matras and reph and sets `init`
+//!   for a word-initial left matra; then `init`, `pres`, `abvs`, `blws`,
+//!   `psts`, `haln` and the common features apply (`liga` is off).
+//! * **AAT `morx`/`mort`/`kern`**: fonts with a `morx` (or `mort`) table and
+//!   no OpenType GSUB/GPOS (GeezaPro and the other AAT-only macOS fonts) shape
+//!   through `morx`/`mort`: rearrangement, contextual, ligature,
+//!   non-contextual and insertion subtables (extended state tables for
+//!   `morx`, legacy state tables for `mort`), chain feature flags,
+//!   direction/reversal coverage and deleted-glyph cluster merging; Apple
+//!   `kern` version 1 format-1 state machines (horizontal and cross-stream)
+//!   then kern the run.
+//!
 //! # Engine limits (documented, not silently approximated)
 //!
-//! * Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering,
-//!   mark reordering, normalization) is not performed: this is the HarfBuzz-free
-//!   text layer over our own GSUB/GPOS engine. `ShapeContext::before`/`after`
-//!   are accepted for API parity but do not join letters across runs.
-//!   Combining marks share their base character's cluster by default
-//!   (HarfBuzz's monotone graphemes); `ShapeContext::split_marks` gives every
-//!   character a cluster of its own (`MonotoneCharacters`).
-//!   `safe_tatweel_before` is true on the first glyph of a cluster where the
-//!   letters on either side join (the same test as [`joined_at`]).
+//! * Unicode normalization (canonical decomposition and recomposition) is not
+//!   performed: fonts are expected to cover their precomposed characters.
+//!   Canonical combining-class reordering is performed.
+//! * Khmer, Myanmar and USE (Universal Shaping Engine) reordering are not
+//!   implemented; their scripts use the simple path.
+//! * Complex-script shaping is horizontal: vertical shaping (`shape_text_vertical`)
+//!   uses the simple path (no Arabic joining / Indic reordering / AAT).
+//! * AAT fonts that also carry OpenType GSUB/GPOS use the OpenType shapers
+//!   (not `morx`), a deliberate divergence from HarfBuzz's morx-first rule so
+//!   our own OpenType complex shapers drive dual-layout fonts. `mort` chains
+//!   are supported (legacy state tables); AAT user feature mapping
+//!   (`feat`/`ltag`, e.g. `-liga` on an AAT font) is not applied (the chain's
+//!   default flags stand). AAT `kern` applies format 1 state machines only
+//!   (GeezaPro's format); simple format 0/2/3 subtables and `kerx` are not
+//!   applied.
+//! * Arabic fallback shaping (fonts without joining-form lookups get no
+//!   presentation-form substitutions), the Arabic `stch` stretching
+//!   post-processing and Unicode mirroring are not performed.
 //! * Arabic contextual alternates are kept as given, except `calt` turned off
-//!   over a letter with a kasra and a small meem (as InDesign does); the
-//!   `unjoined` switch turns the joining forms and `rlig`/`calt` off for
-//!   joining scripts.
+//!   over a letter with a kasra and a small meem (as InDesign does);
+//!   `unjoined` turns the joining forms and `rlig`/`calt` off for joining
+//!   scripts.
 //! * Ranged features are applied by splitting a run into segments where the
 //!   active feature set is uniform; a lookup never crosses a segment boundary,
 //!   so kerning/ligatures can be lost where a range ends in the middle of a
-//!   word. Without ranged features a run is shaped in one piece.
+//!   word. Joining still reads the segments around the cut through
+//!   `before`/`after`. Without ranged features a run is shaped in one piece.
 //! * A feature turned off for only some letters of a segment disables it for
 //!   the whole segment (a feature needed on every letter, like `liga`, behaves
 //!   as HarfBuzz); a feature turned on for only some letters is disabled for
@@ -45,6 +95,8 @@ use super::super::cmap::BestCmap;
 use super::super::font::Font;
 use super::super::hmtx::HmtxAdvance;
 use super::super::layout::Tag;
+use super::complex;
+use super::normalize;
 use super::{FeatureSetting, ShapeError, ShapeGlyphInput, ShapeLimits, ShapeOptions};
 
 /// One positioned glyph of shaped text, in font units (y up).
@@ -62,8 +114,9 @@ pub struct TextGlyph {
     pub y_advance: i32,
     pub x_offset: i32,
     pub y_offset: i32,
-    /// A tatweel can be inserted before this glyph: the first glyph of a
-    /// cluster whose surrounding letters join ([`joined_at`]). Always false
+    /// A tatweel can be inserted before this glyph (the Arabic joining state
+    /// machine's decision, carried through substitutions; for AAT fonts the
+    /// letters on either side of the cluster, [`joined_at`]). Always false
     /// for vertical shaping.
     pub safe_tatweel_before: bool,
     /// Direction used for shaping (right-to-left runs).
@@ -237,7 +290,7 @@ pub struct ShapeContext<'a> {
 
 /// The OpenType script tag for a Unicode script: the lowercase ISO 15924 short
 /// name, with HarfBuzz's special cases (Hiragana -> `kana`, Lao -> `lao `, ...).
-fn script_tag(script: Script) -> Tag {
+pub(super) fn script_tag(script: Script) -> Tag {
     match script {
         Script::Hiragana => *b"kana",
         Script::Lao => *b"lao ",
@@ -266,7 +319,7 @@ fn script_tag(script: Script) -> Tag {
 
 /// The OpenType language system tag for a BCP 47 language tag (a common
 /// subset: the major languages fonts localize for). `None` for an unknown tag.
-fn language_system_tag(language: &str) -> Option<Tag> {
+pub(super) fn language_system_tag(language: &str) -> Option<Tag> {
     let mut parts = language.trim().split(['-', '_']);
     let primary = parts.next()?.to_ascii_lowercase();
     match primary.as_str() {
@@ -508,7 +561,11 @@ fn kasra_meem_clusters(text: &str) -> Vec<Range<usize>> {
 /// segment is split at range boundaries, so normally every byte agrees; when a
 /// feature is off for any byte the segment takes it as off (a ligature needs
 /// the feature on every letter).
-fn settings_for(features: &[RangedFeature], start: usize, end: usize) -> Vec<FeatureSetting> {
+pub(super) fn settings_for(
+    features: &[RangedFeature],
+    start: usize,
+    end: usize,
+) -> Vec<FeatureSetting> {
     let mut tags: Vec<Tag> = Vec::new();
     for f in features {
         if !tags.contains(&f.tag) {
@@ -810,30 +867,40 @@ impl<'f, 'b> TextShaper<'f, 'b> {
             .map(i32::from)
     }
 
+    /// Glyph inputs of `text`: characters mapped through `map`, grapheme
+    /// clusters formed (marks take their base's cluster unless `split_marks`),
+    /// combining marks reordered by modified combining class, then mapped to
+    /// glyph ids through the font's best cmap.
     fn inputs(
         &self,
         text: &str,
         map: &dyn Fn(char) -> char,
         split_marks: bool,
+        script: Script,
     ) -> Vec<ShapeGlyphInput> {
-        let mut base = 0usize;
-        text.char_indices()
-            .map(|(i, c)| {
-                // Monotone graphemes (the default) give a combining mark the
-                // cluster of the base character it attaches to; `split_marks`
-                // (HarfBuzz `MonotoneCharacters`) gives every character its own.
-                let cluster = if split_marks {
-                    i
-                } else if i > 0 && unicode_bidi::bidi_class(c) == BidiClass::NSM {
-                    base
-                } else {
-                    base = i;
-                    i
-                };
-                ShapeGlyphInput {
+        // ASCII has no marks and needs no reordering: keep the direct path
+        // (and its speed) for Latin text.
+        if text.is_ascii() {
+            return text
+                .char_indices()
+                .map(|(i, c)| ShapeGlyphInput {
                     glyph_id: u32::from(self.glyph(map(c)).unwrap_or(0)),
-                    cluster: cluster as u32,
-                }
+                    cluster: i as u32,
+                })
+                .collect();
+        }
+        let mut items = normalize::text_items(text, map);
+        normalize::form_clusters(&mut items, split_marks);
+        normalize::reorder_combining_marks(&mut items, script);
+        items
+            .iter()
+            .map(|it| ShapeGlyphInput {
+                glyph_id: u32::from(
+                    char::from_u32(it.cp)
+                        .and_then(|c| self.glyph(c))
+                        .unwrap_or(0),
+                ),
+                cluster: it.cluster as u32,
             })
             .collect()
     }
@@ -849,7 +916,7 @@ impl<'f, 'b> TextShaper<'f, 'b> {
         context: ShapeContext<'_>,
         vertical: bool,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
-        let inputs = self.inputs(text, map, context.split_marks);
+        let inputs = self.inputs(text, map, context.split_marks, script);
         let mut options = self.options.clone();
         options.script = Some(script_tag(script));
         options.language = context.language.and_then(language_system_tag);
@@ -988,6 +1055,26 @@ impl<'f, 'b> TextShaper<'f, 'b> {
         context: ShapeContext<'_>,
     ) -> Result<Vec<TextGlyph>, ShapeError> {
         let sf = script_features(features, script, text, context.unjoined);
+        // Complex scripts (Arabic joining, Indic reordering, AAT morx/mort)
+        // shape
+        // through the planned masked engine path.
+        let glyph_of =
+            |cp: u32| -> u16 { char::from_u32(cp).and_then(|c| self.glyph(c)).unwrap_or(0) };
+        let run = complex::ComplexRun {
+            font: self.font,
+            cmap: &glyph_of,
+            text,
+            features: &sf,
+            map,
+            rtl,
+            script,
+            context,
+            options: self.options.clone(),
+            vertical: false,
+        };
+        if let Some(glyphs) = complex::shape_run(&run)? {
+            return Ok(glyphs);
+        }
         let mut glyphs = self.shape_ranged(text, &sf, map, rtl, script, context)?;
         if !rtl {
             self.presentation_ligatures(text, &sf, map, script, context.language, &mut glyphs);
@@ -1031,20 +1118,7 @@ impl<'f, 'b> TextShaper<'f, 'b> {
             for g in &mut glyphs {
                 g.cluster += range.start;
             }
-            let start = out.len();
             out.extend(glyphs);
-            // A tatweel can be inserted before a glyph where the letters on
-            // either side of its cluster join (the first glyph of each cluster
-            // only: a mark sharing its base's cluster is not a joining
-            // position). Only Arabic runs have joining letters.
-            if script == Script::Arabic {
-                let mut previous_cluster = None;
-                for g in &mut out[start..] {
-                    let first_of_cluster = previous_cluster != Some(g.cluster);
-                    g.safe_tatweel_before = first_of_cluster && joined_at(text, g.cluster);
-                    previous_cluster = Some(g.cluster);
-                }
-            }
         }
         Ok(out)
     }

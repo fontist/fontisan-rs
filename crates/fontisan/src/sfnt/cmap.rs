@@ -367,8 +367,108 @@ enum BestKind<'a> {
     /// A well-formed, sorted, disjoint format 12 subtable: `count` 12-byte
     /// groups starting at byte 16.
     Format12 { sub: &'a [u8], count: usize },
+    /// A format 4 subtable the fast path rejected (unsorted, overlapping or
+    /// malformed): looked up per code with Ruby's last-nonzero-wins rule
+    /// instead of decoding the whole table for each glyph.
+    Format4Raw { sub: &'a [u8], length: usize },
+    /// A format 12 subtable the fast path rejected: same per-code lookup.
+    Format12Raw { sub: &'a [u8], length: usize },
     /// Any other selected subtable: the decoded mapping, binary searched.
     Decoded(Vec<(u32, u32)>),
+}
+
+fn format4_raw_kind(sub: &[u8]) -> BestKind<'_> {
+    let Some(length) = be16(sub, 2).map(usize::from) else {
+        return BestKind::Decoded(Vec::new());
+    };
+    if sub.len() < 14 || length > sub.len() {
+        return BestKind::Decoded(Vec::new());
+    }
+    BestKind::Format4Raw { sub, length }
+}
+
+fn format12_raw_kind(sub: &[u8]) -> BestKind<'_> {
+    let Some(length) = be32(sub, 4).map(|v| v as usize) else {
+        return BestKind::Decoded(Vec::new());
+    };
+    if sub.len() < 16 || length > sub.len() {
+        return BestKind::Decoded(Vec::new());
+    }
+    BestKind::Format12Raw { sub, length }
+}
+
+/// Ruby's format 4 mapping of one code: the last segment (in table order)
+/// that yields a non-zero glyph wins; a zero result does not overwrite an
+/// earlier mapping.
+fn format4_raw_glyph(sub: &[u8], length: usize, cp: u32) -> u32 {
+    let Some(seg_count) = be16(sub, 6).map(|v| usize::from(v) / 2) else {
+        return 0;
+    };
+    let fits = |start: usize| length.saturating_sub(start) / 2;
+    let starts_at = 14 + seg_count * 2 + 2;
+    let deltas_at = 14 + seg_count * 4 + 2;
+    let range_pos = 14 + seg_count * 6 + 2;
+    let usable = seg_count
+        .min(fits(14))
+        .min(fits(starts_at))
+        .min(fits(deltas_at))
+        .min(fits(range_pos));
+    let cc = cp as u16;
+    for i in (0..usable).rev() {
+        let (Some(start), Some(end), Some(delta), Some(range)) = (
+            be16(sub, starts_at + i * 2),
+            be16(sub, 14 + i * 2),
+            be16(sub, deltas_at + i * 2),
+            be16(sub, range_pos + i * 2),
+        ) else {
+            continue;
+        };
+        if start == 0xFFFF || start > end || cp < u32::from(start) || cp > u32::from(end) {
+            continue;
+        }
+        let glyph = if range == 0 {
+            cc.wrapping_add(delta)
+        } else {
+            let at = range_pos + i * 2 + usize::from(range) + usize::from(cc - start) * 2;
+            if at + 2 > length {
+                continue;
+            }
+            match be16(sub, at) {
+                Some(0) | None => 0,
+                Some(g) => g.wrapping_add(delta),
+            }
+        };
+        if glyph != 0 {
+            return u32::from(glyph);
+        }
+    }
+    0
+}
+
+/// Ruby's format 12 mapping of one code: the last group (in table order)
+/// that yields a non-zero glyph wins; glyph id 0 never claims its code.
+fn format12_raw_glyph(sub: &[u8], length: usize, cp: u32) -> u32 {
+    let Some(count) = be32(sub, 12).map(|v| v as usize) else {
+        return 0;
+    };
+    let actual = count.min(length.saturating_sub(16) / 12);
+    for i in (0..actual).rev() {
+        let off = 16 + i * 12;
+        let (Some(start), Some(end), Some(gid)) =
+            (be32(sub, off), be32(sub, off + 4), be32(sub, off + 8))
+        else {
+            continue;
+        };
+        let end = end.min(MAX_CODEPOINT);
+        if cp < start || cp > end {
+            continue;
+        }
+        let glyph = (u64::from(gid) + u64::from(cp - start)).min(u64::from(u32::MAX)) as u32;
+        if glyph != 0 {
+            return glyph;
+        }
+    }
+    0
 }
 
 /// A borrowed lookup over the best Unicode cmap subtable of `cmap` table bytes
@@ -388,10 +488,8 @@ impl<'a> BestCmap<'a> {
             return Self { kind: None };
         };
         let kind = match format {
-            12 => {
-                parse_format12_lookup(sub).unwrap_or_else(|| BestKind::Decoded(decode_best(data)))
-            }
-            4 => parse_format4_lookup(sub).unwrap_or_else(|| BestKind::Decoded(decode_best(data))),
+            12 => parse_format12_lookup(sub).unwrap_or_else(|| format12_raw_kind(sub)),
+            4 => parse_format4_lookup(sub).unwrap_or_else(|| format4_raw_kind(sub)),
             _ => BestKind::Decoded(Vec::new()),
         };
         Self { kind: Some(kind) }
@@ -481,6 +579,8 @@ impl<'a> BestCmap<'a> {
                 };
                 u32::from(glyph)
             }
+            Some(BestKind::Format4Raw { sub, length }) => format4_raw_glyph(sub, *length, cp),
+            Some(BestKind::Format12Raw { sub, length }) => format12_raw_glyph(sub, *length, cp),
             Some(BestKind::Decoded(m)) => m
                 .binary_search_by_key(&cp, |&(c, _)| c)
                 .ok()

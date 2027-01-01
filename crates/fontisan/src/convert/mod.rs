@@ -494,7 +494,15 @@ pub fn convert_with_options(
                 t1_from_sfnt::otf_to_type1(&tables)
             }
         }
-        Target::Woff => Ok(woff1::encode(&tables)),
+        Target::Woff => {
+            // A WOFF file must have at least one table (its decoder rejects an
+            // empty directory); reject a source without tables instead of
+            // emitting an undecodable file.
+            if tables.is_empty() {
+                return Err(ConvertError::transform("Font has no tables"));
+            }
+            Ok(woff1::encode(&tables))
+        }
         Target::Ttf | Target::Otf => {
             let want_glyf = target == Target::Ttf;
             if want_glyf && !has_glyf && !has(&tables, b"CFF ") && !has(&tables, b"CFF2") {
@@ -635,6 +643,12 @@ mod tests {
         let font = sfnt(core(), &[b"fvar", b"CFF "]);
         let out = convert(&font, Target::Woff, SourceType::Ttc, 0).expect("converts");
         assert!(out.starts_with(b"wOFF"));
+    }
+
+    #[test]
+    fn a_zero_table_sfnt_to_woff_errors_instead_of_writing_an_undecodable_file() {
+        let input = [0u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(convert(&input, Target::Woff, SourceType::Ttc, 0).is_err());
     }
 
     #[test]

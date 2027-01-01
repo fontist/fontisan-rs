@@ -26,18 +26,24 @@
 //! # Scope and limitations
 //!
 //! * The input is a glyph run, not text: Unicode normalization, bidi
-//!   reordering, script itemization, default-ignorable handling and complex
-//!   script reordering (Indic/Khmer/Myanmar/USE, Arabic mark reordering) are
-//!   the caller's responsibility and are not performed here. Glyph order in
-//!   the output matches the input order.
+//!   reordering, script itemization and default-ignorable handling are the
+//!   caller's responsibility and are not performed here. Glyph order in the
+//!   output matches the input order, except where contextual reordering is
+//!   driven by the text layer between stages (Indic).
+//! * Per-glyph feature masks and ordered lookup stages are available to the
+//!   text layer's complex shapers (`plan`, `arabic`, `indic`, `aat`): a
+//!   lookup only applies to glyphs whose mask carries its feature bit, and
+//!   matching respects syllable boundaries for per-syllable GSUB lookups.
 //! * Horizontal shaping by default (`y_advance` zero, base advances from
 //!   `hmtx`). `ShapeOptions::vertical` shapes top to bottom: advances come from
 //!   `vmtx` (negative `y_advance`), `x_advance` starts at zero and the caller
 //!   enables the vertical features (`vert`, `vkrn`, `vpal`); the text layer
 //!   [`text`] does this for you.
 //! * Text-level shaping (UTF-8 clusters, bidi/script runs, ranged features,
-//!   `locl` languages, presentation-ligature fallback) lives in [`text`] over
-//!   this glyph-run engine; it does not do complex-script shaping.
+//!   `locl` languages, presentation-ligature fallback, complex-script
+//!   shaping — Arabic joining, mark reordering, Indic reordering, AAT
+//!   `morx`/`kern`) lives in [`text`] over this glyph-run engine and the
+//!   complex-script modules; see [`text`] for the documented limits.
 //! * Hinting Device tables (formats 1-3, ppem-based) contribute zero; there is
 //!   no ppem input. VariationIndex device tables (format 0x8000) are evaluated
 //!   against the GDEF ItemVariationStore.
@@ -57,10 +63,17 @@
 //! length through [`ShapeLimits::for_input`] (a base budget plus a per-input
 //! allowance), so long runs shape without a fixed operation-budget failure.
 
+mod aat;
+mod arabic;
 mod binary;
+mod complex;
 mod gpos;
 mod gsub;
+mod indic;
+mod normalize;
+mod plan;
 mod text;
+mod unicode_data;
 mod varstore;
 
 use std::ops::Range;
@@ -367,104 +380,109 @@ impl Font<'_> {
         inputs: &[ShapeGlyphInput],
         options: &ShapeOptions,
     ) -> Result<ShapeResult, ShapeError> {
-        for g in inputs {
-            if g.glyph_id > 0xFFFF {
-                return Err(ShapeError::InvalidGlyph(g.glyph_id));
-            }
-        }
-        let gdef_bytes = self.table_data("GDEF");
-        let gdef = GdefInfo::parse(gdef_bytes);
-        let var_store = gdef.var_store(gdef_bytes);
-        let gsub = self.table_data("GSUB").filter(|d| !d.is_empty());
-        let gpos = self.table_data("GPOS").filter(|d| !d.is_empty());
-        let coords: Vec<i32> = options
-            .variations
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|&c| (c.clamp(-1.0, 1.0) * 16384.0).round() as i32)
-            .collect();
-        let coords_nonzero = options
-            .variations
-            .as_deref()
-            .is_some_and(|cs| cs.iter().any(|&c| c != 0.0));
-        let hmtx = HmtxAdvance::for_font(self);
-        let (hvar, vvar) = if coords_nonzero {
-            (
-                self.table_data("HVAR").and_then(MetricVariations::parse),
-                self.table_data("VVAR").and_then(MetricVariations::parse),
-            )
-        } else {
-            (None, None)
-        };
-        let limits = if options.limits == ShapeLimits::default() {
-            ShapeLimits::for_input(inputs.len())
-        } else {
-            options.limits
-        };
-        let glyphs: Vec<Glyph> = inputs
-            .iter()
-            .map(|g| {
-                let id = g.glyph_id as u16;
-                Glyph::new(id, g.cluster, gdef.glyph_class(id))
-            })
-            .collect();
-        let vertical = options
-            .vertical
-            .then(|| super::metrics::VerticalAdvances::new(self));
-        let mut shaper = Shaper {
-            glyphs,
-            gdef,
-            var_store,
-            gsub,
-            gpos,
-            hmtx,
-            vertical,
-            hvar,
-            vvar,
-            coords: coords.clone(),
-            coords_nonzero,
-            limits,
-            ops: 0,
-            records: 0,
-            lookups_applied: 0,
-            depth: 0,
-            next_lig_id: 1,
-            class_defs: Vec::new(),
-            coverage_cache: [CoverageCacheEntry::default(); COVERAGE_CACHE_SIZE],
-        };
-        if shaper.glyphs.len() > shaper.limits.max_glyphs {
-            return Err(ShapeError::LimitExceeded(ShapeLimit::Glyphs));
-        }
-        let gsub_info = binary::resolve_layout(gsub, options, &coords, TableKind::Gsub);
+        let mut shaper = build_shaper(self, inputs, options)?;
+        let coords = shaper.coords.clone();
+        let gsub_info = binary::resolve_layout(shaper.gsub, options, &coords, TableKind::Gsub);
         for &lookup in &gsub_info.lookups {
             shaper.apply_lookup_pass(TableKind::Gsub, lookup)?;
         }
         shaper.check_glyph_limit()?;
         shaper.init_advances();
-        let gpos_info = binary::resolve_layout(gpos, options, &coords, TableKind::Gpos);
+        let gpos_info = binary::resolve_layout(shaper.gpos, options, &coords, TableKind::Gpos);
         for &lookup in &gpos_info.lookups {
             shaper.apply_lookup_pass(TableKind::Gpos, lookup)?;
         }
         shaper.finish()?;
-        let glyphs = shaper
-            .glyphs
-            .iter()
-            .map(|g| ShapedGlyph {
-                glyph_id: g.id,
-                cluster: g.cluster,
-                x_advance: g.x_advance,
-                y_advance: g.y_advance,
-                x_offset: g.x_offset,
-                y_offset: g.y_offset,
-            })
-            .collect();
         Ok(ShapeResult {
-            glyphs,
+            glyphs: shaper.shaped_glyphs(),
             gsub: gsub_info,
             gpos: gpos_info,
         })
     }
+}
+
+/// Build the glyph-run shaper for `inputs` (shared by the simple and the
+/// complex-script shaping paths).
+fn build_shaper<'a>(
+    font: &'a Font<'_>,
+    inputs: &[ShapeGlyphInput],
+    options: &ShapeOptions,
+) -> Result<Shaper<'a>, ShapeError> {
+    for g in inputs {
+        if g.glyph_id > 0xFFFF {
+            return Err(ShapeError::InvalidGlyph(g.glyph_id));
+        }
+    }
+    let gdef_bytes = font.table_data("GDEF");
+    let gdef = GdefInfo::parse(gdef_bytes);
+    let var_store = gdef.var_store(gdef_bytes);
+    let gsub = font.table_data("GSUB").filter(|d| !d.is_empty());
+    let gpos = font.table_data("GPOS").filter(|d| !d.is_empty());
+    let coords: Vec<i32> = options
+        .variations
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|&c| (c.clamp(-1.0, 1.0) * 16384.0).round() as i32)
+        .collect();
+    let coords_nonzero = options
+        .variations
+        .as_deref()
+        .is_some_and(|cs| cs.iter().any(|&c| c != 0.0));
+    let hmtx = HmtxAdvance::for_font(font);
+    let (hvar, vvar) = if coords_nonzero {
+        (
+            font.table_data("HVAR").and_then(MetricVariations::parse),
+            font.table_data("VVAR").and_then(MetricVariations::parse),
+        )
+    } else {
+        (None, None)
+    };
+    let limits = if options.limits == ShapeLimits::default() {
+        ShapeLimits::for_input(inputs.len())
+    } else {
+        options.limits
+    };
+    let glyphs: Vec<Glyph> = inputs
+        .iter()
+        .map(|g| {
+            let id = g.glyph_id as u16;
+            Glyph::new(id, g.cluster, gdef.glyph_class(id))
+        })
+        .collect();
+    let vertical = options
+        .vertical
+        .then(|| super::metrics::VerticalAdvances::new(font));
+    let shaper = Shaper {
+        glyphs,
+        gdef,
+        var_store,
+        gsub,
+        gpos,
+        hmtx,
+        vertical,
+        hvar,
+        vvar,
+        coords,
+        coords_nonzero,
+        limits,
+        ops: 0,
+        records: 0,
+        lookups_applied: 0,
+        depth: 0,
+        next_lig_id: 1,
+        class_defs: Vec::new(),
+        coverage_cache: [CoverageCacheEntry::default(); COVERAGE_CACHE_SIZE],
+        lookup_mask: u32::MAX,
+        per_syllable: false,
+        match_syllable: 0,
+        zero_marks: true,
+        rtl: false,
+    };
+    if shaper.glyphs.len() > shaper.limits.max_glyphs {
+        return Err(ShapeError::LimitExceeded(ShapeLimit::Glyphs));
+    }
+    Ok(shaper)
 }
 
 /// Shape a glyph run from raw font bytes (a single sfnt face).
@@ -578,6 +596,22 @@ struct Glyph {
     lig_comp: u16,
     lig_num_comps: u16,
     multiplied: bool,
+    /// A substitution produced this glyph (HarfBuzz's SUBSTITUTED).
+    substituted: bool,
+    /// A ligature produced this glyph (HarfBuzz's LIGATED).
+    ligated: bool,
+    /// Feature mask (GLOBAL_BIT / per-feature bits; all bits for the glyph-run
+    /// engine without a plan).
+    mask: u32,
+    /// Safe to insert a tatweel before this glyph (Arabic joining).
+    safe_tatweel: bool,
+    /// Syllabic cluster id (Indic: serial << 4 | syllable kind; 0 = none).
+    syllable: u8,
+    /// Indic syllabic category and position (OpenType indic shaper codes).
+    indic_cat: u8,
+    indic_pos: u8,
+    /// General category of the source character (HarfBuzz's numeric coding).
+    gc: u8,
     x_advance: i32,
     y_advance: i32,
     x_offset: i32,
@@ -598,6 +632,14 @@ impl Glyph {
             lig_comp: 0,
             lig_num_comps: 1,
             multiplied: false,
+            substituted: false,
+            ligated: false,
+            mask: u32::MAX,
+            safe_tatweel: false,
+            syllable: 0,
+            indic_cat: 0,
+            indic_pos: 0,
+            gc: 2,
             x_advance: 0,
             y_advance: 0,
             x_offset: 0,
@@ -830,6 +872,18 @@ struct Shaper<'a> {
     class_defs: Vec<((usize, u16), Option<super::gdef::ClassDef>)>,
     /// Direct-mapped coverage lookup cache (see [`COVERAGE_CACHE_SIZE`]).
     coverage_cache: [CoverageCacheEntry; COVERAGE_CACHE_SIZE],
+    /// Current lookup's feature mask (all bits for the simple path).
+    lookup_mask: u32,
+    /// Whether the current lookup's matching is limited to one syllable.
+    per_syllable: bool,
+    /// Syllable id of the glyph a lookup started on (Indic per-syllable GSUB).
+    match_syllable: u8,
+    /// Zero GDEF mark advances after positioning (HarfBuzz's
+    /// ZERO_WIDTH_MARKS_BY_GDEF_LATE; off for the Indic shaper).
+    zero_marks: bool,
+    /// The run is right-to-left (HarfBuzz's backward direction: attachment
+    /// offsets propagate the other way).
+    rtl: bool,
 }
 
 impl<'a> Shaper<'a> {
@@ -924,6 +978,41 @@ impl<'a> Shaper<'a> {
         let glyph = &mut self.glyphs[pos];
         glyph.id = id;
         glyph.class = class;
+        glyph.substituted = true;
+    }
+
+    /// The shaped glyphs without layout table info.
+    fn shaped_glyphs(&self) -> Vec<ShapedGlyph> {
+        self.glyphs
+            .iter()
+            .map(|g| ShapedGlyph {
+                glyph_id: g.id,
+                cluster: g.cluster,
+                x_advance: g.x_advance,
+                y_advance: g.y_advance,
+                x_offset: g.x_offset,
+                y_offset: g.y_offset,
+            })
+            .collect()
+    }
+
+    /// Apply one lookup with an explicit feature mask and per-syllable flag
+    /// (the planned complex-script path).
+    fn apply_lookup_masked(
+        &mut self,
+        kind: TableKind,
+        lookup_index: u16,
+        mask: u32,
+        per_syllable: bool,
+    ) -> Result<(), ShapeError> {
+        let (old_mask, old_per) = (self.lookup_mask, self.per_syllable);
+        self.lookup_mask = mask;
+        // HarfBuzz limits per-syllable matching to GSUB lookups.
+        self.per_syllable = per_syllable && matches!(kind, TableKind::Gsub);
+        let result = self.apply_lookup_pass(kind, lookup_index);
+        self.lookup_mask = old_mask;
+        self.per_syllable = old_per;
+        result
     }
 
     /// Whether the glyph at `idx` is skipped while matching under `props`.
@@ -962,6 +1051,9 @@ impl<'a> Shaper<'a> {
 
     /// Apply one top-level lookup over the whole run.
     fn apply_lookup_pass(&mut self, kind: TableKind, lookup_index: u16) -> Result<(), ShapeError> {
+        if self.lookup_mask == 0 {
+            return Ok(());
+        }
         self.lookups_applied += 1;
         if self.lookups_applied > self.limits.max_lookups {
             return Err(ShapeError::LimitExceeded(ShapeLimit::Lookups));
@@ -987,12 +1079,13 @@ impl<'a> Shaper<'a> {
             None
         };
         let skip = props.skips_glyphs();
+        let mask = self.lookup_mask;
         if self.is_reverse_lookup(kind, &lookup) {
             let mut i = self.glyphs.len();
             while i > 0 {
                 i -= 1;
                 self.spend(1)?;
-                if skip && self.is_skippable(i, props) {
+                if (skip && self.is_skippable(i, props)) || self.glyphs[i].mask & mask == 0 {
                     continue;
                 }
                 if gate
@@ -1008,7 +1101,7 @@ impl<'a> Shaper<'a> {
         let mut i = 0usize;
         while i < self.glyphs.len() {
             self.spend(1)?;
-            if skip && self.is_skippable(i, props) {
+            if (skip && self.is_skippable(i, props)) || self.glyphs[i].mask & mask == 0 {
                 i += 1;
                 continue;
             }
@@ -1058,6 +1151,7 @@ impl<'a> Shaper<'a> {
         props: LookupProps,
         pos: usize,
     ) -> Result<Option<usize>, ShapeError> {
+        self.match_syllable = self.glyphs.get(pos).map(|g| g.syllable).unwrap_or(0);
         for &(subtype, sub) in subtables {
             self.spend(1)?;
             if let Some(next) = self.apply_subtable(kind, subtype, sub, props, pos)? {
@@ -1103,9 +1197,11 @@ impl<'a> Shaper<'a> {
         };
         let props = LookupProps::new(lookup.flag, lookup.mark_filtering_set, &self.gdef);
         let subtables = resolve_lookup_subtables(kind, &lookup);
+        let saved_syllable = self.match_syllable;
         self.depth += 1;
         let result = self.try_resolved_at(kind, &subtables, props, pos);
         self.depth -= 1;
+        self.match_syllable = saved_syllable;
         Ok(result?.is_some())
     }
 
@@ -1143,11 +1239,22 @@ impl<'a> Shaper<'a> {
         Ok(None)
     }
 
+    /// Whether a glyph is a barrier to the current lookup's matching: wrong
+    /// syllable (per-syllable GSUB) or, for input glyphs, wrong feature mask.
+    fn matching_blocked(&self, idx: usize, context: bool) -> bool {
+        let glyph = &self.glyphs[idx];
+        if self.per_syllable && self.match_syllable != 0 && glyph.syllable != self.match_syllable {
+            return true;
+        }
+        !context && glyph.mask & self.lookup_mask == 0
+    }
+
     fn next_matching(
         &mut self,
         from: usize,
         props: LookupProps,
         matcher: &Matcher<'_>,
+        context: bool,
     ) -> Result<Option<usize>, ShapeError> {
         let mut i = from + 1;
         while i < self.glyphs.len() {
@@ -1155,6 +1262,9 @@ impl<'a> Shaper<'a> {
             if self.is_skippable(i, props) {
                 i += 1;
                 continue;
+            }
+            if self.matching_blocked(i, context) {
+                return Ok(None);
             }
             let id = self.glyphs[i].id;
             return Ok(if self.matcher_matches(matcher, id) {
@@ -1171,6 +1281,7 @@ impl<'a> Shaper<'a> {
         before: usize,
         props: LookupProps,
         matcher: &Matcher<'_>,
+        context: bool,
     ) -> Result<Option<usize>, ShapeError> {
         let mut i = before;
         while i > 0 {
@@ -1178,6 +1289,9 @@ impl<'a> Shaper<'a> {
             self.spend(1)?;
             if self.is_skippable(i, props) {
                 continue;
+            }
+            if self.matching_blocked(i, context) {
+                return Ok(None);
             }
             let id = self.glyphs[i].id;
             return Ok(if self.matcher_matches(matcher, id) {
@@ -1200,7 +1314,7 @@ impl<'a> Shaper<'a> {
         let mut positions = ContextPositions::start(start);
         let mut cursor = start;
         for matcher in values {
-            let Some(idx) = self.next_matching(cursor, props, matcher)? else {
+            let Some(idx) = self.next_matching(cursor, props, matcher, false)? else {
                 return Ok(None);
             };
             if positions.len() >= MAX_CONTEXT_LENGTH {
@@ -1220,7 +1334,7 @@ impl<'a> Shaper<'a> {
     ) -> Result<bool, ShapeError> {
         let mut cursor = pos;
         for matcher in values {
-            let Some(idx) = self.prev_matching(cursor, props, matcher)? else {
+            let Some(idx) = self.prev_matching(cursor, props, matcher, true)? else {
                 return Ok(false);
             };
             cursor = idx;
@@ -1236,7 +1350,7 @@ impl<'a> Shaper<'a> {
     ) -> Result<bool, ShapeError> {
         let mut cursor = last_input;
         for matcher in values {
-            let Some(idx) = self.next_matching(cursor, props, matcher)? else {
+            let Some(idx) = self.next_matching(cursor, props, matcher, true)? else {
                 return Ok(false);
             };
             cursor = idx;
@@ -1808,7 +1922,7 @@ impl<'a> Shaper<'a> {
 
     fn finish(&mut self) -> Result<(), ShapeError> {
         // HarfBuzz zeroes GDEF mark advances after GPOS (ZERO_WIDTH_MARKS_BY_GDEF_LATE).
-        if self.gdef.has_glyph_classes() {
+        if self.zero_marks && self.gdef.has_glyph_classes() {
             for glyph in &mut self.glyphs {
                 if glyph.class == 3 {
                     glyph.x_advance = 0;
@@ -1854,7 +1968,21 @@ impl<'a> Shaper<'a> {
                 let parent_x = self.glyphs[j].x_offset;
                 let mut x = sat_add(self.glyphs[i].x_offset, parent_x);
                 let mut y = self.glyphs[i].y_offset;
-                if j < i {
+                if self.rtl && self.vertical.is_none() {
+                    // Backward direction: the pen moves the other way
+                    // (HarfBuzz's propagate_attachment_offsets).
+                    if j < i {
+                        for glyph in &self.glyphs[j + 1..i + 1] {
+                            x = sat_add(x, glyph.x_advance);
+                            y = sat_add(y, glyph.y_advance);
+                        }
+                    } else {
+                        for glyph in &self.glyphs[i + 1..j + 1] {
+                            x = sat_sub(x, glyph.x_advance);
+                            y = sat_sub(y, glyph.y_advance);
+                        }
+                    }
+                } else if j < i {
                     for glyph in &self.glyphs[j..i] {
                         x = sat_sub(x, glyph.x_advance);
                         y = sat_sub(y, glyph.y_advance);
@@ -1952,5 +2080,7 @@ enum Which {
     Lookahead,
 }
 
+#[cfg(test)]
+mod complex_tests;
 #[cfg(test)]
 mod tests;

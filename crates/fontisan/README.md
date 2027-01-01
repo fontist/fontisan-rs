@@ -108,9 +108,16 @@ its MIT notice in `NOTICE`; details in `docs/face_facts.md` in the repository):
   `locl` languages, presentation-ligature fallback, vertical (`vert`,
   `vmtx`/VVAR) shaping, HVAR advance deltas and FeatureVariations/GPOS
   variation data at normalized coordinates (`Font::normalize_variations`
-  maps user-space `fvar` coordinates). HarfBuzz-free; engine limits are
-  documented in `sfnt::shape::text` (no complex-script reordering/Arabic
-  joining, ranged features split runs, no AAT `morx`/`mort`).
+  maps user-space `fvar` coordinates). Complex-script shaping runs on the
+  same own engine: Arabic joining (`isol`/`init`/`medi`/`fina`, lam-alef via
+  `rlig`, joining across run context, `safe_tatweel_before`), canonical
+  combining-mark reordering (modified combining classes, Arabic TR53 / Hebrew
+  reordering), Indic syllable segmentation with initial/final reordering and
+  the Indic feature sequence, and AAT `morx` + Apple `kern` format-1 state
+  machines for AAT-only fonts (GeezaPro). HarfBuzz-free; limits (no Unicode
+  decomposition, no Khmer/Myanmar/USE, horizontal complex shaping only, no
+  `mort`/`kerx`, OpenType preferred over `morx` on dual-layout fonts) are
+  documented in `sfnt::shape::text`.
 * `sfnt::testing` (feature `testing`) — synthetic font builders for tests.
 
 C ABI additions (ABI version 3, additive op codes): `OP_FACE_FACTS` (17),

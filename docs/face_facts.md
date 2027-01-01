@@ -79,18 +79,42 @@ Over the existing glyph-run engine (`Font::shape_glyphs`):
 This is the HarfBuzz-free text layer over our own GSUB/GPOS engine; the engine
 is not replaced with harfrust. Documented limits:
 
-* Complex-script shaping (Arabic joining, Indic/Khmer/Myanmar reordering,
-  mark reordering, Unicode normalization) is not performed. `ShapeContext::before` /
-  `after` are accepted but do not join across runs. Combining marks share
-  their base character's cluster by default (HarfBuzz's monotone graphemes);
-  `ShapeContext::split_marks` gives every character a cluster of its own
-  (`MonotoneCharacters`). `safe_tatweel_before` is true on the first glyph of
-  a cluster whose surrounding letters join (`joined_at`); vertical shaping
-  leaves it false.
-* Arabic contextual alternates are kept as given, except `calt` turned off over
-  a letter with a kasra and a small low/high meem (InDesign's rule);
-  `ShapeContext::unjoined` turns the joining forms and `rlig`/`calt` off for
-  joining scripts.
+* Complex-script shaping (own engine, no harfrust/skrifa shaping):
+  * **Arabic joining**: the Unicode Joining_Type state machine assigns
+    `isol`/`init`/`medi`/`fina` (and Syriac `fin2`/`fin3`/`med2`) as
+    per-glyph feature masks over the GSUB engine; lam-alef and the other
+    `rlig` ligatures come from the font's lookups once the joining forms are
+    in place. `ShapeContext::before`/`after` join across run boundaries;
+    `safe_tatweel_before` is the joining machine's flag. `unjoined` turns the
+    joining forms, `rlig` and `calt` off.
+  * **Mark reordering**: combining marks are stably sorted by the modified
+    combining class (the Unicode canonical class with the Hebrew, Arabic
+    Shadda, Telugu, Thai, Lao and Tibetan permutations) plus the Arabic TR53
+    and Hebrew meteg reorderings. Combining marks share their base
+    character's cluster by default (monotone graphemes);
+    `ShapeContext::split_marks` gives every character a cluster of its own
+    (`MonotoneCharacters`).
+  * **Indic reordering**: Indic syllabic/positional categories from UCD, a
+    syllable machine, initial reordering (base consonant, matra and reph,
+    `rphf`/`pref`/`blwf`/`pstf`/`vatu` would-substitute checks), the basic
+    feature sequence (`nukt`, `akhn`, `rphf`, `rkrf`, `pref`, `blwf`, `abvf`,
+    `half`, `pstf`, `vatu`, `cjct`), final reordering (pre-base matras,
+    reph, pre-base-reordering Ra, `init` for a word-initial left matra) and
+    `init`/`pres`/`abvs`/`blws`/`psts`/`haln` with `liga` off.
+  * **AAT**: fonts with `morx`/`mort` and no OpenType GSUB/GPOS (GeezaPro
+    and the other AAT-only macOS fonts) shape through `morx` (rearrangement,
+    contextual, ligature, non-contextual and insertion subtables over
+    extended state tables) or `mort` (the same subtables over legacy state
+    tables), with chain feature flags, direction/reversal coverage and
+    deleted-glyph cluster merging, then Apple `kern` version 1 format-1 state
+    machines (horizontal and cross-stream).
+* Limits: Unicode normalization (decomposition/recomposition) is not
+  performed; Khmer, Myanmar and USE reordering are not implemented;
+  complex-script shaping is horizontal only (vertical shaping keeps the
+  simple path); fonts with both OpenType layout and `morx`/`mort` use
+  OpenType (unlike HarfBuzz's morx-first rule); `feat`/`ltag` feature
+  mapping, `kern` formats 0/2/3 and `kerx` are not applied; Arabic fallback
+  presentation-form shaping and Unicode mirroring are not performed.
 * Ranged features are applied by splitting a run into segments where the active
   feature set is uniform (boundaries snapped to UTF-8 character boundaries); a
   lookup never crosses a segment boundary, so kerning/ligatures can be lost
@@ -103,7 +127,6 @@ is not replaced with harfrust. Documented limits:
 * `ShapeContext::language` maps a common subset of BCP 47 tags (plus
   `zh-Hans`/`zh-Hant`, `tr`, `az`, `crh`, `gag`, `kk`, `tt`, …); unknown tags
   leave the default LangSys.
-* AAT `morx`/`mort` tables are not processed (documented gap; see "Not ported").
 
 ## C ABI (additive, ABI version 3)
 
@@ -125,7 +148,7 @@ parameters only), using the handle's fully parsed face.
 
 Bundled OFL fonts and product defaults (`DEFAULT_FAMILY`, `FALLBACK_FAMILY`),
 the process-global `FontDb`, `FaceRef`, outline caches and `BezPath` rendering
-helpers, AAT `morx`/`mort` handling (documented shaping gap), `harfrust` and its
+helpers, `harfrust` and its
 `VerticalFuncs`, document
 font loading and filesystem policy (fontist), and editorial substitution tables
 (fontist).

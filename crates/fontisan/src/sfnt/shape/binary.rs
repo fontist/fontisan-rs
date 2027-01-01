@@ -436,12 +436,16 @@ pub(super) enum Matcher<'a> {
 }
 
 /// Lookup-list bytes and offsets for the feature tables.
-struct FeatureRecord {
-    tag: Tag,
-    offset: u16,
+pub(super) struct FeatureRecord {
+    pub(super) tag: Tag,
+    pub(super) offset: u16,
 }
 
-fn feature_record(feature_list: &[u8], count: usize, index: u16) -> Option<FeatureRecord> {
+pub(super) fn feature_record(
+    feature_list: &[u8],
+    count: usize,
+    index: u16,
+) -> Option<FeatureRecord> {
     let index = usize::from(index);
     if index >= count {
         return None;
@@ -456,7 +460,7 @@ fn feature_record(feature_list: &[u8], count: usize, index: u16) -> Option<Featu
 
 /// Append a Feature table's lookup indices (`featureParamsOffset` skipped),
 /// keeping only indices inside the LookupList.
-fn append_feature_lookups(feature: &[u8], lookup_count: u16, out: &mut Vec<u16>) {
+pub(super) fn append_feature_lookups(feature: &[u8], lookup_count: u16, out: &mut Vec<u16>) {
     let Some(count) = u16_at(feature, 2).map(usize::from) else {
         return;
     };
@@ -474,7 +478,7 @@ fn append_feature_lookups(feature: &[u8], lookup_count: u16, out: &mut Vec<u16>)
 /// Resolve one feature index through FeatureVariations: the first matching
 /// variation record selects its FeatureTableSubstitution entry for
 /// `feature_index`, when present. Returns the substituted Feature table.
-fn varied_feature_lookups<'a>(
+pub(super) fn varied_feature_lookups<'a>(
     layout: &LayoutTableInfo<'a>,
     feature_index: u16,
     coords: &[i32],

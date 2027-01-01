@@ -145,11 +145,8 @@ fn cff_private_hints(private: Option<&CffPrivateDict>) -> bool {
         0x0C0B, // blue_fuzz
     ] {
         match private.get(op) {
-            Some(CffValue::Array(values)) => {
-                if !values.is_empty() {
-                    return true;
-                }
-            }
+            Some(CffValue::Array(values)) if !values.is_empty() => return true,
+            Some(CffValue::Array(_)) => {}
             Some(CffValue::Scalar(_)) => return true,
             None => {}
         }
