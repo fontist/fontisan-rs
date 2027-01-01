@@ -563,8 +563,7 @@ fn wide_fixture_reads_audits_converts_and_instances_beyond_65535_glyphs() {
 /// Copies a successful C ABI result payload out of the FFI block and frees it.
 #[cfg(feature = "ffi")]
 fn ffi_payload(status: i32, out: *mut fontisan::ffi::FontisanResult) -> Vec<u8> {
-    assert!(!out.is_null(), "a non-null out must receive a result block");
-    let r = unsafe { &*out };
+    let r = unsafe { out.as_ref() }.expect("a non-null out receives a result block");
     assert_eq!(r.status, status);
     let payload = if r.payload_len == 0 {
         Vec::new()
