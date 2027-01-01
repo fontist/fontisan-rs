@@ -27,8 +27,9 @@ pub use cff::{Cff, CffDict, CffNumber, CffValue};
 pub use cmap::{Cmap, CmapAudit, CmapAuditHeader, CmapEncodingRecord, CmapGroup, CmapSubtable};
 pub use colr::{
     Affine2x3, ClipBox, ClipList, ClipRecord, ColorLine, ColorStop, Colr, ColrBaseGlyphPaintRecord,
-    ColrBaseGlyphRecord, ColrLayerRecord, CompositeMode, Extend, FOREGROUND_COLOR, Paint,
-    PaintKind, VarAffine2x3, VarColorLine, VarColorStop, f2dot14_to_f64, fixed_to_f64,
+    ColrBaseGlyphRecord, ColrIssue, ColrIssueKind, ColrLayerRecord, CompositeMode,
+    DeltaSetIndexMap, Extend, FOREGROUND_COLOR, NO_VARIATION_INDEX, Paint, PaintKind, VarAffine2x3,
+    VarColorLine, VarColorStop, f2dot14_to_f64, fixed_to_f64,
 };
 pub use cpal::{Cpal, CpalColor};
 pub use error::{Error, ErrorClass};

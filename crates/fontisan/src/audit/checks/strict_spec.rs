@@ -11,6 +11,8 @@
 //! * `checksum.table`, `checksum.head_adjustment`
 //! * `loca.non_monotonic`, `loca.out_of_bounds`, `glyf.composite_gid`,
 //!   `cmap.glyph_id`, `hmtx.metric_count`, `layout.offset`
+//! * `colr.glyph_id`, `colr.palette_index`, `colr.var_index`, `colr.paint`,
+//!   `colr.clip`, `colr.order` (COLR structure and references)
 //!
 //! Malformed tables never fail the check: parse failures become structured
 //! `strict_spec` issues (`<table>.parse`). WOFF/WOFF2 input is validated over
@@ -44,6 +46,7 @@ pub fn run(font: &Font<'_>) -> Result<Vec<Issue>, CheckError> {
     check_cmap(font, raw, maxp.as_ref(), &mut sink);
     check_hmtx(font, raw, hhea.as_ref(), maxp.as_ref(), &mut sink);
     check_layout(font, raw, &mut sink);
+    check_colr(font, maxp.as_ref(), &mut sink);
 
     Ok(sink.issues)
 }
@@ -1045,6 +1048,55 @@ fn check_hmtx(
                 data.len()
             ),
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COLR / CPAL references
+// ---------------------------------------------------------------------------
+
+/// COLR structure and references: glyph IDs below `maxp.numGlyphs`, palette
+/// indices below `CPAL.numPaletteEntries` (`0xFFFF` is the text foreground
+/// colour), paint graphs and LayerList entries that resolve, `varIndexBase`
+/// sequences that do not overflow, sorted base glyph / clip records and
+/// non-overlapping clip ranges.
+fn check_colr(font: &Font<'_>, maxp: Option<&crate::sfnt::Maxp>, sink: &mut Sink) {
+    if !font.has_table("COLR") {
+        return;
+    }
+    let colr = match font.colr() {
+        Ok(Some(colr)) => colr,
+        Ok(None) => return,
+        Err(e) => {
+            sink.error(
+                "colr.paint",
+                format!(
+                    "COLR table could not be parsed: {}: {}",
+                    e.class.ruby_name(),
+                    e.message
+                ),
+            );
+            return;
+        }
+    };
+    let num_glyphs = maxp.map_or(u32::MAX, |m| u32::from(m.num_glyphs));
+    let palette_entries = match font.cpal() {
+        Ok(Some(cpal)) => Some(usize::from(cpal.num_palette_entries)),
+        Ok(None) => None,
+        Err(e) => {
+            sink.error(
+                "colr.palette_index",
+                format!(
+                    "CPAL table could not be parsed: {}: {}",
+                    e.class.ruby_name(),
+                    e.message
+                ),
+            );
+            None
+        }
+    };
+    for issue in colr.validate_references(num_glyphs, palette_entries) {
+        sink.error(issue.kind.location(), issue.message);
     }
 }
 

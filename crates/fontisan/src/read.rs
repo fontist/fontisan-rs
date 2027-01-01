@@ -1,11 +1,13 @@
 //! `read`: the facade's `Reference.read` document for every face of a font file
 //! (table directory, names, header fields, cmap / post / outline / layout /
-//! variation digests), rendered as canonical JSON. A failure is the first
-//! error Ruby's `read` would raise ([`error_json`] renders it).
+//! variation digests, and the COLR table when present), rendered as canonical
+//! JSON. A failure is the first error Ruby's `read` would raise
+//! ([`error_json`] renders it).
 use crate::json::{Json, obj};
 use crate::sfnt::{
-    AxisValue, DigestFailure, Error, ErrorClass, Font, GlyphDigests, HvarDigest, IvsDigest,
-    LayoutTable, MapDigest, Options, Tag, Value, face_count,
+    Affine2x3, AxisValue, ClipBox, ColorLine, ColorStop, Colr, DigestFailure, Error, ErrorClass,
+    Font, GlyphDigests, HvarDigest, IvsDigest, LayoutTable, MapDigest, Options, Paint, PaintKind,
+    Tag, Value, VarAffine2x3, VarColorLine, VarColorStop, face_count,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -269,6 +271,527 @@ fn hmtx_metrics(font: &Font) -> Json {
     obj! {"count" => glyphs, "sha256" => sha_hex(&packed)}
 }
 
+fn color_stop_json(stop: &ColorStop) -> Json {
+    obj! {
+        "stop_offset_raw" => stop.stop_offset_raw,
+        "palette_index" => stop.palette_index,
+        "alpha_raw" => stop.alpha_raw,
+    }
+}
+
+fn var_color_stop_json(stop: &VarColorStop) -> Json {
+    obj! {
+        "stop_offset_raw" => stop.stop_offset_raw,
+        "palette_index" => stop.palette_index,
+        "alpha_raw" => stop.alpha_raw,
+        "var_index_base" => stop.var_index_base,
+    }
+}
+
+fn color_line_json(line: &ColorLine, budget: &mut usize) -> Option<Json> {
+    let stops = line.color_stops.len();
+    if *budget < stops {
+        return None;
+    }
+    *budget -= stops;
+    Some(obj! {
+        "extend_mode" => line.extend.raw(),
+        "stops" => line.color_stops.iter().map(color_stop_json).collect::<Vec<_>>(),
+    })
+}
+
+fn var_color_line_json(line: &VarColorLine, budget: &mut usize) -> Option<Json> {
+    let stops = line.color_stops.len();
+    if *budget < stops {
+        return None;
+    }
+    *budget -= stops;
+    Some(obj! {
+        "extend_mode" => line.extend.raw(),
+        "stops" => line.color_stops.iter().map(var_color_stop_json).collect::<Vec<_>>(),
+    })
+}
+
+fn affine_json(t: &Affine2x3) -> Json {
+    obj! {
+        "xx_raw" => t.xx_raw,
+        "yx_raw" => t.yx_raw,
+        "xy_raw" => t.xy_raw,
+        "yy_raw" => t.yy_raw,
+        "dx_raw" => t.dx_raw,
+        "dy_raw" => t.dy_raw,
+    }
+}
+
+fn var_affine_json(t: &VarAffine2x3) -> Json {
+    obj! {
+        "xx_raw" => t.xx_raw,
+        "yx_raw" => t.yx_raw,
+        "xy_raw" => t.xy_raw,
+        "yy_raw" => t.yy_raw,
+        "dx_raw" => t.dx_raw,
+        "dy_raw" => t.dy_raw,
+        "var_index_base" => t.var_index_base,
+    }
+}
+
+/// One paint-graph node with its children resolved, mirroring the Ruby
+/// `Tables::Colr::Paint*` attribute names (raw integers only). Each paint node
+/// and color stop charges the shared `budget`; `None` once it is exhausted
+/// (the whole colr section then reports the parse error class, like the Ruby
+/// tier's eager parser budget).
+fn paint_json(paint: &Paint, budget: &mut usize) -> Option<Json> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let format = paint.format;
+    let out = match &paint.kind {
+        PaintKind::ColrLayers {
+            num_layers,
+            first_layer_index,
+            layers,
+        } => obj! {
+            "format" => format,
+            "num_layers" => *num_layers,
+            "first_layer_index" => *first_layer_index,
+            "layers" => layers.iter().map(|layer| paint_json(layer, budget)).collect::<Option<Vec<_>>>()?,
+        },
+        PaintKind::Solid {
+            palette_index,
+            alpha_raw,
+        } => obj! {
+            "format" => format,
+            "palette_index" => *palette_index,
+            "alpha_raw" => *alpha_raw,
+        },
+        PaintKind::VarSolid {
+            palette_index,
+            alpha_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "palette_index" => *palette_index,
+            "alpha_raw" => *alpha_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::LinearGradient {
+            color_line,
+            x0,
+            y0,
+            x1,
+            y1,
+            x2,
+            y2,
+        } => obj! {
+            "format" => format,
+            "color_line" => color_line_json(color_line, budget)?,
+            "x0" => *x0, "y0" => *y0, "x1" => *x1, "y1" => *y1, "x2" => *x2, "y2" => *y2,
+        },
+        PaintKind::VarLinearGradient {
+            color_line,
+            x0,
+            y0,
+            x1,
+            y1,
+            x2,
+            y2,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "color_line" => var_color_line_json(color_line, budget)?,
+            "x0" => *x0, "y0" => *y0, "x1" => *x1, "y1" => *y1, "x2" => *x2, "y2" => *y2,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::RadialGradient {
+            color_line,
+            x0,
+            y0,
+            radius0,
+            x1,
+            y1,
+            radius1,
+        } => obj! {
+            "format" => format,
+            "color_line" => color_line_json(color_line, budget)?,
+            "x0" => *x0, "y0" => *y0, "radius0" => *radius0,
+            "x1" => *x1, "y1" => *y1, "radius1" => *radius1,
+        },
+        PaintKind::VarRadialGradient {
+            color_line,
+            x0,
+            y0,
+            radius0,
+            x1,
+            y1,
+            radius1,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "color_line" => var_color_line_json(color_line, budget)?,
+            "x0" => *x0, "y0" => *y0, "radius0" => *radius0,
+            "x1" => *x1, "y1" => *y1, "radius1" => *radius1,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::SweepGradient {
+            color_line,
+            center_x,
+            center_y,
+            start_angle_raw,
+            end_angle_raw,
+        } => obj! {
+            "format" => format,
+            "color_line" => color_line_json(color_line, budget)?,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "start_angle_raw" => *start_angle_raw,
+            "end_angle_raw" => *end_angle_raw,
+        },
+        PaintKind::VarSweepGradient {
+            color_line,
+            center_x,
+            center_y,
+            start_angle_raw,
+            end_angle_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "color_line" => var_color_line_json(color_line, budget)?,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "start_angle_raw" => *start_angle_raw,
+            "end_angle_raw" => *end_angle_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::Glyph { glyph_id, paint } => obj! {
+            "format" => format,
+            "glyph_id" => *glyph_id,
+            "paint" => paint_json(paint, budget)?,
+        },
+        PaintKind::ColrGlyph { glyph_id, paint } => obj! {
+            "format" => format,
+            "glyph_id" => *glyph_id,
+            "paint" => paint_json(paint, budget)?,
+        },
+        PaintKind::Transform { paint, transform } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "transform" => affine_json(transform),
+        },
+        PaintKind::VarTransform { paint, transform } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "transform" => var_affine_json(transform),
+        },
+        PaintKind::Translate { paint, dx, dy } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "dx" => *dx,
+            "dy" => *dy,
+        },
+        PaintKind::VarTranslate {
+            paint,
+            dx,
+            dy,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "dx" => *dx,
+            "dy" => *dy,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::Scale {
+            paint,
+            scale_x_raw,
+            scale_y_raw,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_x_raw" => *scale_x_raw,
+            "scale_y_raw" => *scale_y_raw,
+        },
+        PaintKind::VarScale {
+            paint,
+            scale_x_raw,
+            scale_y_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_x_raw" => *scale_x_raw,
+            "scale_y_raw" => *scale_y_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::ScaleAroundCenter {
+            paint,
+            scale_x_raw,
+            scale_y_raw,
+            center_x,
+            center_y,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_x_raw" => *scale_x_raw,
+            "scale_y_raw" => *scale_y_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+        },
+        PaintKind::VarScaleAroundCenter {
+            paint,
+            scale_x_raw,
+            scale_y_raw,
+            center_x,
+            center_y,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_x_raw" => *scale_x_raw,
+            "scale_y_raw" => *scale_y_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::ScaleUniform { paint, scale_raw } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_raw" => *scale_raw,
+        },
+        PaintKind::VarScaleUniform {
+            paint,
+            scale_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_raw" => *scale_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::ScaleUniformAroundCenter {
+            paint,
+            scale_raw,
+            center_x,
+            center_y,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_raw" => *scale_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+        },
+        PaintKind::VarScaleUniformAroundCenter {
+            paint,
+            scale_raw,
+            center_x,
+            center_y,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "scale_raw" => *scale_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::Rotate { paint, angle_raw } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "angle_raw" => *angle_raw,
+        },
+        PaintKind::VarRotate {
+            paint,
+            angle_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "angle_raw" => *angle_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::RotateAroundCenter {
+            paint,
+            angle_raw,
+            center_x,
+            center_y,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "angle_raw" => *angle_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+        },
+        PaintKind::VarRotateAroundCenter {
+            paint,
+            angle_raw,
+            center_x,
+            center_y,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "angle_raw" => *angle_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::Skew {
+            paint,
+            x_skew_angle_raw,
+            y_skew_angle_raw,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "x_skew_angle_raw" => *x_skew_angle_raw,
+            "y_skew_angle_raw" => *y_skew_angle_raw,
+        },
+        PaintKind::VarSkew {
+            paint,
+            x_skew_angle_raw,
+            y_skew_angle_raw,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "x_skew_angle_raw" => *x_skew_angle_raw,
+            "y_skew_angle_raw" => *y_skew_angle_raw,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::SkewAroundCenter {
+            paint,
+            x_skew_angle_raw,
+            y_skew_angle_raw,
+            center_x,
+            center_y,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "x_skew_angle_raw" => *x_skew_angle_raw,
+            "y_skew_angle_raw" => *y_skew_angle_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+        },
+        PaintKind::VarSkewAroundCenter {
+            paint,
+            x_skew_angle_raw,
+            y_skew_angle_raw,
+            center_x,
+            center_y,
+            var_index_base,
+        } => obj! {
+            "format" => format,
+            "paint" => paint_json(paint, budget)?,
+            "x_skew_angle_raw" => *x_skew_angle_raw,
+            "y_skew_angle_raw" => *y_skew_angle_raw,
+            "center_x" => *center_x,
+            "center_y" => *center_y,
+            "var_index_base" => *var_index_base,
+        },
+        PaintKind::Composite {
+            source,
+            composite_mode,
+            backdrop,
+        } => obj! {
+            "format" => format,
+            "source" => paint_json(source, budget)?,
+            "composite_mode" => composite_mode.raw(),
+            "backdrop" => paint_json(backdrop, budget)?,
+        },
+    };
+    Some(out)
+}
+
+fn clip_box_json(clip_box: &ClipBox) -> Json {
+    match clip_box {
+        ClipBox::Format1 {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+        } => obj! {
+            "format" => 1u8,
+            "x_min" => *x_min,
+            "y_min" => *y_min,
+            "x_max" => *x_max,
+            "y_max" => *y_max,
+        },
+        ClipBox::Format2 {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+            var_index_base,
+        } => obj! {
+            "format" => 2u8,
+            "x_min" => *x_min,
+            "y_min" => *y_min,
+            "x_max" => *x_max,
+            "y_max" => *y_max,
+            "var_index_base" => *var_index_base,
+        },
+    }
+}
+
+fn colr_json(colr: &Colr) -> Json {
+    // The Rust parser has no paint-offset cache, so one logical node per
+    // rendered node is also one parsed node; cap the total work like the Ruby
+    // parser's node budget and report the error class when exhausted.
+    const NODE_BUDGET: usize = 65_536;
+    let mut budget = NODE_BUDGET;
+    let mut paints: Vec<Json> = Vec::new();
+    for record in colr.base_glyph_paint_records() {
+        match colr.paint_for_record(record) {
+            Ok(paint) => match paint_json(&paint, &mut budget) {
+                Some(json) => paints.push(obj! {
+                    "glyph_id" => record.glyph_id,
+                    "paint" => json,
+                }),
+                None => return obj! {"error" => "Fontisan::CorruptedTableError"},
+            },
+            Err(e) => return obj! {"error" => e.class.ruby_name()},
+        }
+    }
+    let clip_list = match colr.clip_list() {
+        None => Json::Null,
+        Some(list) => obj! {
+            "format" => list.format,
+            "clips" => list.clips.iter().map(|record| obj! {
+                "start_glyph_id" => record.start_glyph_id,
+                "end_glyph_id" => record.end_glyph_id,
+                "clip_box" => record.clip_box.as_ref().map_or(Json::Null, clip_box_json),
+            }).collect::<Vec<_>>(),
+        },
+    };
+    obj! {
+        "version" => colr.version,
+        "num_color_glyphs" => colr.num_color_glyphs(),
+        "color_glyph_ids" => colr.color_glyph_ids(),
+        "base_glyph_records" => colr.base_glyph_records.iter().map(|r| obj! {
+            "glyph_id" => r.glyph_id,
+            "first_layer_index" => r.first_layer_index,
+            "num_layers" => r.num_layers,
+        }).collect::<Vec<_>>(),
+        "layer_records" => colr.layer_records.iter().map(|r| obj! {
+            "glyph_id" => r.glyph_id,
+            "palette_index" => r.palette_index,
+        }).collect::<Vec<_>>(),
+        "base_glyph_paint_records" => paints,
+        "clip_list" => clip_list,
+        "has_var_index_map" => colr.var_index_map_offset.is_some(),
+        "has_item_variation_store" => colr.item_variation_store_offset.is_some(),
+    }
+}
+
+/// The `colr` read section: `None` when the font has no COLR table or the
+/// loading mode gates it out; `{error}` when it fails to parse.
+fn colr_value(font: &Font) -> Option<Json> {
+    match gated(font.colr()) {
+        Ok(None) => None,
+        Ok(Some(colr)) => Some(colr_json(&colr)),
+        Err(e) => Some(obj! {"error" => e.class.ruby_name()}),
+    }
+}
+
 /// One face of `bytes` as the facade's read entry, or the first error `read` raises.
 pub fn read_face(bytes: &[u8], font: &Font, index: usize) -> Result<Json, Error> {
     read_face_digested(&file_digest(bytes), font, index)
@@ -351,23 +874,27 @@ fn read_face_hashed(
     if let Some(e) = o.error {
         outlines.push(("error", e.ruby_name().into()));
     }
-    Ok(obj! {
-        "format" => font.format().as_str(),
-        "file_sha256" => file_sha256,
-        "index" => index,
-        "mode" => font.mode().as_str(),
-        "lazy" => font.lazy(),
-        "tables" => tables,
-        "names" => names,
-        "header_fields" => header_fields,
-        "cmap" => cmap,
-        "post" => post,
-        "fvar" => fvar(font),
-        "variation" => variation(font),
-        "outlines" => Json::Obj(outlines),
-        "hmtx_metrics" => hmtx_metrics(font),
-        "layout" => layout,
-    })
+    let mut out: Vec<(&'static str, Json)> = vec![
+        ("format", Json::from(font.format().as_str())),
+        ("file_sha256", Json::from(file_sha256)),
+        ("index", Json::from(index)),
+        ("mode", Json::from(font.mode().as_str())),
+        ("lazy", Json::from(font.lazy())),
+        ("tables", Json::from(tables)),
+        ("names", Json::from(names)),
+        ("header_fields", header_fields),
+        ("cmap", cmap),
+        ("post", post),
+        ("fvar", fvar(font)),
+        ("variation", variation(font)),
+        ("outlines", Json::Obj(outlines)),
+        ("hmtx_metrics", hmtx_metrics(font)),
+        ("layout", layout),
+    ];
+    if let Some(colr) = colr_value(font) {
+        out.push(("colr", colr));
+    }
+    Ok(Json::Obj(out))
 }
 
 /// `Reference.read(bytes, mode:, lazy:)`: one entry per face (every collection
@@ -525,5 +1052,53 @@ mod tests {
         assert_eq!(metrics_of(&font, meta), "Null");
         let no_hmtx = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(metrics_of(&no_hmtx, Options::default()), "Null");
+    }
+
+    fn colr_section(bytes: &[u8], options: Options) -> Option<String> {
+        let faces = read(bytes, options).expect("read");
+        let Json::Obj(m) = &faces[0] else {
+            panic!("not an object")
+        };
+        m.iter()
+            .find(|(k, _)| *k == "colr")
+            .map(|(_, v)| v.render())
+    }
+
+    #[test]
+    fn read_face_includes_the_parsed_colr_section() {
+        let bytes = include_bytes!("../../../fuzz/seeds/colrv1-var-mini.ttf");
+        let colr = colr_section(bytes, Options::default()).expect("colr section");
+        assert!(colr.contains("\"version\":1"), "{colr}");
+        assert!(colr.contains("\"num_color_glyphs\":3"), "{colr}");
+        assert!(colr.contains("\"color_glyph_ids\":[1,2,3]"), "{colr}");
+        assert!(colr.contains("\"has_var_index_map\":true"), "{colr}");
+        assert!(colr.contains("\"has_item_variation_store\":true"), "{colr}");
+        // glyph 1: PaintVarSolid, glyph 2: PaintVarTransform over a
+        // PaintVarLinearGradient, glyph 3: PaintColrLayers.
+        assert!(
+            colr.contains(
+                "\"base_glyph_paint_records\":[{\"glyph_id\":1,\"paint\":{\"format\":3,\
+                 \"palette_index\":0,\"alpha_raw\":8192,\"var_index_base\":0}}"
+            ),
+            "{colr}"
+        );
+        assert!(
+            colr.contains("\"format\":13,\"paint\":{\"format\":5"),
+            "{colr}"
+        );
+        assert!(colr.contains("\"clip_list\":{\"format\":1"), "{colr}");
+        assert!(colr.contains("\"var_index_base\":40"), "{colr}");
+    }
+
+    #[test]
+    fn read_face_omits_the_colr_section_when_gated_or_absent() {
+        let bytes = include_bytes!("../../../fuzz/seeds/colrv1-var-mini.ttf");
+        let metadata = Options {
+            mode: crate::sfnt::LoadingMode::Metadata,
+            ..Options::default()
+        };
+        assert!(colr_section(bytes, metadata).is_none());
+        let no_colr = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(colr_section(&no_colr, Options::default()).is_none());
     }
 }

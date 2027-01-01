@@ -1,6 +1,7 @@
 //! Port of `Variation::Instancing::Cff2Instancer`.
 
 use super::super::bytes::*;
+use super::super::colr;
 use super::super::layout;
 use super::super::mvar::MvarApplier;
 use super::super::{AxisSpace, MISSING_CLASS, get, put, round, update_name, update_os2};
@@ -70,6 +71,7 @@ pub(crate) fn instance_tables_cff2(
     }
     update_head_hhea(&mut out, &metrics, &glyph_bounds);
     layout::resolve_layout(&mut out, &norm)?;
+    colr::resolve_colr(&mut out, &norm)?;
     update_os2(&mut out, &space, &location);
     update_name(&mut out, fvar, &space, &location)?;
     Ok(out)
