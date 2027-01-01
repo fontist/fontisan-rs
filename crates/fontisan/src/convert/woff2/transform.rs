@@ -97,6 +97,80 @@ fn uint255(out: &mut Vec<u8>, v: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// True when any simple glyph's point flags carry the 5th-edition `CUBIC`
+/// bit (0x80). The WOFF2 glyf triplet encoding has no place for that bit, so
+/// the encoder leaves such fonts' `glyf`/`loca` untransformed to preserve it.
+pub(super) fn has_cubic_points(
+    glyf: &[u8],
+    loca: &[u8],
+    num_glyphs: usize,
+    index_long: bool,
+) -> bool {
+    let offsets = parse_loca(loca, index_long);
+    if offsets.len() < num_glyphs + 1 {
+        return false;
+    }
+    for id in 0..num_glyphs {
+        let (start, end) = (offsets[id], offsets[id + 1]);
+        if start >= end || start >= glyf.len() {
+            continue;
+        }
+        let bytes = &glyf[start..end.min(glyf.len())];
+        if bytes.len() < SIMPLE_HEADER_SIZE {
+            continue;
+        }
+        let Ok(n) = i16_at(bytes, 0) else {
+            continue;
+        };
+        if n <= 0 {
+            continue;
+        }
+        let mut c = Cur {
+            b: bytes,
+            pos: SIMPLE_HEADER_SIZE,
+        };
+        let mut end_pts = Vec::with_capacity(n as usize);
+        let mut ok = true;
+        for _ in 0..n {
+            match c.u16() {
+                Ok(v) => end_pts.push(v),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let total = end_pts.last().map_or(0, |e| usize::from(*e) + 1);
+        let Ok(inst_len) = c.u16() else {
+            continue;
+        };
+        let avail = bytes.len().saturating_sub(c.pos).min(usize::from(inst_len));
+        if c.take(avail).is_err() {
+            continue;
+        }
+        let mut seen = 0usize;
+        while seen < total {
+            let Ok(f) = c.u8() else {
+                break;
+            };
+            if f & 0x80 != 0 {
+                return true;
+            }
+            seen += 1;
+            if f & 0x08 != 0 {
+                match c.u8() {
+                    Ok(rep) => seen += usize::from(rep),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    false
+}
+
 /// One point's `(flag, payload)` per the WOFF2 triplet encoding.
 fn triplet(dx: i32, dy: i32, on_curve: bool, glyph: &mut Vec<u8>, flags: &mut Vec<u8>) {
     let on_bit: i32 = if on_curve { 0 } else { 0x80 };
@@ -408,4 +482,39 @@ fn composite(s: &mut Streams, bytes: &[u8], bbox: [i16; 4], id: usize) -> Result
         s.bbox_data.extend_from_slice(&v.to_be_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_point_flag_is_detected_but_quadratic_is_not() {
+        // One simple glyph: numberOfContours=1, bbox, endPts=[0], no
+        // instructions, one flag byte, then delta bytes and pad to 18 bytes.
+        let glyph = |flag: u8| {
+            let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            g.extend_from_slice(&0u16.to_be_bytes()); // endPtsOfContours
+            g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+            g.push(flag);
+            g.extend_from_slice(&[10, 20, 0]);
+            g
+        };
+        let quad = glyph(0x01);
+        let cubic = glyph(0x81);
+        let loca_long = |len: usize| -> Vec<u8> {
+            let mut v = 0u32.to_be_bytes().to_vec();
+            v.extend_from_slice(&(len as u32).to_be_bytes());
+            v
+        };
+        let loca_short = |len: usize| -> Vec<u8> {
+            let mut v = 0u16.to_be_bytes().to_vec();
+            v.extend_from_slice(&((len / 2) as u16).to_be_bytes());
+            v
+        };
+        assert!(!has_cubic_points(&quad, &loca_long(quad.len()), 1, true));
+        assert!(has_cubic_points(&cubic, &loca_long(cubic.len()), 1, true));
+        assert!(!has_cubic_points(&quad, &loca_short(quad.len()), 1, false));
+        assert!(has_cubic_points(&cubic, &loca_short(cubic.len()), 1, false));
+    }
 }

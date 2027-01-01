@@ -252,31 +252,38 @@ fn encode_tables(
         head[28..36].copy_from_slice(&modified.to_be_bytes());
     }
 
-    // glyf/loca canonicalisation + transform.
+    // glyf/loca canonicalisation + transform. Fonts with 5th-edition cubic
+    // outlines (head.glyphDataFormat = 1 or any CUBIC point flag) stay
+    // untransformed: the WOFF2 glyf triplet encoding cannot carry the CUBIC
+    // bit, so round-tripping through the transform would drop it.
     let mut transformed_glyf: Option<Vec<u8>> = None;
     let mut loca_canon: Option<Vec<u8>> = None;
     if t.contains_key(b"glyf") && t.contains_key(b"loca") {
         let num_glyphs = usize::from(u16_at(&t[b"maxp"], 4)?);
         let source_long = u16_at(&t[b"head"], 50)? != 0;
-        let glyf_len = t[b"glyf"].len();
-        let target_long = short_loca_overflows(glyf_len, num_glyphs);
-        let canon = transform::canonicalize(
-            &t[b"glyf"],
-            &t[b"loca"],
-            num_glyphs,
-            source_long,
-            target_long,
-        )?;
-        let out = transform::transform(&canon.glyf, &canon.loca, num_glyphs, target_long)?;
-        // Always write the loca layout actually emitted; valid 0/1 values are
-        // unchanged, while an invalid source value (> 1) is repaired instead of
-        // copied through.
-        let head = t.get_mut(b"head").expect("checked above");
-        head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
-        t.insert(*b"glyf", canon.glyf);
-        t.remove(b"loca");
-        transformed_glyf = Some(out);
-        loca_canon = Some(canon.loca);
+        let cubic = u16_at(&t[b"head"], 52)? != 0
+            || transform::has_cubic_points(&t[b"glyf"], &t[b"loca"], num_glyphs, source_long);
+        if !cubic {
+            let glyf_len = t[b"glyf"].len();
+            let target_long = short_loca_overflows(glyf_len, num_glyphs);
+            let canon = transform::canonicalize(
+                &t[b"glyf"],
+                &t[b"loca"],
+                num_glyphs,
+                source_long,
+                target_long,
+            )?;
+            let out = transform::transform(&canon.glyf, &canon.loca, num_glyphs, target_long)?;
+            // Always write the loca layout actually emitted; valid 0/1 values are
+            // unchanged, while an invalid source value (> 1) is repaired instead of
+            // copied through.
+            let head = t.get_mut(b"head").expect("checked above");
+            head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
+            t.insert(*b"glyf", canon.glyf);
+            t.remove(b"loca");
+            transformed_glyf = Some(out);
+            loca_canon = Some(canon.loca);
+        }
     }
 
     // head.checkSumAdjustment over the sfnt the decoder reconstructs.
