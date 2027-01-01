@@ -1234,10 +1234,11 @@ mod tests {
         // The Ruby tier pins the same SHA-256 for this fixture: both tiers
         // emit byte-identical instanced COLR tables.
         use sha2::{Digest, Sha256};
-        let digest: String = Sha256::digest(&out)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        use std::fmt::Write as _;
+        let mut digest = String::new();
+        for b in Sha256::digest(&out) {
+            let _ = write!(digest, "{b:02x}");
+        }
         assert_eq!(
             digest,
             "e00a89553cca17fad8059328e740c6b7c5a156ac1a8f43aeca0b0bd02360d789"
