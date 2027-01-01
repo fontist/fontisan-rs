@@ -263,22 +263,28 @@ fn encode_tables(
         let source_long = u16_at(&t[b"head"], 50)? != 0;
         let cubic = u16_at(&t[b"head"], 52)? != 0
             || transform::has_cubic_points(&t[b"glyf"], &t[b"loca"], num_glyphs, source_long);
-        if !cubic {
-            let glyf_len = t[b"glyf"].len();
-            let target_long = short_loca_overflows(glyf_len, num_glyphs);
-            let canon = transform::canonicalize(
-                &t[b"glyf"],
-                &t[b"loca"],
-                num_glyphs,
-                source_long,
-                target_long,
-            )?;
+        let glyf_len = t[b"glyf"].len();
+        let target_long = short_loca_overflows(glyf_len, num_glyphs);
+        let canon = transform::canonicalize(
+            &t[b"glyf"],
+            &t[b"loca"],
+            num_glyphs,
+            source_long,
+            target_long,
+        )?;
+        // Always write the loca layout actually emitted; valid 0/1 values are
+        // unchanged, while an invalid source value (> 1) is repaired instead of
+        // copied through.
+        let head = t.get_mut(b"head").expect("checked above");
+        head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
+        if cubic {
+            // The WOFF2 glyf transform has no representation for the CUBIC
+            // flag, so a cubic font keeps canonical, untransformed glyf/loca
+            // bytes (the loca/head canonicalisation still applies).
+            t.insert(*b"glyf", canon.glyf);
+            t.insert(*b"loca", canon.loca);
+        } else {
             let out = transform::transform(&canon.glyf, &canon.loca, num_glyphs, target_long)?;
-            // Always write the loca layout actually emitted; valid 0/1 values are
-            // unchanged, while an invalid source value (> 1) is repaired instead of
-            // copied through.
-            let head = t.get_mut(b"head").expect("checked above");
-            head[50..52].copy_from_slice(&u16::from(target_long).to_be_bytes());
             t.insert(*b"glyf", canon.glyf);
             t.remove(b"loca");
             transformed_glyf = Some(out);
