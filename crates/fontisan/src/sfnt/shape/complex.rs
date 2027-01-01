@@ -19,9 +19,7 @@
 //! use it even when they also carry `morx` (see the module docs in
 //! [`super::text`]).
 
-use std::collections::HashMap;
-
-use unicode_script::{Script, UnicodeScript};
+use unicode_script::Script;
 
 use super::super::font::Font;
 use super::super::layout::Tag;
@@ -29,17 +27,16 @@ use super::arabic;
 use super::indic;
 use super::normalize;
 use super::plan::{self, LayoutPlan};
-use super::text::{
-    self, RangedFeature, ShapeContext, TextGlyph,
-};
+use super::text::{self, RangedFeature, ShapeContext, TextGlyph};
 use super::{
-    aat, build_shaper, FeatureSetting, ShapeError, ShapeGlyphInput, ShapeOptions, TableKind,
+    FeatureSetting, ShapeError, ShapeGlyphInput, ShapeOptions, TableKind, aat, build_shaper,
 };
 
 /// A complex-script run for [`shape_run`].
 pub(crate) struct ComplexRun<'a, 'f, 'b> {
     pub font: &'f Font<'b>,
-    pub cmap: &'a HashMap<u32, u16>,
+    /// Char -> glyph lookup (the text layer's best cmap).
+    pub cmap: &'a dyn Fn(u32) -> u16,
     /// The run's text (byte clusters are offsets into this string).
     pub text: &'a str,
     /// Script-adjusted user features over the run.
@@ -62,7 +59,6 @@ impl ComplexRun<'_, '_, '_> {
     fn gpos(&self) -> Option<&[u8]> {
         self.font.table_data("GPOS").filter(|d| !d.is_empty())
     }
-
 }
 
 /// Script tag candidates in HarfBuzz's order: the new-style Indic tags
@@ -104,20 +100,16 @@ fn coords_for(options: &ShapeOptions) -> Vec<i32> {
 
 /// Shape a complex-script run, or return `None` when the script is not a
 /// complex script and the default text-layer path applies.
-pub(crate) fn shape_run(run: &ComplexRun<'_, '_, '_>) -> Result<Option<Vec<TextGlyph>>, ShapeError> {
+pub(crate) fn shape_run(
+    run: &ComplexRun<'_, '_, '_>,
+) -> Result<Option<Vec<TextGlyph>>, ShapeError> {
     if run.vertical {
         return Ok(None);
     }
     let gsub = run.gsub();
     let gpos = run.gpos();
-    let has_morx = run
-        .font
-        .table_data("morx")
-        .is_some_and(|d| !d.is_empty())
-        || run
-            .font
-            .table_data("mort")
-            .is_some_and(|d| !d.is_empty());
+    let has_morx = run.font.table_data("morx").is_some_and(|d| !d.is_empty())
+        || run.font.table_data("mort").is_some_and(|d| !d.is_empty());
     if has_morx && gsub.is_none() && gpos.is_none() {
         return Ok(Some(aat::shape_run(run)?));
     }
@@ -196,18 +188,13 @@ fn shape_segmented(
 
 /// The glyph inputs of the normalized character items.
 fn glyph_inputs(
-    cmap: &HashMap<u32, u16>,
+    glyph_of: &dyn Fn(u32) -> u16,
     items: &[normalize::CharItem],
 ) -> Vec<ShapeGlyphInput> {
     items
         .iter()
         .map(|it| ShapeGlyphInput {
-            glyph_id: u32::from(
-                cmap.get(&it.cp)
-                    .copied()
-                    .filter(|&g| g != 0)
-                    .unwrap_or(0),
-            ),
+            glyph_id: u32::from(glyph_of(it.cp)),
             cluster: it.cluster as u32,
         })
         .collect()
@@ -270,9 +257,7 @@ fn shape_arabic_segment(
     let requests = arabic::feature_requests(run.rtl);
     let coords = coords_for(&run.options);
     let candidates = script_candidates(run.script);
-    let language = local
-        .language
-        .and_then(text::language_system_tag);
+    let language = local.language.and_then(text::language_system_tag);
     let plan = plan::plan_layout(
         run.gsub(),
         run.gpos(),
@@ -343,13 +328,4 @@ fn shape_indic_segment(
         run.map,
         run.rtl,
     )
-}
-
-/// Script of the first strong character in `text` for the complex-script
-/// dispatch (mirrors the text layer's script runs).
-pub(crate) fn has_complex_script(text: &str) -> bool {
-    text.chars()
-        .map(|c| c.script())
-        .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
-        .is_some_and(|s| arabic::is_joining_script(s) || indic::is_indic_script(s))
 }

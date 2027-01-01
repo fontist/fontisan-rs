@@ -18,27 +18,32 @@
 //!   glyph classes, mark attachment classes and mark glyph sets;
 //! * FeatureVariations (condition format 1) and GPOS variation data from the
 //!   GDEF ItemVariationStore (ValueRecord device tables and Anchor format 3)
-//!   at caller-supplied normalized variation coordinates;
+//!   at caller-supplied normalized variation coordinates, plus HVAR advance
+//!   width deltas (and VVAR advance height deltas for vertical shaping).
 //! * GDEF mark advance zeroing and mark / cursive attachment offset
 //!   propagation, mirroring HarfBuzz's positioning finish.
 //!
 //! # Scope and limitations
 //!
 //! * The input is a glyph run, not text: Unicode normalization, bidi
-//!   reordering, script itemization, default-ignorable handling and complex
-//!   script reordering (Indic/Khmer/Myanmar/USE, Arabic mark reordering) are
-//!   the caller's responsibility and are not performed here. Glyph order in
-//!   the output matches the input order.
+//!   reordering, script itemization and default-ignorable handling are the
+//!   caller's responsibility and are not performed here. Glyph order in the
+//!   output matches the input order, except where contextual reordering is
+//!   driven by the text layer between stages (Indic).
+//! * Per-glyph feature masks and ordered lookup stages are available to the
+//!   text layer's complex shapers (`plan`, `arabic`, `indic`, `aat`): a
+//!   lookup only applies to glyphs whose mask carries its feature bit, and
+//!   matching respects syllable boundaries for per-syllable GSUB lookups.
 //! * Horizontal shaping by default (`y_advance` zero, base advances from
 //!   `hmtx`). `ShapeOptions::vertical` shapes top to bottom: advances come from
 //!   `vmtx` (negative `y_advance`), `x_advance` starts at zero and the caller
 //!   enables the vertical features (`vert`, `vkrn`, `vpal`); the text layer
 //!   [`text`] does this for you.
 //! * Text-level shaping (UTF-8 clusters, bidi/script runs, ranged features,
-//!   `locl` languages, presentation-ligature fallback) lives in [`text`] over
-//!   this glyph-run engine; it does not do complex-script shaping.
-//! * HVAR variation deltas on advance widths are not applied (variation
-//!   coordinates affect layout tables only).
+//!   `locl` languages, presentation-ligature fallback, complex-script
+//!   shaping — Arabic joining, mark reordering, Indic reordering, AAT
+//!   `morx`/`kern`) lives in [`text`] over this glyph-run engine and the
+//!   complex-script modules; see [`text`] for the documented limits.
 //! * Hinting Device tables (formats 1-3, ppem-based) contribute zero; there is
 //!   no ppem input. VariationIndex device tables (format 0x8000) are evaluated
 //!   against the GDEF ItemVariationStore.
@@ -54,7 +59,9 @@
 //! Malformed tables are skipped (never panic or hang): every byte read is
 //! bounds checked and every nested lookup, rule, scan and substitution is
 //! charged against [`ShapeLimits`]; exceeding a limit returns
-//! [`ShapeError::LimitExceeded`].
+//! [`ShapeError::LimitExceeded`]. The default limits scale with the input
+//! length through [`ShapeLimits::for_input`] (a base budget plus a per-input
+//! allowance), so long runs shape without a fixed operation-budget failure.
 
 mod aat;
 mod arabic;
@@ -69,16 +76,19 @@ mod text;
 mod unicode_data;
 mod varstore;
 
+use std::ops::Range;
+
 use super::font::Font;
-use super::hmtx::Hmtx;
+use super::hmtx::HmtxAdvance;
 use super::layout::Tag;
 use binary::{GdefInfo, LayoutTableInfo, LookupInfo, LookupProps, Matcher};
-use varstore::VarStore;
+use varstore::{MetricVariations, VarStore};
 
 pub use binary::DEFAULT_FEATURES;
 pub use text::{
     RangedFeature, ShapeContext, TextGlyph, feature, features_in, is_rtl, joined_at, joins_next,
-    joins_prev, shape_text, shape_text_vertical,
+    joins_prev, shape_text, shape_text_vertical, shape_text_vertical_with_options,
+    shape_text_with_options,
 };
 
 /// A user feature setting (the last setting for a tag wins).
@@ -125,6 +135,37 @@ impl Default for ShapeLimits {
             max_nesting: 64,
             max_records: 100_000,
             max_lookups: 4_096,
+        }
+    }
+}
+
+impl ShapeLimits {
+    /// Operation budget added per input unit for long runs.
+    pub const OPERATIONS_PER_INPUT: usize = 512;
+    /// Glyph budget added per input unit for long runs.
+    pub const GLYPHS_PER_INPUT: usize = 2;
+    /// Contextual record budget added per input unit for long runs.
+    pub const RECORDS_PER_INPUT: usize = 64;
+
+    /// The default work limits scaled for a run of `input_len` input units
+    /// (glyphs for [`Font::shape_glyphs`], UTF-8 bytes for the text layer):
+    /// the [`ShapeLimits::default`] base plus a per-input allowance, so long
+    /// runs (>= 64 KB) shape without a fixed operation-budget failure while
+    /// hostile tables stay bounded linearly in the input size.
+    pub fn for_input(input_len: usize) -> Self {
+        let base = Self::default();
+        Self {
+            max_glyphs: base
+                .max_glyphs
+                .saturating_add(input_len.saturating_mul(Self::GLYPHS_PER_INPUT)),
+            max_operations: base
+                .max_operations
+                .saturating_add(input_len.saturating_mul(Self::OPERATIONS_PER_INPUT)),
+            max_nesting: base.max_nesting,
+            max_records: base
+                .max_records
+                .saturating_add(input_len.saturating_mul(Self::RECORDS_PER_INPUT)),
+            max_lookups: base.max_lookups,
         }
     }
 }
@@ -272,6 +313,53 @@ impl ShapeOptions {
 }
 
 impl Font<'_> {
+    /// Normalize user-space variation coordinates in `fvar` axis order (axes
+    /// left out take their default; values outside an axis's range clamp to
+    /// it) to the normalized `[-1, 1]` coordinates [`ShapeOptions::variations`]
+    /// takes, applying the `avar` segment map (and `avar` v2 deltas) when the
+    /// font has one. Normalized values are F2DOT14 (16.14 fixed), as HarfBuzz
+    /// and `fvar`/`avar` use them. Returns an empty vector for a static font.
+    pub fn normalize_variations(&self, user: &[f32]) -> Vec<f32> {
+        let Ok(Some(fvar)) = self.fvar() else {
+            return Vec::new();
+        };
+        let avar = self.avar().ok().flatten();
+        let fixed = |raw: i32| f64::from(raw) / 65536.0;
+        let mut raw: Vec<i16> = fvar
+            .axes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let min = fixed(a.min_value_raw);
+                let default = fixed(a.default_value_raw);
+                let max = fixed(a.max_value_raw);
+                let v = f64::from(user.get(i).copied().unwrap_or(default as f32))
+                    .clamp(min.min(max), min.max(max));
+                let n = if v < default {
+                    (v - default) / (default - min)
+                } else if v > default {
+                    (v - default) / (max - default)
+                } else {
+                    0.0
+                };
+                ((n.clamp(-1.0, 1.0)) * 16384.0)
+                    .round()
+                    .clamp(-16384.0, 16384.0) as i16
+            })
+            .collect();
+        if let Some(avar) = avar {
+            for (i, segments) in avar.segment_maps.iter().enumerate() {
+                if let Some(v) = raw.get_mut(i) {
+                    *v = map_avar_segment(segments, *v);
+                }
+            }
+            if avar.v2.is_some() {
+                avar.apply_v2(&mut raw);
+            }
+        }
+        raw.into_iter().map(|v| f32::from(v) / 16384.0).collect()
+    }
+
     /// Shape a glyph run (clusters are the glyph indices) with the font's
     /// GSUB and GPOS tables. See the [module documentation](self) for scope.
     pub fn shape(&self, glyphs: &[u32], options: &ShapeOptions) -> Result<ShapeResult, ShapeError> {
@@ -293,13 +381,14 @@ impl Font<'_> {
         options: &ShapeOptions,
     ) -> Result<ShapeResult, ShapeError> {
         let mut shaper = build_shaper(self, inputs, options)?;
-        let gsub_info = binary::resolve_layout(shaper.gsub, options, &shaper.coords.clone(), TableKind::Gsub);
+        let coords = shaper.coords.clone();
+        let gsub_info = binary::resolve_layout(shaper.gsub, options, &coords, TableKind::Gsub);
         for &lookup in &gsub_info.lookups {
             shaper.apply_lookup_pass(TableKind::Gsub, lookup)?;
         }
         shaper.check_glyph_limit()?;
         shaper.init_advances();
-        let gpos_info = binary::resolve_layout(shaper.gpos, options, &shaper.coords.clone(), TableKind::Gpos);
+        let gpos_info = binary::resolve_layout(shaper.gpos, options, &coords, TableKind::Gpos);
         for &lookup in &gpos_info.lookups {
             shaper.apply_lookup_pass(TableKind::Gpos, lookup)?;
         }
@@ -340,11 +429,20 @@ fn build_shaper<'a>(
         .variations
         .as_deref()
         .is_some_and(|cs| cs.iter().any(|&c| c != 0.0));
-    let hmtx = (|| {
-        let hhea = font.hhea().ok().flatten()?;
-        let maxp = font.maxp().ok().flatten()?;
-        font.hmtx(hhea.number_of_h_metrics, maxp.num_glyphs).ok()
-    })();
+    let hmtx = HmtxAdvance::for_font(font);
+    let (hvar, vvar) = if coords_nonzero {
+        (
+            font.table_data("HVAR").and_then(MetricVariations::parse),
+            font.table_data("VVAR").and_then(MetricVariations::parse),
+        )
+    } else {
+        (None, None)
+    };
+    let limits = if options.limits == ShapeLimits::default() {
+        ShapeLimits::for_input(inputs.len())
+    } else {
+        options.limits
+    };
     let glyphs: Vec<Glyph> = inputs
         .iter()
         .map(|g| {
@@ -363,14 +461,18 @@ fn build_shaper<'a>(
         gpos,
         hmtx,
         vertical,
+        hvar,
+        vvar,
         coords,
         coords_nonzero,
-        limits: options.limits,
+        limits,
         ops: 0,
         records: 0,
         lookups_applied: 0,
         depth: 0,
         next_lig_id: 1,
+        class_defs: Vec::new(),
+        coverage_cache: [CoverageCacheEntry::default(); COVERAGE_CACHE_SIZE],
         lookup_mask: u32::MAX,
         per_syllable: false,
         match_syllable: 0,
@@ -396,6 +498,86 @@ pub fn shape_bytes(
 const MAX_CONTEXT_LENGTH: usize = 64;
 const ATTACH_MARK: u8 = 1;
 const ATTACH_CURSIVE: u8 = 2;
+
+/// Direct-mapped cache size for coverage lookups: `(coverage pointer, glyph)`
+/// pairs repeat across lookups, subtables and repeated text, and a coverage
+/// binary search is the hottest operation of a shape pass.
+const COVERAGE_CACHE_SIZE: usize = 2048;
+
+#[derive(Clone, Copy, Default)]
+struct CoverageCacheEntry {
+    cov: usize,
+    glyph: u16,
+    /// `0` = not covered, otherwise coverage index + 1.
+    value: i32,
+}
+
+/// Matched input positions of a contextual lookup, on the stack: context
+/// rules are capped at [`MAX_CONTEXT_LENGTH`] glyphs, so matching allocates
+/// nothing.
+struct ContextPositions {
+    items: [usize; MAX_CONTEXT_LENGTH],
+    len: usize,
+}
+
+impl ContextPositions {
+    fn start(start: usize) -> Self {
+        let mut items = [0usize; MAX_CONTEXT_LENGTH];
+        items[0] = start;
+        Self { items, len: 1 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, value: usize) {
+        if self.len < MAX_CONTEXT_LENGTH {
+            self.items[self.len] = value;
+            self.len += 1;
+        }
+    }
+
+    fn last(&self) -> Option<usize> {
+        (self.len > 0).then(|| self.items[self.len - 1])
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        if new_len > MAX_CONTEXT_LENGTH {
+            return;
+        }
+        for item in &mut self.items[self.len..new_len] {
+            *item = 0;
+        }
+        self.len = new_len;
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        self.len = self.len.min(new_len);
+    }
+
+    fn copy_within(&mut self, src: Range<usize>, dest: usize) {
+        self.items.copy_within(src, dest);
+    }
+
+    fn slice_mut(&mut self, range: Range<usize>) -> &mut [usize] {
+        &mut self.items[range]
+    }
+}
+
+impl std::ops::Index<usize> for ContextPositions {
+    type Output = usize;
+
+    fn index(&self, index: usize) -> &usize {
+        &self.items[index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for ContextPositions {
+    fn index_mut(&mut self, index: usize) -> &mut usize {
+        &mut self.items[index]
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TableKind {
@@ -472,8 +654,191 @@ fn sat_add(a: i32, b: i32) -> i32 {
     a.saturating_add(b)
 }
 
+/// Resolve a lookup's subtable offset array once: `(subtype, bytes)` pairs
+/// with extension lookups (GSUB 7 / GPOS 9) unwrapped, so the per-glyph scan
+/// does not re-read the extension headers for every glyph.
+fn resolve_lookup_subtables<'a>(kind: TableKind, lookup: &LookupInfo<'a>) -> Vec<(u16, &'a [u8])> {
+    let extension = match kind {
+        TableKind::Gsub => 7,
+        TableKind::Gpos => 9,
+    };
+    let mut out = Vec::with_capacity(lookup.subtables.len() / 2);
+    for chunk in lookup.subtables.chunks_exact(2) {
+        let off = usize::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        if off == 0 {
+            continue;
+        }
+        let Some(raw) = lookup.data.get(off..) else {
+            continue;
+        };
+        let (subtype, sub) = if lookup.lookup_type == extension {
+            if binary::u16_at(raw, 0) != Some(1) {
+                continue;
+            }
+            let Some(ext_type) = binary::u16_at(raw, 2) else {
+                continue;
+            };
+            if ext_type == 0 || ext_type == extension {
+                continue;
+            }
+            let Some(ext_off) = binary::u32_at(raw, 4).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(actual) = raw.get(ext_off..) else {
+                continue;
+            };
+            (ext_type, actual)
+        } else {
+            (lookup.lookup_type, raw)
+        };
+        out.push((subtype, sub));
+    }
+    out
+}
+
+/// The coverage table a subtable tests the current glyph against first, or
+/// `None` when the subtable's shape cannot be read (which disables the
+/// lookup's coverage gate).
+fn subtable_first_coverage(kind: TableKind, subtype: u16, sub: &[u8]) -> Option<&[u8]> {
+    let offset = match kind {
+        TableKind::Gsub => match subtype {
+            1..=4 | 8 => binary::u16_at(sub, 2)?,
+            5 => match binary::u16_at(sub, 0)? {
+                1 | 2 => binary::u16_at(sub, 2)?,
+                3 => binary::u16_at(sub, 6)?,
+                _ => return None,
+            },
+            6 => match binary::u16_at(sub, 0)? {
+                1 | 2 => binary::u16_at(sub, 2)?,
+                3 => {
+                    let bt_count = usize::from(binary::u16_at(sub, 2)?);
+                    let p = 6usize.checked_add(bt_count.checked_mul(2)?)?;
+                    let in_count = binary::u16_at(sub, p - 2)?;
+                    if in_count == 0 {
+                        return None;
+                    }
+                    binary::u16_at(sub, p)?
+                }
+                _ => return None,
+            },
+            _ => return None,
+        },
+        TableKind::Gpos => match subtype {
+            1..=4 | 6 => binary::u16_at(sub, 2)?,
+            5 => binary::u16_at(sub, 2)?,
+            7 => match binary::u16_at(sub, 0)? {
+                1 | 2 => binary::u16_at(sub, 2)?,
+                3 => binary::u16_at(sub, 6)?,
+                _ => return None,
+            },
+            8 => match binary::u16_at(sub, 0)? {
+                1 | 2 => binary::u16_at(sub, 2)?,
+                3 => {
+                    let bt_count = usize::from(binary::u16_at(sub, 2)?);
+                    let p = 6usize.checked_add(bt_count.checked_mul(2)?)?;
+                    let in_count = binary::u16_at(sub, p - 2)?;
+                    if in_count == 0 {
+                        return None;
+                    }
+                    binary::u16_at(sub, p)?
+                }
+                _ => return None,
+            },
+            _ => return None,
+        },
+    };
+    if offset == 0 {
+        return None;
+    }
+    sub.get(usize::from(offset)..)
+}
+
+/// Append the glyph ranges of a Coverage table to `out`; `None` when the
+/// table is malformed.
+fn collect_coverage_ranges(cov: &[u8], out: &mut Vec<(u16, u16)>) -> Option<()> {
+    match binary::u16_at(cov, 0)? {
+        1 => {
+            let count = usize::from(binary::u16_at(cov, 2)?);
+            let run = cov.get(4..4 + count.checked_mul(2)?)?;
+            for chunk in run.chunks_exact(2) {
+                let g = u16::from_be_bytes([chunk[0], chunk[1]]);
+                out.push((g, g));
+            }
+        }
+        2 => {
+            let count = usize::from(binary::u16_at(cov, 2)?);
+            let run = cov.get(4..4 + count.checked_mul(6)?)?;
+            for chunk in run.chunks_exact(6) {
+                out.push((
+                    u16::from_be_bytes([chunk[0], chunk[1]]),
+                    u16::from_be_bytes([chunk[2], chunk[3]]),
+                ));
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Union of the subtables' first-coverage ranges: a glyph outside it cannot
+/// match any subtable of the lookup, so the whole lookup scan skips it. `None`
+/// when the lookup has one subtable (the subtable's own check suffices) or a
+/// coverage cannot be read.
+fn lookup_coverage_gate(kind: TableKind, subtables: &[(u16, &[u8])]) -> Option<Vec<(u16, u16)>> {
+    if subtables.len() <= 1 {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for &(subtype, sub) in subtables {
+        let cov = subtable_first_coverage(kind, subtype, sub)?;
+        collect_coverage_ranges(cov, &mut ranges)?;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if end < start {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => {
+                last.1 = last.1.max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(merged)
+}
+
+/// Whether a sorted, merged range list contains `glyph`.
+#[inline]
+fn gate_contains(ranges: &[(u16, u16)], glyph: u16) -> bool {
+    let i = ranges.partition_point(|&(start, _)| start <= glyph);
+    i > 0 && glyph <= ranges[i - 1].1
+}
+
 fn sat_sub(a: i32, b: i32) -> i32 {
     a.saturating_sub(b)
+}
+
+/// Piecewise-linear `avar` version 1 segment map on F2DOT14 coordinates
+/// (`hb_ot_avar` interpolates in float and rounds back to F2DOT14).
+fn map_avar_segment(segments: &[(i16, i16)], v: i16) -> i16 {
+    if let Some(&(_, to)) = segments.iter().find(|(from, _)| *from == v) {
+        return to;
+    }
+    match segments.iter().position(|(from, _)| *from > v) {
+        None | Some(0) => v,
+        Some(i) => {
+            let (f0, t0) = segments[i - 1];
+            let (f1, t1) = segments[i];
+            if f1 == f0 {
+                t1
+            } else {
+                let t = f64::from(t0) + f64::from(t1 - t0) * f64::from(v - f0) / f64::from(f1 - f0);
+                t.round().clamp(-32768.0, 32767.0) as i16
+            }
+        }
+    }
 }
 
 /// HarfBuzz-style `roundf` on an anchor difference, clamped to an i32.
@@ -487,9 +852,13 @@ struct Shaper<'a> {
     var_store: Option<VarStore<'a>>,
     gsub: Option<&'a [u8]>,
     gpos: Option<&'a [u8]>,
-    hmtx: Option<Hmtx>,
+    hmtx: Option<HmtxAdvance<'a>>,
     /// Vertical advances when shaping top to bottom (`vmtx`, else one em).
     vertical: Option<super::metrics::VerticalAdvances>,
+    /// HVAR advance width deltas (when variation coordinates are active).
+    hvar: Option<MetricVariations<'a>>,
+    /// VVAR advance height deltas (when variation coordinates are active).
+    vvar: Option<MetricVariations<'a>>,
     coords: Vec<i32>,
     coords_nonzero: bool,
     limits: ShapeLimits,
@@ -498,6 +867,11 @@ struct Shaper<'a> {
     lookups_applied: usize,
     depth: usize,
     next_lig_id: u32,
+    /// Parsed `ClassDef` tables keyed by `(subtable pointer, offset)`, shared
+    /// by every glyph of the shape call instead of re-parsed per glyph.
+    class_defs: Vec<((usize, u16), Option<super::gdef::ClassDef>)>,
+    /// Direct-mapped coverage lookup cache (see [`COVERAGE_CACHE_SIZE`]).
+    coverage_cache: [CoverageCacheEntry; COVERAGE_CACHE_SIZE],
     /// Current lookup's feature mask (all bits for the simple path).
     lookup_mask: u32,
     /// Whether the current lookup's matching is limited to one syllable.
@@ -543,6 +917,57 @@ impl<'a> Shaper<'a> {
             self.gdef.glyph_class(id)
         } else {
             fallback
+        }
+    }
+
+    /// `binary::class_def_at` + `binary::class_of` cached across glyphs:
+    /// `None` when the table is malformed (`Err` from `class_def_at`).
+    fn class_of_cached(&mut self, base: &'a [u8], offset: u16, glyph: u16) -> Option<u16> {
+        let key = (base.as_ptr() as usize, offset);
+        if let Some((_, parsed)) = self.class_defs.iter().find(|(k, _)| *k == key) {
+            return Some(binary::class_of(parsed.as_ref(), glyph));
+        }
+        let parsed = binary::class_def_at(base, offset).ok()?;
+        let class = binary::class_of(parsed.as_ref(), glyph);
+        self.class_defs.push((key, parsed));
+        Some(class)
+    }
+
+    /// `binary::coverage_index` cached by `(coverage slice pointer, glyph)` in
+    /// a direct-mapped table.
+    fn coverage_index_slice(&mut self, cov: &[u8], glyph: u16) -> Option<usize> {
+        let ptr = cov.as_ptr() as usize;
+        let slot = ((ptr >> 3).wrapping_mul(0x9E37_79B1)
+            ^ usize::from(glyph).wrapping_mul(0x85EB_CA6B))
+            & (COVERAGE_CACHE_SIZE - 1);
+        let entry = self.coverage_cache[slot];
+        if entry.cov == ptr && entry.glyph == glyph {
+            return (entry.value != 0).then(|| (entry.value - 1) as usize);
+        }
+        let result = binary::coverage_index(cov, glyph);
+        self.coverage_cache[slot] = CoverageCacheEntry {
+            cov: ptr,
+            glyph,
+            value: result.map_or(0, |i| i as i32 + 1),
+        };
+        result
+    }
+
+    /// `binary::coverage_index_at` through the coverage cache.
+    fn coverage_index_at(&mut self, base: &[u8], offset: u16, glyph: u16) -> Option<usize> {
+        if offset == 0 {
+            return None;
+        }
+        let cov = base.get(usize::from(offset)..)?;
+        self.coverage_index_slice(cov, glyph)
+    }
+
+    /// `Matcher::matches` through the coverage cache.
+    fn matcher_matches(&mut self, matcher: &Matcher<'_>, glyph: u16) -> bool {
+        match matcher {
+            Matcher::Glyph(want) => *want == glyph,
+            Matcher::Class(def, want) => binary::class_of(*def, glyph) == *want,
+            Matcher::Coverage(cov) => self.coverage_index_slice(cov, glyph).is_some(),
         }
     }
 
@@ -603,14 +1028,22 @@ impl<'a> Shaper<'a> {
             // caller adds it back, so offsets stay GPOS deltas.
             for glyph in &mut self.glyphs {
                 glyph.x_advance = 0;
-                glyph.y_advance = -(vertical.advance(u32::from(glyph.id)).round() as i32);
+                let mut advance = -(vertical.advance(u32::from(glyph.id)).round() as i32);
+                if let Some(vvar) = &self.vvar {
+                    advance = sat_sub(advance, vvar.advance_delta(glyph.id, &self.coords));
+                }
+                glyph.y_advance = advance;
             }
         } else if let Some(hmtx) = &self.hmtx {
             for glyph in &mut self.glyphs {
-                glyph.x_advance = hmtx
+                let mut advance = hmtx
                     .advance_width(u32::from(glyph.id))
                     .map(i32::from)
                     .unwrap_or(0);
+                if let Some(hvar) = &self.hvar {
+                    advance = sat_add(advance, hvar.advance_delta(glyph.id, &self.coords));
+                }
+                glyph.x_advance = advance;
                 glyph.y_advance = 0;
             }
         }
@@ -636,27 +1069,51 @@ impl<'a> Shaper<'a> {
             return Ok(());
         };
         let props = LookupProps::new(lookup.flag, lookup.mark_filtering_set, &self.gdef);
+        let subtables = resolve_lookup_subtables(kind, &lookup);
+        // The union coverage gate costs one sort per lookup; it pays off on
+        // long runs, not on a short one where the whole scan is a few dozen
+        // glyphs.
+        let gate = if self.glyphs.len() >= 128 {
+            lookup_coverage_gate(kind, &subtables)
+        } else {
+            None
+        };
+        let skip = props.skips_glyphs();
         let mask = self.lookup_mask;
         if self.is_reverse_lookup(kind, &lookup) {
             let mut i = self.glyphs.len();
             while i > 0 {
                 i -= 1;
                 self.spend(1)?;
-                if self.is_skippable(i, props) || self.glyphs[i].mask & mask == 0 {
+                if (skip && self.is_skippable(i, props)) || self.glyphs[i].mask & mask == 0 {
                     continue;
                 }
-                let _ = self.try_subtables_at(kind, &lookup, props, i)?;
+                if gate
+                    .as_ref()
+                    .is_some_and(|g| !gate_contains(g, self.glyphs[i].id))
+                {
+                    continue;
+                }
+                let _ = self.try_resolved_at(kind, &subtables, props, i)?;
             }
             return Ok(());
         }
         let mut i = 0usize;
         while i < self.glyphs.len() {
             self.spend(1)?;
-            if self.is_skippable(i, props) || self.glyphs[i].mask & mask == 0 {
+            if (skip && self.is_skippable(i, props)) || self.glyphs[i].mask & mask == 0 {
                 i += 1;
                 continue;
             }
-            match self.try_subtables_at(kind, &lookup, props, i)? {
+            if gate
+                .as_ref()
+                .is_some_and(|g| !gate_contains(g, self.glyphs[i].id))
+            {
+                i += 1;
+                self.spend(1)?;
+                continue;
+            }
+            match self.try_resolved_at(kind, &subtables, props, i)? {
                 Some(next) => i = next.min(self.glyphs.len()),
                 None => i += 1,
             }
@@ -687,47 +1144,16 @@ impl<'a> Shaper<'a> {
         false
     }
 
-    fn try_subtables_at(
+    fn try_resolved_at(
         &mut self,
         kind: TableKind,
-        lookup: &LookupInfo<'a>,
+        subtables: &[(u16, &'a [u8])],
         props: LookupProps,
         pos: usize,
     ) -> Result<Option<usize>, ShapeError> {
         self.match_syllable = self.glyphs.get(pos).map(|g| g.syllable).unwrap_or(0);
-        let extension = match kind {
-            TableKind::Gsub => 7,
-            TableKind::Gpos => 9,
-        };
-        for chunk in lookup.subtables.chunks_exact(2) {
-            let off = usize::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-            if off == 0 {
-                continue;
-            }
-            let Some(raw) = lookup.data.get(off..) else {
-                continue;
-            };
+        for &(subtype, sub) in subtables {
             self.spend(1)?;
-            let (subtype, sub) = if lookup.lookup_type == extension {
-                if binary::u16_at(raw, 0) != Some(1) {
-                    continue;
-                }
-                let Some(ext_type) = binary::u16_at(raw, 2) else {
-                    continue;
-                };
-                if ext_type == 0 || ext_type == extension {
-                    continue;
-                }
-                let Some(ext_off) = binary::u32_at(raw, 4).map(|v| v as usize) else {
-                    continue;
-                };
-                let Some(actual) = raw.get(ext_off..) else {
-                    continue;
-                };
-                (ext_type, actual)
-            } else {
-                (lookup.lookup_type, raw)
-            };
             if let Some(next) = self.apply_subtable(kind, subtype, sub, props, pos)? {
                 return Ok(Some(next));
             }
@@ -770,9 +1196,10 @@ impl<'a> Shaper<'a> {
             return Ok(false);
         };
         let props = LookupProps::new(lookup.flag, lookup.mark_filtering_set, &self.gdef);
+        let subtables = resolve_lookup_subtables(kind, &lookup);
         let saved_syllable = self.match_syllable;
         self.depth += 1;
-        let result = self.try_subtables_at(kind, &lookup, props, pos);
+        let result = self.try_resolved_at(kind, &subtables, props, pos);
         self.depth -= 1;
         self.match_syllable = saved_syllable;
         Ok(result?.is_some())
@@ -812,15 +1239,11 @@ impl<'a> Shaper<'a> {
         Ok(None)
     }
 
-    /// Whether a glyph cannot take part in the current lookup's matching:
-    /// wrong feature mask (for input glyphs), wrong syllable (per-syllable
-    /// GSUB), or a following glyph that would otherwise match.
+    /// Whether a glyph is a barrier to the current lookup's matching: wrong
+    /// syllable (per-syllable GSUB) or, for input glyphs, wrong feature mask.
     fn matching_blocked(&self, idx: usize, context: bool) -> bool {
         let glyph = &self.glyphs[idx];
-        if self.per_syllable
-            && self.match_syllable != 0
-            && glyph.syllable != self.match_syllable
-        {
+        if self.per_syllable && self.match_syllable != 0 && glyph.syllable != self.match_syllable {
             return true;
         }
         !context && glyph.mask & self.lookup_mask == 0
@@ -843,7 +1266,8 @@ impl<'a> Shaper<'a> {
             if self.matching_blocked(i, context) {
                 return Ok(None);
             }
-            return Ok(if matcher.matches(self.glyphs[i].id) {
+            let id = self.glyphs[i].id;
+            return Ok(if self.matcher_matches(matcher, id) {
                 Some(i)
             } else {
                 None
@@ -869,7 +1293,8 @@ impl<'a> Shaper<'a> {
             if self.matching_blocked(i, context) {
                 return Ok(None);
             }
-            return Ok(if matcher.matches(self.glyphs[i].id) {
+            let id = self.glyphs[i].id;
+            return Ok(if self.matcher_matches(matcher, id) {
                 Some(i)
             } else {
                 None
@@ -885,14 +1310,16 @@ impl<'a> Shaper<'a> {
         start: usize,
         props: LookupProps,
         values: &[Matcher<'_>],
-    ) -> Result<Option<Vec<usize>>, ShapeError> {
-        let mut positions = Vec::with_capacity(values.len() + 1);
-        positions.push(start);
+    ) -> Result<Option<ContextPositions>, ShapeError> {
+        let mut positions = ContextPositions::start(start);
         let mut cursor = start;
         for matcher in values {
             let Some(idx) = self.next_matching(cursor, props, matcher, false)? else {
                 return Ok(None);
             };
+            if positions.len() >= MAX_CONTEXT_LENGTH {
+                return Ok(None);
+            }
             positions.push(idx);
             cursor = idx;
         }
@@ -936,7 +1363,7 @@ impl<'a> Shaper<'a> {
     fn apply_context_records(
         &mut self,
         kind: TableKind,
-        positions: &mut Vec<usize>,
+        positions: &mut ContextPositions,
         records: &[u8],
         match_end: usize,
     ) -> Result<usize, ShapeError> {
@@ -980,12 +1407,12 @@ impl<'a> Shaper<'a> {
                 if count + grow > MAX_CONTEXT_LENGTH {
                     break;
                 }
-                positions.resize(count + grow, 0);
+                positions.resize(count + grow);
                 positions.copy_within(next..count, next + grow);
                 for j in next..next + grow {
                     positions[j] = positions[j - 1] + 1;
                 }
-                for p in &mut positions[(next + grow)..(count + grow)] {
+                for p in positions.slice_mut((next + grow)..(count + grow)) {
                     *p = (*p as isize + delta) as usize;
                 }
                 count += grow;
@@ -1000,7 +1427,7 @@ impl<'a> Shaper<'a> {
                 if src_next < count && next < new_count {
                     positions.copy_within(src_next..count, next);
                 }
-                for p in &mut positions[next..new_count] {
+                for p in positions.slice_mut(next..new_count) {
                     *p = (*p as isize + delta) as usize;
                 }
                 positions.truncate(new_count);
@@ -1054,7 +1481,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if index >= set_count {
@@ -1103,12 +1530,16 @@ impl<'a> Shaper<'a> {
             let Some(records) = records.get(..subst_count * 4) else {
                 continue;
             };
-            let values: Vec<Matcher<'a>> = input_bytes
-                .chunks_exact(2)
-                .map(|c| Matcher::Glyph(u16::from_be_bytes([c[0], c[1]])))
-                .collect();
-            if let Some(mut positions) = self.match_input_values(pos, props, &values)? {
-                let match_end = positions.last().copied().unwrap_or(pos) + 1;
+            let mut values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+            let mut value_count = 0usize;
+            for c in input_bytes.chunks_exact(2) {
+                values[value_count] = Matcher::Glyph(u16::from_be_bytes([c[0], c[1]]));
+                value_count += 1;
+            }
+            if let Some(mut positions) =
+                self.match_input_values(pos, props, &values[..value_count])?
+            {
+                let match_end = positions.last().unwrap_or(pos) + 1;
                 let end = self.apply_context_records(kind, &mut positions, records, match_end)?;
                 return Ok(Some(end));
             }
@@ -1131,7 +1562,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let cur = self.glyphs[pos].id;
-        if binary::coverage_index_at(sub, cov_off, cur).is_none() {
+        if self.coverage_index_at(sub, cov_off, cur).is_none() {
             return Ok(None);
         }
         let Ok(class_def) = binary::class_def_at(sub, class_def_off) else {
@@ -1184,12 +1615,17 @@ impl<'a> Shaper<'a> {
             let Some(records) = records.get(..subst_count * 4) else {
                 continue;
             };
-            let values: Vec<Matcher<'_>> = input_bytes
-                .chunks_exact(2)
-                .map(|c| Matcher::Class(class_def.as_ref(), u16::from_be_bytes([c[0], c[1]])))
-                .collect();
-            if let Some(mut positions) = self.match_input_values(pos, props, &values)? {
-                let match_end = positions.last().copied().unwrap_or(pos) + 1;
+            let mut values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+            let mut value_count = 0usize;
+            for c in input_bytes.chunks_exact(2) {
+                values[value_count] =
+                    Matcher::Class(class_def.as_ref(), u16::from_be_bytes([c[0], c[1]]));
+                value_count += 1;
+            }
+            if let Some(mut positions) =
+                self.match_input_values(pos, props, &values[..value_count])?
+            {
+                let match_end = positions.last().unwrap_or(pos) + 1;
                 let end = self.apply_context_records(kind, &mut positions, records, match_end)?;
                 return Ok(Some(end));
             }
@@ -1218,23 +1654,25 @@ impl<'a> Shaper<'a> {
         };
         let cur = self.glyphs[pos].id;
         let first_off = u16::from_be_bytes([cov_offsets[0], cov_offsets[1]]);
-        if binary::coverage_index_at(sub, first_off, cur).is_none() {
+        if self.coverage_index_at(sub, first_off, cur).is_none() {
             return Ok(None);
         }
-        let mut values = Vec::with_capacity(glyph_count - 1);
+        let mut values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+        let mut value_count = 0usize;
         for chunk in cov_offsets[2..].chunks_exact(2) {
             let off = u16::from_be_bytes([chunk[0], chunk[1]]);
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            values.push(Matcher::Coverage(cov));
+            values[value_count] = Matcher::Coverage(cov);
+            value_count += 1;
         }
         let records_off = 6 + glyph_count * 2;
         let Some(records) = sub.get(records_off..records_off + subst_count * 4) else {
             return Ok(None);
         };
-        if let Some(mut positions) = self.match_input_values(pos, props, &values)? {
-            let match_end = positions.last().copied().unwrap_or(pos) + 1;
+        if let Some(mut positions) = self.match_input_values(pos, props, &values[..value_count])? {
+            let match_end = positions.last().unwrap_or(pos) + 1;
             let end = self.apply_context_records(kind, &mut positions, records, match_end)?;
             return Ok(Some(end));
         }
@@ -1255,7 +1693,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let cur = self.glyphs[pos].id;
-        let Some(index) = binary::coverage_index_at(sub, cov_off, cur) else {
+        let Some(index) = self.coverage_index_at(sub, cov_off, cur) else {
             return Ok(None);
         };
         if index >= set_count {
@@ -1313,7 +1751,7 @@ impl<'a> Shaper<'a> {
             return Ok(None);
         };
         let cur = self.glyphs[pos].id;
-        if binary::coverage_index_at(sub, cov_off, cur).is_none() {
+        if self.coverage_index_at(sub, cov_off, cur).is_none() {
             return Ok(None);
         }
         let (Ok(bt_def), Ok(in_def), Ok(la_def)) = (
@@ -1413,41 +1851,48 @@ impl<'a> Shaper<'a> {
         };
         let cur = self.glyphs[pos].id;
         let first_off = u16::from_be_bytes([in_offsets[0], in_offsets[1]]);
-        if binary::coverage_index_at(sub, first_off, cur).is_none() {
+        if self.coverage_index_at(sub, first_off, cur).is_none() {
             return Ok(None);
         }
-        let mut input_values = Vec::with_capacity(in_count - 1);
+        if bt_count > MAX_CONTEXT_LENGTH || la_count > MAX_CONTEXT_LENGTH {
+            return Ok(None);
+        }
+        let mut input_values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+        let mut input_count = 0usize;
         for chunk in in_offsets[2..].chunks_exact(2) {
             let off = u16::from_be_bytes([chunk[0], chunk[1]]);
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            input_values.push(Matcher::Coverage(cov));
+            input_values[input_count] = Matcher::Coverage(cov);
+            input_count += 1;
         }
-        let mut backtrack_values = Vec::with_capacity(bt_count);
-        for chunk in bt_offsets.chunks_exact(2) {
+        let mut backtrack_values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+        for (k, chunk) in bt_offsets.chunks_exact(2).enumerate() {
             let off = u16::from_be_bytes([chunk[0], chunk[1]]);
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            backtrack_values.push(Matcher::Coverage(cov));
+            backtrack_values[k] = Matcher::Coverage(cov);
         }
-        let mut lookahead_values = Vec::with_capacity(la_count);
-        for chunk in la_offsets.chunks_exact(2) {
+        let mut lookahead_values = [Matcher::Glyph(0); MAX_CONTEXT_LENGTH];
+        for (k, chunk) in la_offsets.chunks_exact(2).enumerate() {
             let off = u16::from_be_bytes([chunk[0], chunk[1]]);
             let Some(cov) = binary::coverage_slice(sub, off) else {
                 return Ok(None);
             };
-            lookahead_values.push(Matcher::Coverage(cov));
+            lookahead_values[k] = Matcher::Coverage(cov);
         }
-        let Some(mut positions) = self.match_input_values(pos, props, &input_values)? else {
+        let Some(mut positions) =
+            self.match_input_values(pos, props, &input_values[..input_count])?
+        else {
             return Ok(None);
         };
-        let match_end = positions.last().copied().unwrap_or(pos) + 1;
-        if !self.match_lookahead(match_end - 1, props, &lookahead_values)? {
+        let match_end = positions.last().unwrap_or(pos) + 1;
+        if !self.match_lookahead(match_end - 1, props, &lookahead_values[..la_count])? {
             return Ok(None);
         }
-        if !self.match_backtrack(pos, props, &backtrack_values)? {
+        if !self.match_backtrack(pos, props, &backtrack_values[..bt_count])? {
             return Ok(None);
         }
         let end = self.apply_context_records(kind, &mut positions, records, match_end)?;
@@ -1464,7 +1909,7 @@ impl<'a> Shaper<'a> {
         let Some(mut positions) = self.match_input_values(pos, props, &rule.input)? else {
             return Ok(None);
         };
-        let match_end = positions.last().copied().unwrap_or(pos) + 1;
+        let match_end = positions.last().unwrap_or(pos) + 1;
         if !self.match_lookahead(match_end - 1, props, &rule.lookahead)? {
             return Ok(None);
         }
@@ -1635,5 +2080,7 @@ enum Which {
     Lookahead,
 }
 
+#[cfg(test)]
+mod complex_tests;
 #[cfg(test)]
 mod tests;

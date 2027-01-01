@@ -28,16 +28,20 @@
 
 use std::collections::HashMap;
 
-use unicode_script::{Script, UnicodeScript};
+use unicode_script::Script;
 
 use super::super::font::Font;
+use super::super::layout::Tag;
 use super::normalize::{self, CharItem};
 use super::plan::{self, FeatureRequest, LayoutPlan, StageLookup};
-use super::super::layout::Tag;
 use super::text::{self, ShapeContext, TextGlyph};
 use super::unicode_data;
-use super::{build_shaper, FeatureSetting, Glyph, ShapeError, ShapeGlyphInput, ShapeOptions, Shaper, TableKind};
+use super::{
+    FeatureSetting, Glyph, ShapeError, ShapeGlyphInput, ShapeOptions, Shaper, TableKind,
+    build_shaper,
+};
 
+#[allow(dead_code)]
 pub(crate) mod cat {
     pub(crate) const X: u8 = 0;
     pub(crate) const C: u8 = 1;
@@ -62,6 +66,7 @@ pub(crate) mod cat {
     pub(crate) const SAMPST: u8 = 57;
 }
 
+#[allow(dead_code)]
 pub(crate) mod pos {
     pub(crate) const START: u8 = 0;
     pub(crate) const RA_TO_BECOME_REPH: u8 = 1;
@@ -460,7 +465,12 @@ fn build_grammar() -> (Grammar, Vec<Root>) {
             let h2 = g.seq(&[halant_group, cn]);
             g.star(h2)
         };
-        g.seq(&[halant_cn, medial_group, halant_or_matra_group, syllable_tail])
+        g.seq(&[
+            halant_cn,
+            medial_group,
+            halant_or_matra_group,
+            syllable_tail,
+        ])
     };
     let consonant_syllable = {
         let head = {
@@ -668,12 +678,13 @@ pub(crate) fn find_syllables(cats: &[u8]) -> Syllables {
 // would_substitute (Indic consonant position and reph/pref checks)
 // ---------------------------------------------------------------------------
 
-fn coverage_contains(raw: &[u8], offset: u16, glyph: u16) -> bool {
-    binary_cov(raw, offset, glyph)
+fn coverage_index(data: &[u8], offset: u16, glyph: u16) -> Option<usize> {
+    let cov = super::binary::coverage_slice(data, offset)?;
+    super::binary::coverage_index(cov, glyph)
 }
 
-fn binary_cov(data: &[u8], offset: u16, glyph: u16) -> bool {
-    super::binary::coverage_index_at(data, offset, glyph).is_some()
+fn coverage_contains(data: &[u8], offset: u16, glyph: u16) -> bool {
+    coverage_index(data, offset, glyph).is_some()
 }
 
 fn class_of_at(data: &[u8], offset: u16, glyph: u16) -> u16 {
@@ -757,7 +768,7 @@ fn subtable_would_apply(subtype: u16, sub: &[u8], glyphs: &[u16], zero_context: 
             if format != 1 {
                 return false;
             }
-            let Some(index) = super::binary::coverage_index_at(sub, cov_off, first) else {
+            let Some(index) = coverage_index(sub, cov_off, first) else {
                 return false;
             };
             if index >= set_count {
@@ -826,14 +837,13 @@ fn context_would_apply(sub: &[u8], glyphs: &[u16], _zero_context: bool) -> bool 
     };
     match format {
         1 => {
-            let (Some(cov_off), Some(set_count)) = (u16_at_in(sub, 2), u16_at_in(sub, 4))
-            else {
+            let (Some(cov_off), Some(set_count)) = (u16_at_in(sub, 2), u16_at_in(sub, 4)) else {
                 return false;
             };
-            let Some(index) = super::binary::coverage_index_at(sub, cov_off, glyphs[0]) else {
+            let Some(index) = coverage_index(sub, cov_off, glyphs[0]) else {
                 return false;
             };
-            if usize::from(index) >= usize::from(set_count) {
+            if index >= usize::from(set_count) {
                 return false;
             }
             let Some(at) = sub.get(6 + index * 2..6 + index * 2 + 2) else {
@@ -863,9 +873,10 @@ fn context_would_apply(sub: &[u8], glyphs: &[u16], _zero_context: bool) -> bool 
                 let Some(input) = rule.get(4..4 + (glyph_count - 1) * 2) else {
                     continue;
                 };
-                let ok = input.chunks_exact(2).enumerate().all(|(i, c)| {
-                    glyphs.get(i + 1) == Some(&u16::from_be_bytes([c[0], c[1]]))
-                });
+                let ok = input
+                    .chunks_exact(2)
+                    .enumerate()
+                    .all(|(i, c)| glyphs.get(i + 1) == Some(&u16::from_be_bytes([c[0], c[1]])));
                 if ok {
                     return true;
                 }
@@ -878,7 +889,7 @@ fn context_would_apply(sub: &[u8], glyphs: &[u16], _zero_context: bool) -> bool 
             else {
                 return false;
             };
-            if super::binary::coverage_index_at(sub, cov_off, glyphs[0]).is_none() {
+            if coverage_index(sub, cov_off, glyphs[0]).is_none() {
                 return false;
             }
             let class = class_of_at(sub, cd_off, glyphs[0]);
@@ -938,7 +949,7 @@ fn context_would_apply(sub: &[u8], glyphs: &[u16], _zero_context: bool) -> bool 
                 let off = u16::from_be_bytes([c[0], c[1]]);
                 glyphs
                     .get(i)
-                    .is_some_and(|&g| super::binary::coverage_index_at(sub, off, g).is_some())
+                    .is_some_and(|&g| coverage_index(sub, off, g).is_some())
             })
         }
         _ => false,
@@ -951,14 +962,13 @@ fn chain_context_would_apply(sub: &[u8], glyphs: &[u16], zero_context: bool) -> 
     };
     match format {
         1 => {
-            let (Some(cov_off), Some(set_count)) = (u16_at_in(sub, 2), u16_at_in(sub, 4))
-            else {
+            let (Some(cov_off), Some(set_count)) = (u16_at_in(sub, 2), u16_at_in(sub, 4)) else {
                 return false;
             };
-            let Some(index) = super::binary::coverage_index_at(sub, cov_off, glyphs[0]) else {
+            let Some(index) = coverage_index(sub, cov_off, glyphs[0]) else {
                 return false;
             };
-            if usize::from(index) >= usize::from(set_count) {
+            if index >= usize::from(set_count) {
                 return false;
             }
             let Some(at) = sub.get(6 + index * 2..6 + index * 2 + 2) else {
@@ -1001,9 +1011,10 @@ fn chain_context_would_apply(sub: &[u8], glyphs: &[u16], zero_context: bool) -> 
                 if input_count != glyphs.len() {
                     continue;
                 }
-                let ok = input.chunks_exact(2).enumerate().all(|(i, c)| {
-                    glyphs.get(i + 1) == Some(&u16::from_be_bytes([c[0], c[1]]))
-                });
+                let ok = input
+                    .chunks_exact(2)
+                    .enumerate()
+                    .all(|(i, c)| glyphs.get(i + 1) == Some(&u16::from_be_bytes([c[0], c[1]])));
                 if ok {
                     return true;
                 }
@@ -1021,7 +1032,7 @@ fn chain_context_would_apply(sub: &[u8], glyphs: &[u16], zero_context: bool) -> 
                 return false;
             };
             let _ = (bt_cd, la_cd);
-            if super::binary::coverage_index_at(sub, cov_off, glyphs[0]).is_none() {
+            if coverage_index(sub, cov_off, glyphs[0]).is_none() {
                 return false;
             }
             let class = class_of_at(sub, in_cd, glyphs[0]);
@@ -1105,7 +1116,7 @@ fn chain_context_would_apply(sub: &[u8], glyphs: &[u16], zero_context: bool) -> 
                 let off = u16::from_be_bytes([c[0], c[1]]);
                 glyphs
                     .get(i)
-                    .is_some_and(|&g| super::binary::coverage_index_at(sub, off, g).is_some())
+                    .is_some_and(|&g| coverage_index(sub, off, g).is_some())
             })
         }
         _ => false,
@@ -1117,11 +1128,7 @@ fn chain_context_would_apply(sub: &[u8], glyphs: &[u16], zero_context: bool) -> 
 // ---------------------------------------------------------------------------
 
 fn cat_flag(c: u8) -> u32 {
-    if c < 32 {
-        1u32 << c
-    } else {
-        0
-    }
+    if c < 32 { 1u32 << c } else { 0 }
 }
 
 fn is_one_of(g: &Glyph, flags: u32) -> bool {
@@ -1156,10 +1163,6 @@ fn is_ra(g: &Glyph) -> bool {
 
 fn is_repha(g: &Glyph) -> bool {
     is_one_of(g, cat_flag(cat::REPHA))
-}
-
-fn is_matra(g: &Glyph) -> bool {
-    is_one_of(g, cat_flag(cat::M) | cat_flag(cat::MPST))
 }
 
 fn is_zwj(g: &Glyph) -> bool {
@@ -1223,16 +1226,12 @@ struct ReorderCtx<'a> {
     virama_gid: Option<u16>,
 }
 
-fn update_consonant_positions(
-    glyphs: &mut [Glyph],
-    ctx: &ReorderCtx<'_>,
-    _cmap: &HashMap<u32, u16>,
-) {
+fn update_consonant_positions(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>) {
     let Some(virama) = ctx.virama_gid else { return };
-    for i in 0..glyphs.len() {
-        if glyphs[i].indic_pos == pos::BASE_C {
-            let consonant = glyphs[i].id;
-            glyphs[i].indic_pos = consonant_position_from_face(ctx, consonant, virama);
+    for glyph in glyphs.iter_mut() {
+        if glyph.indic_pos == pos::BASE_C {
+            let consonant = glyph.id;
+            glyph.indic_pos = consonant_position_from_face(ctx, consonant, virama);
         }
     }
 }
@@ -1258,15 +1257,16 @@ fn consonant_position_from_face(ctx: &ReorderCtx<'_>, consonant: u16, virama: u1
 
 fn insert_dotted_circles(
     shaper: &mut Shaper<'_>,
-    cmap: &HashMap<u32, u16>,
+    glyph_of: &dyn Fn(u32) -> u16,
     has_broken: bool,
 ) -> bool {
     if !has_broken {
         return false;
     }
-    let Some(dotted_gid) = cmap.get(&0x25CC).copied().filter(|&g| g != 0) else {
+    let dotted_gid = glyph_of(0x25CC);
+    if dotted_gid == 0 {
         return false;
-    };
+    }
     let class = shaper.class_for(dotted_gid, 0);
     let gc = unicode_data::general_category(0x25CC);
     let mut out: Vec<Glyph> = Vec::with_capacity(shaper.glyphs.len());
@@ -1306,11 +1306,11 @@ fn insert_dotted_circles(
 fn initial_reordering(
     shaper: &mut Shaper<'_>,
     ctx: &ReorderCtx<'_>,
-    cmap: &HashMap<u32, u16>,
+    glyph_of: &dyn Fn(u32) -> u16,
     syllables: &Syllables,
 ) {
-    update_consonant_positions(&mut shaper.glyphs, ctx, cmap);
-    insert_dotted_circles(shaper, cmap, syllables.has_broken);
+    update_consonant_positions(&mut shaper.glyphs, ctx);
+    insert_dotted_circles(shaper, glyph_of, syllables.has_broken);
     let len = shaper.glyphs.len();
     let mut start = 0usize;
     while start < len {
@@ -1415,8 +1415,8 @@ fn initial_reordering_consonant_syllable(
         }
     }
 
-    for i in start..base {
-        glyphs[i].indic_pos = glyphs[i].indic_pos.min(pos::PRE_C);
+    for g in &mut glyphs[start..base] {
+        g.indic_pos = g.indic_pos.min(pos::PRE_C);
     }
     if base < end {
         glyphs[base].indic_pos = pos::BASE_C;
@@ -1509,19 +1509,20 @@ fn initial_reordering_consonant_syllable(
     // for the cluster merge below.
     {
         let syllable = glyphs[start].syllable;
-        for i in start..end {
-            glyphs[i].syllable = (i - start) as u8;
+        for (i, g) in glyphs[start..end].iter_mut().enumerate() {
+            g.syllable = i as u8;
         }
         glyphs[start..end].sort_by_key(|g| g.indic_pos);
 
         let mut first_left_mantra = end;
         let mut last_left_mantra = end;
         base = end;
-        for i in start..end {
-            if glyphs[i].indic_pos == pos::BASE_C {
+        for (off, g) in glyphs[start..end].iter().enumerate() {
+            let i = start + off;
+            if g.indic_pos == pos::BASE_C {
                 base = i;
                 break;
-            } else if glyphs[i].indic_pos == pos::PRE_M {
+            } else if g.indic_pos == pos::PRE_M {
                 if first_left_mantra == end {
                     first_left_mantra = i;
                 }
@@ -1694,10 +1695,7 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
                     while i < end && is_joiner(&glyphs[i]) {
                         i += 1;
                     }
-                    if i < end
-                        && is_consonant(&glyphs[i])
-                        && glyphs[i].indic_pos == pos::BELOW_C
-                    {
+                    if i < end && is_consonant(&glyphs[i]) && glyphs[i].indic_pos == pos::BELOW_C {
                         base = i;
                         glyphs[base].indic_pos = pos::BASE_C;
                     }
@@ -1717,12 +1715,7 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
     }
 
     if base < end {
-        while start < base
-            && is_one_of(
-                &glyphs[base],
-                cat_flag(cat::N) | cat_flag(cat::H),
-            )
-        {
+        while start < base && is_one_of(&glyphs[base], cat_flag(cat::N) | cat_flag(cat::H)) {
             base -= 1;
         }
     }
@@ -1741,11 +1734,12 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
                     new_pos -= 1;
                 }
                 if is_halant(&glyphs[new_pos]) && glyphs[new_pos].indic_pos != pos::PRE_M {
-                    if new_pos + 1 < end && glyphs[new_pos + 1].indic_cat == cat::ZWJ {
-                        if new_pos > start {
-                            new_pos -= 1;
-                            continue;
-                        }
+                    if new_pos + 1 < end
+                        && glyphs[new_pos + 1].indic_cat == cat::ZWJ
+                        && new_pos > start
+                    {
+                        new_pos -= 1;
+                        continue;
                     }
                 } else {
                     new_pos = start;
@@ -1878,10 +1872,12 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
                             new_pos -= 1;
                         }
                     }
-                    if new_pos > start && is_halant(&glyphs[new_pos - 1]) {
-                        if new_pos < end && is_joiner(&glyphs[new_pos]) {
-                            new_pos += 1;
-                        }
+                    if new_pos > start
+                        && is_halant(&glyphs[new_pos - 1])
+                        && new_pos < end
+                        && is_joiner(&glyphs[new_pos])
+                    {
+                        new_pos += 1;
                     }
                     {
                         let old_pos = i;
@@ -1891,9 +1887,6 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
                             glyphs[k + new_pos + 1] = glyphs[k + new_pos];
                         }
                         glyphs[new_pos] = tmp;
-                        if new_pos <= base && base < old_pos {
-                            base += 1;
-                        }
                     }
                 }
                 break;
@@ -1915,14 +1908,11 @@ fn final_reordering_impl(glyphs: &mut [Glyph], ctx: &ReorderCtx<'_>, start: usiz
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn glyph_inputs(
-    cmap: &HashMap<u32, u16>,
-    items: &[CharItem],
-) -> Vec<ShapeGlyphInput> {
+fn glyph_inputs(glyph_of: &dyn Fn(u32) -> u16, items: &[CharItem]) -> Vec<ShapeGlyphInput> {
     items
         .iter()
         .map(|it| ShapeGlyphInput {
-            glyph_id: u32::from(cmap.get(&it.cp).copied().filter(|&g| g != 0).unwrap_or(0)),
+            glyph_id: u32::from(glyph_of(it.cp)),
             cluster: it.cluster as u32,
         })
         .collect()
@@ -1936,7 +1926,7 @@ fn feature_mask(plan: &LayoutPlan, tag: &[u8; 4]) -> u32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_indic_segment(
     font: &Font<'_>,
-    cmap: &HashMap<u32, u16>,
+    glyph_of: &dyn Fn(u32) -> u16,
     options: &ShapeOptions,
     script: Script,
     text: &str,
@@ -1981,7 +1971,7 @@ pub(crate) fn shape_indic_segment(
         15,
     );
 
-    let inputs = glyph_inputs(cmap, &items);
+    let inputs = glyph_inputs(glyph_of, &items);
     let mut shaper = build_shaper(font, &inputs, options)?;
     shaper.rtl = rtl;
     for (i, glyph) in shaper.glyphs.iter_mut().enumerate() {
@@ -1993,16 +1983,10 @@ pub(crate) fn shape_indic_segment(
     }
 
     let config = config_for(script);
-    let is_old_spec = config.has_old_spec
-        && plan
-            .gsub_script
-            .is_none_or(|tag| tag[3] != b'2');
+    let is_old_spec = config.has_old_spec && plan.gsub_script.is_none_or(|tag| tag[3] != b'2');
     let zero_context = is_old_spec && script != Script::Malayalam;
     let virama_gid = if config.virama != 0 {
-        cmap
-            .get(&config.virama)
-            .copied()
-            .filter(|&g| g != 0)
+        Some(glyph_of(config.virama)).filter(|&g| g != 0)
     } else {
         None
     };
@@ -2032,23 +2016,24 @@ pub(crate) fn shape_indic_segment(
         virama_gid,
     };
 
-    let apply_stages = |shaper: &mut Shaper<'_>, from: usize, to: usize| -> Result<(), ShapeError> {
-        for stage in from..=to {
-            for lookup in plan.gsub_stage(stage) {
-                shaper.apply_lookup_masked(
-                    TableKind::Gsub,
-                    lookup.index,
-                    lookup.mask,
-                    lookup.per_syllable,
-                )?;
+    let apply_stages =
+        |shaper: &mut Shaper<'_>, from: usize, to: usize| -> Result<(), ShapeError> {
+            for stage in from..=to {
+                for lookup in plan.gsub_stage(stage) {
+                    shaper.apply_lookup_masked(
+                        TableKind::Gsub,
+                        lookup.index,
+                        lookup.mask,
+                        lookup.per_syllable,
+                    )?;
+                }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     apply_stages(&mut shaper, 0, 1)?;
     apply_stages(&mut shaper, 2, 2)?;
-    initial_reordering(&mut shaper, &ctx, cmap, &syllables);
+    initial_reordering(&mut shaper, &ctx, glyph_of, &syllables);
     apply_stages(&mut shaper, 3, 13)?;
     final_reordering(&mut shaper.glyphs, &ctx);
     apply_stages(&mut shaper, 15, 15)?;
@@ -2076,16 +2061,6 @@ mod tests {
         s.chars()
             .map(|c| unicode_data::indic_categories(c as u32).0)
             .collect()
-    }
-
-    fn kinds(s: &str) -> (Vec<u8>, bool) {
-        let syl = find_syllables(&categories(s));
-        let kinds = syl
-            .labels
-            .iter()
-            .map(|label| label & 0x0F)
-            .collect::<Vec<_>>();
-        (kinds, syl.has_broken)
     }
 
     #[test]
@@ -2141,4 +2116,3 @@ mod tests {
         assert_eq!(stage(b"liga"), Some((15, true, false, false)));
     }
 }
-

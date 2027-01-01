@@ -14,9 +14,9 @@
 //! * user feature settings override the shaper defaults, and a user-enabled
 //!   non-global feature becomes global (HarfBuzz's feature merging).
 
-use super::binary::{self, LayoutTableInfo};
 use super::super::layout::Tag;
 use super::FeatureSetting;
+use super::binary::{self, LayoutTableInfo};
 
 /// The bit every glyph carries for global features.
 pub(crate) const GLOBAL_BIT: u32 = 0x8000_0000;
@@ -71,11 +71,6 @@ impl FeatureRequest {
         self
     }
 
-    pub fn global_search(mut self) -> Self {
-        self.global_search = true;
-        self
-    }
-
     pub fn disabled(mut self) -> Self {
         self.enabled = false;
         self
@@ -87,8 +82,6 @@ impl FeatureRequest {
 pub(crate) struct PlannedFeature {
     pub tag: Tag,
     pub enabled: bool,
-    pub global: bool,
-    pub per_syllable: bool,
     /// Mask bit (or [`GLOBAL_BIT`]); 0 when disabled or unavailable.
     pub mask: u32,
     pub gsub: Vec<u16>,
@@ -263,12 +256,12 @@ impl<'a> TableView<'a> {
         let Some(table) = feature_list.get(usize::from(*offset)..) else {
             return vec![];
         };
-        let base = read_feature_lookups(table).unwrap_or_default();
-        binary::varied_feature_lookups(&layout, index, self.coords)
-            .unwrap_or(base)
-            .into_iter()
-            .filter(|&l| l < self.lookup_count)
-            .collect()
+        let mut out = Vec::new();
+        match binary::varied_feature_lookups(&layout, index, self.coords) {
+            Some(varied) => binary::append_feature_lookups(varied, self.lookup_count, &mut out),
+            None => binary::append_feature_lookups(table, self.lookup_count, &mut out),
+        }
+        out
     }
 }
 
@@ -294,16 +287,6 @@ fn read_feature_records(list: &[u8]) -> Option<Vec<(Tag, u16)>> {
     Some(
         run.chunks_exact(6)
             .map(|r| ([r[0], r[1], r[2], r[3]], u16::from_be_bytes([r[4], r[5]])))
-            .collect(),
-    )
-}
-
-fn read_feature_lookups(feature: &[u8]) -> Option<Vec<u16>> {
-    let count = usize::from(binary::u16_at(feature, 2)?);
-    let run = feature.get(4..4 + count.checked_mul(2)?)?;
-    Some(
-        run.chunks_exact(2)
-            .map(|r| u16::from_be_bytes([r[0], r[1]]))
             .collect(),
     )
 }
@@ -390,8 +373,6 @@ pub(crate) fn plan_layout(
             plan.features.push(PlannedFeature {
                 tag: req.tag,
                 enabled: false,
-                global: req.global,
-                per_syllable: req.per_syllable,
                 mask: 0,
                 gsub: Vec::new(),
                 gpos: Vec::new(),
@@ -421,8 +402,6 @@ pub(crate) fn plan_layout(
         plan.features.push(PlannedFeature {
             tag: req.tag,
             enabled: true,
-            global: req.global,
-            per_syllable: req.per_syllable,
             mask,
             gsub: gsub_lookups,
             gpos: gpos_lookups,
@@ -436,21 +415,12 @@ pub(crate) fn plan_layout(
     plan.gpos_script = gpos_view.script;
     plan.gpos_language = gpos_view.language;
 
-    plan.gsub_stages = collect_stages(
-        &plan.features,
-        &gsub_view,
-        &merged,
-        true,
-    );
+    plan.gsub_stages = collect_stages(&plan.features, &gsub_view, &merged, true);
     plan.gpos_lookups = collect_gpos_lookups(&plan.features, &gpos_view, &merged);
     plan
 }
 
-fn resolved_tags(
-    features: &[PlannedFeature],
-    view: &TableView<'_>,
-    gsub: bool,
-) -> Vec<Tag> {
+fn resolved_tags(features: &[PlannedFeature], view: &TableView<'_>, gsub: bool) -> Vec<Tag> {
     features
         .iter()
         .filter(|f| {
@@ -704,11 +674,7 @@ mod tests {
 
     #[test]
     fn duplicate_tags_merge_to_the_earliest_stage_and_union_lookups() {
-        let gsub = gsub_with(
-            b"dev2",
-            &[(*b"blwf", &[5, 8]), (*b"vatu", &[8])],
-            10,
-        );
+        let gsub = gsub_with(b"dev2", &[(*b"blwf", &[5, 8]), (*b"vatu", &[8])], 10);
         let reqs = [
             FeatureRequest::new(b"blwf", 8).masked().per_syllable(),
             FeatureRequest::new(b"vatu", 12),
@@ -717,8 +683,20 @@ mod tests {
         let plan = plan_layout(Some(&gsub), None, &[*b"dev2"], None, &reqs, &[], &[], 15);
         // blwf merged to stage 8 (earliest), lookup 8 shared with vatu (stage
         // 12) so stage 8 has lookup 8 plus vatu's mask in stage 12.
-        assert_eq!(plan.gsub_stage(8).iter().map(|l| l.index).collect::<Vec<_>>(), vec![5, 8]);
-        assert_eq!(plan.gsub_stage(12).iter().map(|l| l.index).collect::<Vec<_>>(), vec![8]);
+        assert_eq!(
+            plan.gsub_stage(8)
+                .iter()
+                .map(|l| l.index)
+                .collect::<Vec<_>>(),
+            vec![5, 8]
+        );
+        assert_eq!(
+            plan.gsub_stage(12)
+                .iter()
+                .map(|l| l.index)
+                .collect::<Vec<_>>(),
+            vec![8]
+        );
         assert_ne!(plan.gsub_stage(8)[1].mask, plan.gsub_stage(12)[0].mask);
     }
 
@@ -737,16 +715,7 @@ mod tests {
             15,
         );
         assert_eq!(plan.gsub_script, Some(*b"dev2"));
-        let plan = plan_layout(
-            Some(&gsub),
-            None,
-            &[*b"deva"],
-            None,
-            &reqs,
-            &[],
-            &[],
-            15,
-        );
+        let plan = plan_layout(Some(&gsub), None, &[*b"deva"], None, &reqs, &[], &[], 15);
         // 'deva' is not present, so DFLT/dflt/latn are tried and none exists.
         assert_eq!(plan.gsub_script, None);
     }

@@ -76,6 +76,12 @@ fn features_json(font: &Font<'_>) -> Json {
     ])
 }
 
+/// Most coverage ranges emitted in the canonical document. Every real
+/// Unicode coverage decomposes into fewer ranges (Noto Sans JP is 4,845, Songti
+/// SC 1,546); the cap bounds the document for hostile cmaps that alternate
+/// mapped and unmapped codepoints.
+pub const MAX_COVERAGE_RANGES: usize = 8_192;
+
 /// Font units in canonical documents are integers, rounded half away from zero.
 fn units(v: f64) -> i64 {
     v.round() as i64
@@ -142,6 +148,23 @@ impl Font<'_> {
             })
             .unwrap_or_default();
         let instance_count = fvar.as_ref().map_or(0, |f| f.instances.len());
+        let ranges = self.coverage_ranges();
+        let mut coverage = vec![
+            ("codepoints", Json::from(self.codepoint_count())),
+            (
+                "ranges",
+                Json::Arr(
+                    ranges
+                        .iter()
+                        .take(MAX_COVERAGE_RANGES)
+                        .map(|&(start, end)| Json::Arr(vec![Json::from(start), Json::from(end)]))
+                        .collect(),
+                ),
+            ),
+        ];
+        if ranges.len() > MAX_COVERAGE_RANGES {
+            coverage.push(("ranges_truncated", Json::Bool(true)));
+        }
         Json::Obj(vec![
             ("index", Json::from(self.face_index())),
             ("format", Json::Str(self.format().as_str().into())),
@@ -170,10 +193,7 @@ impl Font<'_> {
             ("variable", Json::Bool(fvar.is_some())),
             ("axes", Json::Arr(axes)),
             ("named_instance_count", Json::from(instance_count)),
-            (
-                "coverage",
-                Json::Obj(vec![("codepoints", Json::from(self.codepoint_count()))]),
-            ),
+            ("coverage", Json::Obj(coverage)),
         ])
     }
 }
@@ -182,4 +202,71 @@ impl Font<'_> {
 /// [`Font::face_facts_json`]).
 pub fn face_facts_json(font: &Font<'_>) -> Json {
     font.face_facts_json()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj_get<'a>(j: &'a Json, key: &str) -> Option<&'a Json> {
+        match j {
+            Json::Obj(fields) => fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// A cmap with a single format 12 `(0,4)` subtable of one-codepoint groups.
+    fn spaced_cmap(groups: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut cmap = vec![0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 12];
+        let len = 16 + 12 * groups.len() as u32;
+        cmap.extend_from_slice(&[0, 12, 0, 0]);
+        cmap.extend_from_slice(&len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for &(start, end, gid) in groups {
+            for v in [start, end, gid] {
+                cmap.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        cmap
+    }
+
+    #[test]
+    fn coverage_ranges_are_bounded_and_flag_truncation() {
+        let groups: Vec<(u32, u32, u32)> = (0..8_200u32)
+            .map(|i| {
+                let cp = 0x2000 + i * 2;
+                (cp, cp, 1)
+            })
+            .collect();
+        let base = crate::sfnt::testing::test_base();
+        let bytes =
+            crate::sfnt::testing::with_table(&base, *b"cmap", spaced_cmap(&groups)).unwrap();
+        let font = Font::from_bytes(&bytes).unwrap();
+        assert_eq!(font.codepoint_count(), 8_200);
+        assert_eq!(font.coverage_ranges().len(), 8_200);
+        let facts = font.face_facts_json();
+        let coverage = obj_get(&facts, "coverage").unwrap();
+        let Json::Int(codepoints) = obj_get(coverage, "codepoints").unwrap() else {
+            panic!("codepoints is an integer");
+        };
+        assert_eq!(*codepoints, 8_200);
+        let Json::Arr(ranges) = obj_get(coverage, "ranges").unwrap() else {
+            panic!("ranges is an array");
+        };
+        assert_eq!(ranges.len(), MAX_COVERAGE_RANGES);
+        let Json::Arr(first) = &ranges[0] else {
+            panic!("range is a pair");
+        };
+        assert_eq!(first.as_slice(), [Json::Int(0x2000), Json::Int(0x2000)]);
+        assert_eq!(
+            obj_get(coverage, "ranges_truncated"),
+            Some(&Json::Bool(true))
+        );
+
+        // A font under the cap omits the truncation flag.
+        let facts = Font::from_bytes(&base).unwrap().face_facts_json();
+        let coverage = obj_get(&facts, "coverage").unwrap();
+        assert_eq!(obj_get(coverage, "ranges_truncated"), None);
+    }
 }

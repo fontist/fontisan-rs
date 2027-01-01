@@ -556,6 +556,7 @@ def runs(values, default):
 def emit_table(name, typ, entries, doc):
     lines = []
     lines.append(f"/// {doc}")
+    lines.append("#[rustfmt::skip]")
     lines.append(f"pub(crate) static {name}: &[(u32, {typ})] = &[")
     row = []
     for start, value in entries:
@@ -657,11 +658,7 @@ def main():
     out.append("            hi = mid;")
     out.append("        }")
     out.append("    }")
-    out.append("    if lo == 0 {")
-    out.append("        default")
-    out.append("    } else {")
-    out.append("        table[lo - 1].1")
-    out.append("    }")
+    out.append("    if lo == 0 { default } else { table[lo - 1].1 }")
     out.append("}")
     out.append("")
     out.append("fn range_lookup_u16(table: &[(u32, u16)], cp: u32, default: u16) -> u16 {")
@@ -675,11 +672,7 @@ def main():
     out.append("            hi = mid;")
     out.append("        }")
     out.append("    }")
-    out.append("    if lo == 0 {")
-    out.append("        default")
-    out.append("    } else {")
-    out.append("        table[lo - 1].1")
-    out.append("    }")
+    out.append("    if lo == 0 { default } else { table[lo - 1].1 }")
     out.append("}")
     out.append("")
     out.append(
@@ -743,6 +736,7 @@ def main():
     out.append("}")
     out.append("")
     out.append("/// The standard modified combining-class permutation, indexed by ccc.")
+    out.append("#[rustfmt::skip]")
     out.append("pub(crate) static MODIFIED_COMBINING_CLASS: [u8; 256] = [")
     for i in range(0, 256, 16):
         out.append("    " + ", ".join(str(v) for v in modified[i : i + 16]) + ",")

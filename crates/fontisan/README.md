@@ -87,8 +87,10 @@ its MIT notice in `NOTICE`; details in `docs/face_facts.md` in the repository):
 * `Font::traits()` — weight and italic (`FaceTraits`); `Font::codepoint_count()`.
 * `Font::face_facts_json()` — the canonical `Reference.facts` per-face JSON
   document (index, format, names, traits, kind, group, line metrics, vertical
-  boxes, features, axes with raw 16.16 values, coverage); shared by the C ABI
-  `OP_FACE_FACTS` and native bindings.
+  boxes, features, axes with raw 16.16 values, coverage `{ codepoints, ranges }`
+  with bounded inclusive ranges from the best Unicode cmap — format 12
+  preferred over format 4); shared by the C ABI `OP_FACE_FACTS` and native
+  bindings.
 * `Font::kind()` — format, class (`FontClass`) and PANOSE; `panose_distance`.
 * `Font::group(family)` — menu group (`FontGroup`) and native CJK family name.
 * `Font::line_metrics()`, `Font::v_advance(gid)`, `Font::v_origin(gid)`,
@@ -99,12 +101,23 @@ its MIT notice in `NOTICE`; details in `docs/face_facts.md` in the repository):
 * `scan::scan_meta_path(path)` / `scan::scan_meta_bytes(bytes)` — light
   table-directory scan (`name`/`OS/2`/`meta`/`post`, `cmap` only when needed)
   returning `MetaFace` rows.
-* `Font::shape_text` / `Font::shape_text_vertical` — text-level shaping over
-  the GSUB/GPOS glyph-run engine: UTF-8 byte clusters, bidi/script runs, ranged
-  features, BCP 47 `locl` languages, presentation-ligature fallback, vertical
-  (`vert`, `vmtx`) shaping. HarfBuzz-free; engine limits are documented in
-  `sfnt::shape::text` (no complex-script reordering/Arabic joining, ranged
-  features split runs).
+* `Font::shape_text` / `Font::shape_text_vertical` (and the
+  `_with_options` forms taking `ShapeOptions` for variations and scaled/
+  custom `ShapeLimits`) — text-level shaping over the GSUB/GPOS glyph-run
+  engine: UTF-8 byte clusters, bidi/script runs, ranged features, BCP 47
+  `locl` languages, presentation-ligature fallback, vertical (`vert`,
+  `vmtx`/VVAR) shaping, HVAR advance deltas and FeatureVariations/GPOS
+  variation data at normalized coordinates (`Font::normalize_variations`
+  maps user-space `fvar` coordinates). Complex-script shaping runs on the
+  same own engine: Arabic joining (`isol`/`init`/`medi`/`fina`, lam-alef via
+  `rlig`, joining across run context, `safe_tatweel_before`), canonical
+  combining-mark reordering (modified combining classes, Arabic TR53 / Hebrew
+  reordering), Indic syllable segmentation with initial/final reordering and
+  the Indic feature sequence, and AAT `morx` + Apple `kern` format-1 state
+  machines for AAT-only fonts (GeezaPro). HarfBuzz-free; limits (no Unicode
+  decomposition, no Khmer/Myanmar/USE, horizontal complex shaping only, no
+  `mort`/`kerx`, OpenType preferred over `morx` on dual-layout fonts) are
+  documented in `sfnt::shape::text`.
 * `sfnt::testing` (feature `testing`) — synthetic font builders for tests.
 
 C ABI additions (ABI version 3, additive op codes): `OP_FACE_FACTS` (17),

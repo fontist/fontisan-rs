@@ -198,15 +198,16 @@ fn gpos_variation_device_delta_matches_reference() {
 
     // Normalized wght = 9995/16384 (design wght=700 after avar): the pair's
     // VariationIndex device (outer 20, inner 1748) evaluates to +6.10046,
-    // rounded to +6 -> 258 + 6 = 264.
+    // rounded to +6, and HVAR advance deltas add +13 / +92 to the two glyphs'
+    // hmtx advances (268 + 13 - 10 + 6 = 277; 905 + 92 = 997, as HarfBuzz).
     let varied = font
         .shape(
             &glyphs,
             &base.clone().with_variations(vec![0.610_046_4, 0.0]),
         )
         .unwrap();
-    assert_eq!(varied.glyphs[0].x_advance, 264);
-    assert_eq!(varied.glyphs[1].x_advance, 905);
+    assert_eq!(varied.glyphs[0].x_advance, 277);
+    assert_eq!(varied.glyphs[1].x_advance, 997);
 
     // All-zero normalized coordinates behave like the default instance.
     let zero = font

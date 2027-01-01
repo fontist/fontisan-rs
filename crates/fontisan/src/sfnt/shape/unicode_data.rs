@@ -50,11 +50,7 @@ fn range_lookup_u8(table: &[(u32, u8)], cp: u32, default: u8) -> u8 {
             hi = mid;
         }
     }
-    if lo == 0 {
-        default
-    } else {
-        table[lo - 1].1
-    }
+    if lo == 0 { default } else { table[lo - 1].1 }
 }
 
 fn range_lookup_u16(table: &[(u32, u16)], cp: u32, default: u16) -> u16 {
@@ -68,14 +64,11 @@ fn range_lookup_u16(table: &[(u32, u16)], cp: u32, default: u16) -> u16 {
             hi = mid;
         }
     }
-    if lo == 0 {
-        default
-    } else {
-        table[lo - 1].1
-    }
+    if lo == 0 { default } else { table[lo - 1].1 }
 }
 
 /// General_Category (HarfBuzz codes: Cf=1, Lo=7, Mn=12, Zs=29).
+#[rustfmt::skip]
 pub(crate) static GENERAL_CATEGORY: &[(u32, u8)] = &[
     (0x0000, 0), (0x0020, 29), (0x0021, 21), (0x0024, 23), (0x0025, 21), (0x0028, 22),
     (0x0029, 18), (0x002A, 21), (0x002B, 25), (0x002C, 21), (0x002D, 17), (0x002E, 21),
@@ -783,6 +776,7 @@ pub(crate) fn is_mark(cp: u32) -> bool {
 }
 
 /// Joining_Type by codepoint.
+#[rustfmt::skip]
 pub(crate) static JOINING_TYPE: &[(u32, u8)] = &[
     (0x0000, 0), (0x00AD, 6), (0x00AE, 0), (0x0300, 6), (0x0370, 0), (0x0483, 6),
     (0x048A, 0), (0x0591, 6), (0x05BE, 0), (0x05BF, 6), (0x05C0, 0), (0x05C1, 6),
@@ -942,6 +936,7 @@ pub(crate) static JOINING_TYPE: &[(u32, u8)] = &[
 ];
 
 /// Canonical_Combining_Class (0 where absent).
+#[rustfmt::skip]
 pub(crate) static COMBINING_CLASS: &[(u32, u8)] = &[
     (0x0000, 0), (0x0300, 230), (0x0315, 232), (0x0316, 220), (0x031A, 232), (0x031B, 216),
     (0x031C, 220), (0x0321, 202), (0x0323, 220), (0x0327, 202), (0x0329, 220), (0x0334, 1),
@@ -1059,6 +1054,7 @@ pub(crate) fn joining_type(cp: u32) -> u8 {
 }
 
 /// Indic syllabic category (low byte) and position (high byte).
+#[rustfmt::skip]
 pub(crate) static INDIC_CATEGORIES: &[(u32, u16)] = &[
     (0x0000, 3584), (0x002D, 1034), (0x002E, 3584), (0x0030, 1034), (0x003A, 3584), (0x00A0, 1034),
     (0x00A1, 3584), (0x00B2, 3385), (0x00B4, 3584), (0x00D7, 1034), (0x00D8, 3584), (0x0900, 3336),
@@ -1152,6 +1148,7 @@ pub(crate) fn indic_categories(cp: u32) -> (u8, u8) {
 }
 
 /// The standard modified combining-class permutation, indexed by ccc.
+#[rustfmt::skip]
 pub(crate) static MODIFIED_COMBINING_CLASS: [u8; 256] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 22, 15, 16, 17, 23, 18,
     19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32,

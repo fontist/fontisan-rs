@@ -43,10 +43,6 @@ impl CharItem {
         }
     }
 
-    pub fn is_mark(&self) -> bool {
-        unicode_data::is_mark(self.cp)
-    }
-
     pub fn general_category(&self) -> u8 {
         unicode_data::general_category(self.cp)
     }
@@ -123,7 +119,6 @@ const ARABIC_MODIFIER_MARKS: &[u32] = &[
 /// combining marks at class 220 or 230 move to the front of their class run
 /// (and merge clusters), so they stay attached to the right glyph.
 fn reorder_marks_arabic(items: &mut [CharItem], start: usize, end: usize) {
-    let mut start = start;
     let mut i = start;
     for cc in [220u8, 230] {
         while i < end && items[i].ccc < cc {
@@ -136,10 +131,7 @@ fn reorder_marks_arabic(items: &mut [CharItem], start: usize, end: usize) {
             continue;
         }
         let mut j = i;
-        while j < end
-            && items[j].ccc == cc
-            && ARABIC_MODIFIER_MARKS.contains(&items[j].cp)
-        {
+        while j < end && items[j].ccc == cc && ARABIC_MODIFIER_MARKS.contains(&items[j].cp) {
             j += 1;
         }
         if i == j {
@@ -259,10 +251,16 @@ mod tests {
     fn clusters_merge_marks_into_the_base_unless_split() {
         let mut v = items("q\u{0301}\u{0308}");
         form_clusters(&mut v, false);
-        assert_eq!(v.iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(
+            v.iter().map(|i| i.cluster).collect::<Vec<_>>(),
+            vec![0, 0, 0]
+        );
         let mut v = items("q\u{0301}\u{0308}");
         form_clusters(&mut v, true);
-        assert_eq!(v.iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![0, 1, 3]);
+        assert_eq!(
+            v.iter().map(|i| i.cluster).collect::<Vec<_>>(),
+            vec![0, 1, 3]
+        );
     }
 
     #[test]

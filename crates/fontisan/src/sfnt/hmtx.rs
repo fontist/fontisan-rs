@@ -118,6 +118,49 @@ impl Font<'_> {
     }
 }
 
+/// Borrowed advance-width lookup over the `hmtx` table: the same values
+/// [`Hmtx::advance_width`] gives after a successful parse, without allocating
+/// the per-glyph metric vectors on every shape call. `None` when the table
+/// would fail `Hmtx::parse` (absent, bad counts, short records).
+pub(crate) struct HmtxAdvance<'a> {
+    data: &'a [u8],
+    long_metrics: u16,
+    num_glyphs: u16,
+}
+
+impl<'a> HmtxAdvance<'a> {
+    pub(crate) fn for_font(font: &'a Font<'_>) -> Option<Self> {
+        let hhea = font.hhea().ok().flatten()?;
+        let maxp = font.maxp().ok().flatten()?;
+        let number_of_h_metrics = hhea.number_of_h_metrics;
+        let num_glyphs = maxp.num_glyphs;
+        if number_of_h_metrics < 1 || num_glyphs < 1 || number_of_h_metrics > num_glyphs {
+            return None;
+        }
+        let data = font.table_data("hmtx")?;
+        let needed = usize::from(number_of_h_metrics) * 4
+            + (usize::from(num_glyphs) - usize::from(number_of_h_metrics)) * 2;
+        if data.len() < needed {
+            return None;
+        }
+        Some(Self {
+            data,
+            long_metrics: number_of_h_metrics,
+            num_glyphs,
+        })
+    }
+
+    pub(crate) fn advance_width(&self, glyph_id: u32) -> Option<u16> {
+        if glyph_id >= u32::from(self.num_glyphs) {
+            return None;
+        }
+        let index = (glyph_id as usize).min(usize::from(self.long_metrics) - 1);
+        let at = index * 4;
+        let b = self.data.get(at..at + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

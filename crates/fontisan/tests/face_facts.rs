@@ -285,7 +285,23 @@ fn canonical_face_facts_json_matches_ruby_schema_goldens() {
         // Traits and coverage are present (the Ruby Reference.facts fields).
         assert!(got["traits"]["weight"].is_i64());
         assert!(got["traits"]["italic"].is_boolean());
-        assert!(got["coverage"]["codepoints"].as_u64().unwrap() > 0);
+        let codepoints = got["coverage"]["codepoints"].as_u64().unwrap();
+        assert!(codepoints > 0);
+        // Coverage ranges are additive: sorted inclusive [start, end] pairs
+        // from the best Unicode cmap (format 12 aware) that cover the count.
+        let ranges: Vec<(u64, u64)> = got["coverage"]["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r[0].as_u64().unwrap(), r[1].as_u64().unwrap()))
+            .collect();
+        assert!(!ranges.is_empty());
+        assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0));
+        assert_eq!(
+            ranges.iter().map(|&(s, e)| e - s + 1).sum::<u64>(),
+            codepoints
+        );
+        assert_eq!(got.get("coverage").unwrap().get("ranges_truncated"), None);
     }
 }
 
@@ -303,11 +319,26 @@ fn traits_and_coverage_on_corpus_fonts() {
         }
     );
     assert_eq!(font.codepoint_count(), 1614);
+    assert_eq!(font.coverage_ranges().first(), Some(&(32, 126)));
+    assert_eq!(
+        font.coverage_ranges()
+            .iter()
+            .map(|&(s, e)| (e - s + 1) as usize)
+            .sum::<usize>(),
+        1614
+    );
     // Noto Sans JP: 16,732 mapped codepoints (the Ruby golden's count).
     let jp = std::fs::read(font_path(&corpus, "NotoSansJP-Regular.otf")).unwrap();
     let font = Font::from_bytes(&jp).unwrap();
     assert_eq!(font.traits().weight, 400);
     assert_eq!(font.codepoint_count(), 16732);
+    assert_eq!(
+        font.coverage_ranges()
+            .iter()
+            .map(|&(s, e)| (e - s + 1) as usize)
+            .sum::<usize>(),
+        16732
+    );
     // Face index is stored on the loaded face.
     let ttc = std::fs::read(font_path(&corpus, "TestTTC.ttc")).unwrap();
     let face1 = Font::load(&ttc, 1, Options::default()).unwrap();

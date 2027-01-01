@@ -574,6 +574,17 @@ def box_units(pair):
     return None if pair is None else [ruby_round(float(pair[0])), ruby_round(float(pair[1]))]
 
 
+def coverage_ranges(t):
+    cps = sorted(t.getBestCmap())
+    ranges = []
+    for cp in cps:
+        if ranges and ranges[-1][1] + 1 == cp:
+            ranges[-1][1] = cp
+        else:
+            ranges.append([cp, cp])
+    return ranges
+
+
 def canonical_facts(t, fmt, names, kind, group, line, vert, feats):
     o = t["OS/2"]
     h = t["head"]
@@ -628,7 +639,10 @@ def canonical_facts(t, fmt, names, kind, group, line, vert, feats):
         "variable": fvar is not None,
         "axes": axes,
         "named_instance_count": len(fvar.instances) if fvar else 0,
-        "coverage": {"codepoints": len(t.getBestCmap())},
+        "coverage": {
+            "codepoints": len(t.getBestCmap()),
+            "ranges": coverage_ranges(t),
+        },
     }
 
 

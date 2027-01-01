@@ -7,14 +7,17 @@ use super::super::layout::Tag;
 use super::varstore::VarStore;
 use super::{ShapeOptions, ShapeTableInfo, TableKind};
 
+#[inline]
 pub(super) fn u16_at(d: &[u8], o: usize) -> Option<u16> {
     d.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
+#[inline]
 pub(super) fn i16_at(d: &[u8], o: usize) -> Option<i16> {
     u16_at(d, o).map(|v| v as i16)
 }
 
+#[inline]
 pub(super) fn u32_at(d: &[u8], o: usize) -> Option<u32> {
     d.get(o..o + 4)
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -22,6 +25,7 @@ pub(super) fn u32_at(d: &[u8], o: usize) -> Option<u32> {
 
 /// The coverage index of `glyph` in a Coverage table (format 1 or 2), or
 /// `None` when it is not covered or the table is malformed.
+#[inline]
 pub(super) fn coverage_index(cov: &[u8], glyph: u16) -> Option<usize> {
     match u16_at(cov, 0)? {
         1 => {
@@ -67,16 +71,9 @@ pub(super) fn coverage_index(cov: &[u8], glyph: u16) -> Option<usize> {
     }
 }
 
-/// Coverage index from an offset relative to the start of `base`.
-pub(super) fn coverage_index_at(base: &[u8], offset: u16, glyph: u16) -> Option<usize> {
-    if offset == 0 {
-        return None;
-    }
-    coverage_index(base.get(usize::from(offset)..)?, glyph)
-}
-
 /// A coverage slice at `offset` relative to `base`, if the offset is non-zero
 /// and in range.
+#[inline]
 pub(super) fn coverage_slice(base: &[u8], offset: u16) -> Option<&[u8]> {
     if offset == 0 {
         return None;
@@ -86,6 +83,7 @@ pub(super) fn coverage_slice(base: &[u8], offset: u16) -> Option<&[u8]> {
 
 /// Parse a ClassDef at `offset` relative to `base`. `Ok(None)` means the offset
 /// is zero (all glyphs in class 0); `Err(())` means the table is malformed.
+#[inline]
 pub(super) fn class_def_at(base: &[u8], offset: u16) -> Result<Option<ClassDef>, ()> {
     if offset == 0 {
         return Ok(None);
@@ -95,6 +93,7 @@ pub(super) fn class_def_at(base: &[u8], offset: u16) -> Result<Option<ClassDef>,
 }
 
 /// `ClassDef#class_of` with a binary search on format 2 ranges.
+#[inline]
 pub(super) fn class_of(class_def: Option<&ClassDef>, glyph: u16) -> u16 {
     let Some(cd) = class_def else {
         return 0;
@@ -277,6 +276,15 @@ impl LookupProps {
         self.flag & 0x0001 != 0
     }
 
+    /// Whether the lookup flags can skip any glyph at all (ignore base /
+    /// ligature / mark, mark filtering set or mark attachment type). A lookup
+    /// with none of those bits set skips nothing, so the per-glyph skip check
+    /// is unnecessary.
+    #[inline]
+    pub(super) fn skips_glyphs(&self) -> bool {
+        self.flag & 0xFF1E != 0
+    }
+
     fn mark_attach_type(&self) -> u8 {
         (self.flag >> 8) as u8
     }
@@ -284,6 +292,7 @@ impl LookupProps {
 
 /// Whether a glyph with the given internal class is skipped when matching
 /// under `props` (HarfBuzz `check_glyph_property` / `match_properties_mark`).
+#[inline]
 pub(super) fn glyph_skipped(gdef: &GdefInfo, glyph: u16, class: u8, props: LookupProps) -> bool {
     let ignore = props.flag & 0x000E;
     let class_bit = match class {
@@ -426,54 +435,54 @@ pub(super) enum Matcher<'a> {
     Coverage(&'a [u8]),
 }
 
-impl Matcher<'_> {
-    pub(super) fn matches(&self, glyph: u16) -> bool {
-        match self {
-            Self::Glyph(want) => *want == glyph,
-            Self::Class(def, want) => class_of(*def, glyph) == *want,
-            Self::Coverage(cov) => coverage_index(cov, glyph).is_some(),
+/// Lookup-list bytes and offsets for the feature tables.
+pub(super) struct FeatureRecord {
+    pub(super) tag: Tag,
+    pub(super) offset: u16,
+}
+
+pub(super) fn feature_record(
+    feature_list: &[u8],
+    count: usize,
+    index: u16,
+) -> Option<FeatureRecord> {
+    let index = usize::from(index);
+    if index >= count {
+        return None;
+    }
+    let at = 2 + index * 6;
+    let r = feature_list.get(at..at + 6)?;
+    Some(FeatureRecord {
+        tag: [r[0], r[1], r[2], r[3]],
+        offset: u16::from_be_bytes([r[4], r[5]]),
+    })
+}
+
+/// Append a Feature table's lookup indices (`featureParamsOffset` skipped),
+/// keeping only indices inside the LookupList.
+pub(super) fn append_feature_lookups(feature: &[u8], lookup_count: u16, out: &mut Vec<u16>) {
+    let Some(count) = u16_at(feature, 2).map(usize::from) else {
+        return;
+    };
+    let Some(run) = feature.get(4..4 + count.checked_mul(2).unwrap_or(0)) else {
+        return;
+    };
+    for r in run.chunks_exact(2) {
+        let lookup = u16::from_be_bytes([r[0], r[1]]);
+        if lookup < lookup_count {
+            out.push(lookup);
         }
     }
 }
 
-/// Lookup-list bytes and offsets for the feature tables.
-struct FeatureRecord {
-    tag: Tag,
-    offset: u16,
-}
-
-fn read_feature_records(feature_list: &[u8]) -> Option<Vec<FeatureRecord>> {
-    let count = usize::from(u16_at(feature_list, 0)?);
-    let run = feature_list.get(2..2 + count.checked_mul(6)?)?;
-    Some(
-        run.chunks_exact(6)
-            .map(|r| FeatureRecord {
-                tag: [r[0], r[1], r[2], r[3]],
-                offset: u16::from_be_bytes([r[4], r[5]]),
-            })
-            .collect(),
-    )
-}
-
-/// A Feature table's lookup indices (`featureParamsOffset` skipped).
-fn read_feature_lookups(feature: &[u8]) -> Option<Vec<u16>> {
-    let count = usize::from(u16_at(feature, 2)?);
-    let run = feature.get(4..4 + count.checked_mul(2)?)?;
-    Some(
-        run.chunks_exact(2)
-            .map(|r| u16::from_be_bytes([r[0], r[1]]))
-            .collect(),
-    )
-}
-
 /// Resolve one feature index through FeatureVariations: the first matching
 /// variation record selects its FeatureTableSubstitution entry for
-/// `feature_index`, when present.
-pub(super) fn varied_feature_lookups(
-    layout: &LayoutTableInfo<'_>,
+/// `feature_index`, when present. Returns the substituted Feature table.
+pub(super) fn varied_feature_lookups<'a>(
+    layout: &LayoutTableInfo<'a>,
     feature_index: u16,
     coords: &[i32],
-) -> Option<Vec<u16>> {
+) -> Option<&'a [u8]> {
     if layout.minor_version < 1 || layout.feature_variations_offset == 0 {
         return None;
     }
@@ -537,7 +546,7 @@ fn conditions_match(fv: &[u8], offset: usize, coords: &[i32]) -> bool {
     true
 }
 
-fn feature_substitution(fv: &[u8], offset: usize, feature_index: u16) -> Option<Vec<u16>> {
+fn feature_substitution(fv: &[u8], offset: usize, feature_index: u16) -> Option<&[u8]> {
     if offset == 0 {
         return None;
     }
@@ -553,8 +562,7 @@ fn feature_substitution(fv: &[u8], offset: usize, feature_index: u16) -> Option<
             continue;
         }
         let off = u32::from_be_bytes([rec[2], rec[3], rec[4], rec[5]]) as usize;
-        let feature = subst.get(off..)?;
-        return read_feature_lookups(feature);
+        return subst.get(off..);
     }
     None
 }
@@ -632,26 +640,28 @@ pub(super) fn resolve_layout(
     let Some(feature_list) = layout.feature_list() else {
         return info;
     };
-    let Some(feature_records) = read_feature_records(feature_list) else {
+    let Some(feature_count) = u16_at(feature_list, 0).map(usize::from) else {
         return info;
     };
+    if feature_list
+        .get(2..2usize.saturating_add(feature_count.saturating_mul(6)))
+        .is_none()
+    {
+        return info;
+    }
     let lookup_count = layout.lookup_list().map(|(_, c)| c).unwrap_or(0);
 
-    let feature_lookups = |index: u16| -> Vec<u16> {
-        let Some(rec) = feature_records.get(usize::from(index)) else {
-            return vec![];
+    let feature_lookups = |index: u16, out: &mut Vec<u16>| {
+        let Some(rec) = feature_record(feature_list, feature_count, index) else {
+            return;
         };
         let Some(table) = feature_list.get(usize::from(rec.offset)..) else {
-            return vec![];
+            return;
         };
-        let default_lookups = read_feature_lookups(table).unwrap_or_default();
         match varied_feature_lookups(&layout, index, coords) {
-            Some(varied) => varied,
-            None => default_lookups,
+            Some(varied) => append_feature_lookups(varied, lookup_count, out),
+            None => append_feature_lookups(table, lookup_count, out),
         }
-        .into_iter()
-        .filter(|&l| l < lookup_count)
-        .collect()
     };
 
     let user_setting = |tag: &Tag| -> Option<bool> {
@@ -670,22 +680,22 @@ pub(super) fn resolve_layout(
     // The required feature always applies, even when a user setting disables
     // its tag.
     if required_index != 0xFFFF {
-        if let Some(rec) = feature_records.get(usize::from(required_index)) {
+        if let Some(rec) = feature_record(feature_list, feature_count, required_index) {
             let tag = rec.tag;
             if !seen_tags.contains(&tag) {
                 seen_tags.push(tag);
                 info.features.push(tag);
                 if tag == *b"rvrn" {
-                    rvrn_lookups.extend(feature_lookups(required_index));
+                    feature_lookups(required_index, &mut rvrn_lookups);
                 } else {
-                    lookups.extend(feature_lookups(required_index));
+                    feature_lookups(required_index, &mut lookups);
                 }
             }
         }
     }
     for chunk in feature_indices_bytes.chunks_exact(2) {
         let index = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let Some(rec) = feature_records.get(usize::from(index)) else {
+        let Some(rec) = feature_record(feature_list, feature_count, index) else {
             continue;
         };
         let tag = rec.tag;
@@ -699,9 +709,9 @@ pub(super) fn resolve_layout(
         }
         info.features.push(tag);
         if tag == *b"rvrn" {
-            rvrn_lookups.extend(feature_lookups(index));
+            feature_lookups(index, &mut rvrn_lookups);
         } else {
-            lookups.extend(feature_lookups(index));
+            feature_lookups(index, &mut lookups);
         }
     }
     // HarfBuzz's vertical shaping enables `vert` with a global search: the
@@ -714,11 +724,14 @@ pub(super) fn resolve_layout(
             .find(|f| f.tag == *b"vert")
             .is_none_or(|f| f.enabled);
         if vert_enabled {
-            if let Some(index) = feature_records.iter().position(|r| r.tag == *b"vert") {
+            if let Some(index) = (0..feature_count).find(|&i| {
+                feature_record(feature_list, feature_count, i as u16)
+                    .is_some_and(|r| r.tag == *b"vert")
+            }) {
                 let tag = *b"vert";
                 seen_tags.push(tag);
                 info.features.push(tag);
-                lookups.extend(feature_lookups(index as u16));
+                feature_lookups(index as u16, &mut lookups);
             }
         }
     }
@@ -745,14 +758,7 @@ pub(super) fn resolve_layout(
 fn select_script(script_list: &[u8], requested: Option<Tag>) -> Option<(Tag, u16)> {
     let count = usize::from(u16_at(script_list, 0)?);
     let run = script_list.get(2..2 + count.checked_mul(6)?)?;
-    let mut candidates: Vec<Tag> = Vec::with_capacity(5);
-    if let Some(tag) = requested {
-        candidates.push(tag);
-    }
-    candidates.push(*b"DFLT");
-    candidates.push(*b"dflt");
-    candidates.push(*b"latn");
-    for want in candidates {
+    for want in requested.into_iter().chain([*b"DFLT", *b"dflt", *b"latn"]) {
         for rec in run.chunks_exact(6) {
             let tag = [rec[0], rec[1], rec[2], rec[3]];
             if tag == want {

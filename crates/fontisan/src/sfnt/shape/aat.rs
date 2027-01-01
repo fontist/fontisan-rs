@@ -1,5 +1,5 @@
-//! AAT layout for fonts without OpenType GSUB/GPOS: `morx` morphological
-//! substitution and `kern` state-machine kerning (plus format 0 pairs).
+//! AAT layout for fonts without OpenType GSUB/GPOS: `morx`/`mort`
+//! morphological substitution and `kern` state-machine kerning.
 //!
 //! The `morx` table chains carry feature-flag sets and subtables. Each
 //! subtable is an extended state table (rearrangement, contextual, ligature,
@@ -8,13 +8,16 @@
 //! it) and modifies glyphs in place. Deleted glyphs (`0xFFFF`) are removed at
 //! the end with HarfBuzz's cluster merging.
 //!
+//! `mort` chains use legacy state tables with the same subtable kinds.
+//!
 //! `kern` kerning handles the Apple version 1 format-1 state machines
 //! (horizontal and cross-stream), which is what GeezaPro and the other macOS
-//! AAT fonts use; OpenType-format `kern` (version 0) is not applied here
-//! (fonts with OpenType layout go through GPOS instead).
+//! AAT fonts use; simple format 0/2/3 subtables and OpenType-format `kern`
+//! (version 0) are not applied here (fonts with OpenType layout go through
+//! GPOS instead).
 //!
-//! Fonts with OpenType GSUB/GPOS use the OpenType shapers, not `morx` (a
-//! documented divergence from HarfBuzz's morx-first rule; see
+//! Fonts with OpenType GSUB/GPOS use the OpenType shapers, not `morx`/`mort`
+//! (a documented divergence from HarfBuzz's morx-first rule; see
 //! [`super::text`]).
 
 use super::complex::ComplexRun;
@@ -109,12 +112,10 @@ impl AatLookup<'_> {
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let g = u16_at(ents, mid * 4)?;
-                    if g < gid {
-                        lo = mid + 1;
-                    } else if g > gid {
-                        hi = mid;
-                    } else {
-                        return u16_at(ents, mid * 4 + 2);
+                    match g.cmp(&gid) {
+                        core::cmp::Ordering::Less => lo = mid + 1,
+                        core::cmp::Ordering::Greater => hi = mid,
+                        core::cmp::Ordering::Equal => return u16_at(ents, mid * 4 + 2),
                     }
                 }
                 None
@@ -256,7 +257,9 @@ impl<'a> Machine<'a> {
         if class >= self.n_classes {
             class = 1; // OUT_OF_BOUNDS
         }
-        let state_ix = usize::from(state).checked_mul(self.n_classes)?.checked_add(class)?;
+        let state_ix = usize::from(state)
+            .checked_mul(self.n_classes)?
+            .checked_add(class)?;
         let (entry_ix, legacy) = match self.legacy_state_offset {
             None => (usize::from(u16_at(self.state_array, state_ix * 2)?), false),
             Some(_) => (usize::from(*self.state_array.get(state_ix)?), true),
@@ -311,9 +314,6 @@ impl AatBuffer {
             pos: 0,
             reversed: false,
         }
-    }
-    fn len(&self) -> usize {
-        self.seq.len()
     }
     fn cur(&self) -> Option<AatGlyph> {
         self.seq.get(self.pos).copied()
@@ -548,28 +548,24 @@ impl MorphDriver for RearrangementDriver {
             cluster: 0,
             deleted: false,
         }; 4];
-        for i in 0..l {
-            tmp[i] = buf.seq[self.start + i];
-        }
-        for i in 0..r {
-            tmp[2 + i] = buf.seq[self.end - r + i];
-        }
+        tmp[..l].copy_from_slice(&buf.seq[self.start..self.start + l]);
+        tmp[2..2 + r].copy_from_slice(&buf.seq[self.end - r..self.end]);
         let middle = range - l - r;
-        if l > r {
-            for i in 0..middle {
-                buf.seq[self.start + r + i] = buf.seq[self.start + l + i];
+        match l.cmp(&r) {
+            core::cmp::Ordering::Greater => {
+                for i in 0..middle {
+                    buf.seq[self.start + r + i] = buf.seq[self.start + l + i];
+                }
             }
-        } else if l < r {
-            for i in (0..middle).rev() {
-                buf.seq[self.start + r + i] = buf.seq[self.start + l + i];
+            core::cmp::Ordering::Less => {
+                for i in (0..middle).rev() {
+                    buf.seq[self.start + r + i] = buf.seq[self.start + l + i];
+                }
             }
+            core::cmp::Ordering::Equal => {}
         }
-        for i in 0..r {
-            buf.seq[self.start + i] = tmp[2 + i];
-        }
-        for i in 0..l {
-            buf.seq[self.end - l + i] = tmp[i];
-        }
+        buf.seq[self.start..self.start + r].copy_from_slice(&tmp[2..2 + r]);
+        buf.seq[self.end - l..self.end].copy_from_slice(&tmp[..l]);
         if reverse_l && self.end >= 2 && self.end - 2 >= self.start {
             buf.seq.swap(self.end - 1, self.end - 2);
         }
@@ -584,13 +580,25 @@ impl MorphDriver for RearrangementDriver {
 struct ContextualDriver<'a> {
     payload: &'a [u8],
     lookups_offset: usize,
+    /// mort contextual entries hold signed word offsets into the substitution
+    /// array; morx entries hold lookup indices.
+    mort: bool,
     mark_set: bool,
     mark: usize,
 }
 
 impl ContextualDriver<'_> {
-    fn replacement(&self, index: u16, glyph: u16) -> Option<u16> {
-        let rel = u32_at(self.payload, self.lookups_offset + usize::from(index) * 4)? as usize;
+    fn replacement(&self, arg: u16, glyph: u16) -> Option<u16> {
+        if self.mort {
+            let offset = i32::from(arg as i16);
+            let word = offset.checked_add(i32::from(glyph))?;
+            if word < 0 {
+                return None;
+            }
+            let byte = usize::try_from(word).ok()?.checked_mul(2)?;
+            return u16_at(self.payload, byte).filter(|&g| g != 0);
+        }
+        let rel = u32_at(self.payload, self.lookups_offset + usize::from(arg) * 4)? as usize;
         let table = self.payload.get(self.lookups_offset + rel..)?;
         AatLookup { data: table }.value(glyph)
     }
@@ -605,19 +613,29 @@ impl MorphDriver for ContextualDriver<'_> {
         if buf.pos == buf.seq.len() && !self.mark_set {
             return;
         }
-        let mark_index = entry.payload_u16(0);
-        let current_index = entry.payload_u16(1);
-        if mark_index != 0xFFFF {
+        let mark_arg = entry.payload_u16(0);
+        let current_arg = entry.payload_u16(1);
+        let mark_action = if self.mort {
+            mark_arg != 0
+        } else {
+            mark_arg != 0xFFFF
+        };
+        let current_action = if self.mort {
+            current_arg != 0
+        } else {
+            current_arg != 0xFFFF
+        };
+        if mark_action {
             if let Some(gid) = buf.seq.get(self.mark).map(|g| g.gid) {
-                if let Some(r) = self.replacement(mark_index, gid) {
+                if let Some(r) = self.replacement(mark_arg, gid) {
                     buf.replace_inplace(self.mark, r);
                 }
             }
         }
-        if current_index != 0xFFFF && !buf.seq.is_empty() {
+        if current_action && !buf.seq.is_empty() {
             let idx = buf.pos.min(buf.seq.len() - 1);
             if let Some(gid) = buf.seq.get(idx).map(|g| g.gid) {
-                if let Some(r) = self.replacement(current_index, gid) {
+                if let Some(r) = self.replacement(current_arg, gid) {
                     buf.replace_inplace(idx, r);
                 }
             }
@@ -699,36 +717,77 @@ impl MorphDriver for InsertionDriver<'_> {
             } else {
                 end + count
             };
-            if !buf.move_to(target) {
-                return;
-            }
+            buf.move_to(target);
         }
     }
 }
 
 // --- Ligature --------------------------------------------------------------
 
+enum LigatureTables<'a> {
+    Morx {
+        actions: &'a [u8],
+        components: &'a [u8],
+        ligatures: &'a [u8],
+    },
+    Mort {
+        payload: &'a [u8],
+    },
+}
+
 struct LigatureDriver<'a> {
-    actions: &'a [u8],
-    components: &'a [u8],
-    ligatures: &'a [u8],
+    tables: LigatureTables<'a>,
     match_length: usize,
     match_positions: [usize; 64],
 }
 
 impl LigatureDriver<'_> {
+    fn action_start(&self, entry: &Entry) -> Option<usize> {
+        match self.tables {
+            LigatureTables::Morx { .. } => {
+                (entry.flags & 0x2000 != 0).then(|| usize::from(entry.payload_u16(0)))
+            }
+            LigatureTables::Mort { .. } => {
+                let offset = entry.flags & 0x3FFF;
+                (offset != 0).then_some(usize::from(offset))
+            }
+        }
+    }
     fn action(&self, index: usize) -> Option<u32> {
-        u32_at(self.actions, index * 4)
+        match self.tables {
+            LigatureTables::Morx { actions, .. } => u32_at(actions, index * 4),
+            LigatureTables::Mort { payload } => u32_at(payload, index),
+        }
+    }
+    fn next_action(&self, index: usize) -> usize {
+        match self.tables {
+            LigatureTables::Morx { .. } => index + 1,
+            LigatureTables::Mort { .. } => index + 4,
+        }
     }
     fn component(&self, glyph: u32, offset: i32) -> Option<u16> {
-        let index = i64::from(glyph) + i64::from(offset);
-        if index < 0 {
-            return None;
+        match self.tables {
+            LigatureTables::Morx { components, .. } => {
+                let index = i64::from(glyph) + i64::from(offset);
+                if index < 0 {
+                    return None;
+                }
+                u16_at(components, usize::try_from(index).ok()? * 2)
+            }
+            LigatureTables::Mort { payload } => {
+                let word = i32::try_from(glyph).ok()?.checked_add(offset)?;
+                let byte = usize::try_from(word).ok()?.checked_mul(2)?;
+                u16_at(payload, byte)
+            }
         }
-        u16_at(self.components, usize::try_from(index).ok()? * 2)
     }
     fn ligature(&self, index: u32) -> Option<u16> {
-        u16_at(self.ligatures, usize::try_from(index).ok()? * 2)
+        match self.tables {
+            LigatureTables::Morx { ligatures, .. } => {
+                u16_at(ligatures, usize::try_from(index).ok()? * 2)
+            }
+            LigatureTables::Mort { payload } => u16_at(payload, usize::try_from(index).ok()?),
+        }
     }
 }
 
@@ -747,10 +806,9 @@ impl MorphDriver for LigatureDriver<'_> {
             self.match_positions[self.match_length % 64] = buf.pos;
             self.match_length += 1;
         }
-        if entry.flags & 0x2000 == 0 {
+        let Some(mut action_idx) = self.action_start(entry) else {
             return;
-        }
-        let mut action_idx = usize::from(entry.payload_u16(0));
+        };
         let end = buf.pos;
         if self.match_length == 0 || buf.pos >= buf.seq.len() {
             return;
@@ -800,7 +858,7 @@ impl MorphDriver for LigatureDriver<'_> {
                 }
                 buf.merge_out_clusters(self.match_positions[cursor % 64], buf.pos);
             }
-            action_idx += 1;
+            action_idx = self.next_action(action_idx);
             if action & 0x8000_0000 != 0 {
                 break;
             }
@@ -903,6 +961,7 @@ fn apply_morx(
                         let mut driver = ContextualDriver {
                             payload,
                             lookups_offset,
+                            mort: false,
                             mark_set: false,
                             mark: 0,
                         };
@@ -915,9 +974,11 @@ fn apply_morx(
                     let ligs_off = u32_at(payload, 24).unwrap_or(0) as usize;
                     if let Some(machine) = Machine::extended(payload, 6) {
                         let mut driver = LigatureDriver {
-                            actions: payload.get(actions_off..).unwrap_or(&[]),
-                            components: payload.get(comps_off..).unwrap_or(&[]),
-                            ligatures: payload.get(ligs_off..).unwrap_or(&[]),
+                            tables: LigatureTables::Morx {
+                                actions: payload.get(actions_off..).unwrap_or(&[]),
+                                components: payload.get(comps_off..).unwrap_or(&[]),
+                                ligatures: payload.get(ligs_off..).unwrap_or(&[]),
+                            },
                             match_length: 0,
                             match_positions: [0; 64],
                         };
@@ -962,6 +1023,147 @@ fn apply_morx(
 }
 
 // ---------------------------------------------------------------------------
+// mort
+// ---------------------------------------------------------------------------
+
+fn apply_mort(
+    mort: &[u8],
+    buf: &mut AatBuffer,
+    rtl: bool,
+    ops: &mut usize,
+    max_ops: usize,
+) -> Result<(), ShapeError> {
+    let Some(num_chains) = u32_at(mort, 4) else {
+        return Ok(());
+    };
+    let mut chain_at = 8usize;
+    for _ in 0..num_chains {
+        let Some(chain) = mort.get(chain_at..) else {
+            break;
+        };
+        let Some(default_flags) = u32_at(chain, 0) else {
+            break;
+        };
+        let Some(chain_len) = u32_at(chain, 4).map(|v| v as usize) else {
+            break;
+        };
+        let Some(feature_count) = u16_at(chain, 8).map(usize::from) else {
+            break;
+        };
+        let Some(subtable_count) = u16_at(chain, 10).map(usize::from) else {
+            break;
+        };
+        if chain_len == 0 || chain_len > chain.len() {
+            break;
+        }
+        let chain = chain.get(..chain_len).unwrap_or(chain);
+        let features_end = 12usize.saturating_add(feature_count.saturating_mul(12));
+        let mut sub_at = features_end;
+        if buf.reversed {
+            buf.reverse();
+        }
+        for _ in 0..subtable_count {
+            let Some(sub) = chain.get(sub_at..) else {
+                break;
+            };
+            let Some(length) = u16_at(sub, 0).map(usize::from) else {
+                break;
+            };
+            if length < 8 || length > sub.len() {
+                break;
+            }
+            let sub = &sub[..length];
+            let coverage = u16_at(sub, 2).unwrap_or(0);
+            let sub_feature_flags = u32_at(sub, 4).unwrap_or(0);
+            if sub_feature_flags & default_flags == 0 {
+                sub_at += length;
+                continue;
+            }
+            let is_all_directions = coverage & 0x2000 != 0;
+            let is_vertical = coverage & 0x8000 != 0;
+            if !is_all_directions && is_vertical {
+                sub_at += length;
+                continue;
+            }
+            let is_logical = coverage & 0x1000 != 0;
+            let is_backwards = coverage & 0x4000 != 0;
+            let reverse = if is_logical {
+                is_backwards
+            } else {
+                is_backwards != rtl
+            };
+            if reverse != buf.reversed {
+                buf.reverse();
+            }
+            let payload = &sub[8..];
+            let format = coverage & 0xFF;
+            match format {
+                0 => {
+                    if let Some(machine) = Machine::legacy(payload, 4) {
+                        let mut driver = RearrangementDriver { start: 0, end: 0 };
+                        drive(&machine, buf, &mut driver, ops, max_ops)?;
+                    }
+                }
+                1 => {
+                    if let Some(machine) = Machine::legacy(payload, 8) {
+                        let mut driver = ContextualDriver {
+                            payload,
+                            lookups_offset: 0,
+                            mort: true,
+                            mark_set: false,
+                            mark: 0,
+                        };
+                        drive(&machine, buf, &mut driver, ops, max_ops)?;
+                    }
+                }
+                2 => {
+                    if let Some(machine) = Machine::legacy(payload, 4) {
+                        let mut driver = LigatureDriver {
+                            tables: LigatureTables::Mort { payload },
+                            match_length: 0,
+                            match_positions: [0; 64],
+                        };
+                        drive(&machine, buf, &mut driver, ops, max_ops)?;
+                    }
+                }
+                4 => {
+                    let lookup = AatLookup { data: payload };
+                    for i in 0..buf.seq.len() {
+                        let gid = buf.seq[i].gid;
+                        if gid != 0xFFFF {
+                            if let Some(r) = lookup.value(gid) {
+                                buf.seq[i].gid = r;
+                                if r == 0xFFFF {
+                                    buf.seq[i].deleted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                5 => {
+                    let glyphs_off = u16_at(payload, 8).map(usize::from).unwrap_or(0);
+                    if let Some(machine) = Machine::legacy(payload, 8) {
+                        let mut driver = InsertionDriver {
+                            glyphs: payload.get(glyphs_off..).unwrap_or(&[]),
+                            mark: 0,
+                        };
+                        drive(&machine, buf, &mut driver, ops, max_ops)?;
+                    }
+                }
+                _ => {}
+            }
+            sub_at += length;
+        }
+        chain_at += chain_len;
+    }
+    if buf.reversed {
+        buf.reverse();
+    }
+    buf.remove_deleted();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // AAT kern (version 1, format 1 state machines)
 // ---------------------------------------------------------------------------
 
@@ -976,7 +1178,11 @@ struct KernGlyph {
     attach_chain: i32,
 }
 
-fn kern_class(machine: &Machine<'_>, cache: &mut std::collections::HashMap<u16, u16>, gid: u16) -> u16 {
+fn kern_class(
+    machine: &Machine<'_>,
+    cache: &mut std::collections::HashMap<u16, u16>,
+    gid: u16,
+) -> u16 {
     machine.class(cache, gid)
 }
 
@@ -1088,7 +1294,7 @@ fn propagate_kern_offsets(glyphs: &mut [KernGlyph], i: usize, nesting: usize) {
 
 fn apply_kern(
     kern: &[u8],
-    glyphs: &mut Vec<KernGlyph>,
+    glyphs: &mut [KernGlyph],
     rtl: bool,
     ops: &mut usize,
     max_ops: usize,
@@ -1171,12 +1377,7 @@ pub(crate) fn shape_run(run: &ComplexRun<'_, '_, '_>) -> Result<Vec<TextGlyph>, 
     let mut glyphs: Vec<AatGlyph> = items
         .iter()
         .map(|it| AatGlyph {
-            gid: run
-                .cmap
-                .get(&it.cp)
-                .copied()
-                .filter(|&g| g != 0)
-                .unwrap_or(0),
+            gid: (run.cmap)(it.cp),
             cluster: it.cluster,
             deleted: false,
         })
@@ -1192,12 +1393,12 @@ pub(crate) fn shape_run(run: &ComplexRun<'_, '_, '_>) -> Result<Vec<TextGlyph>, 
         let mut buf = AatBuffer::new(glyphs);
         apply_morx(morx, &mut buf, run.rtl, &mut ops, max_ops)?;
         glyphs = buf.seq;
+    } else if let Some(mort) = run.font.table_data("mort").filter(|d| !d.is_empty()) {
+        let mut buf = AatBuffer::new(glyphs);
+        apply_mort(mort, &mut buf, run.rtl, &mut ops, max_ops)?;
+        glyphs = buf.seq;
     }
-    let hmtx = (|| {
-        let hhea = run.font.hhea().ok().flatten()?;
-        let maxp = run.font.maxp().ok().flatten()?;
-        run.font.hmtx(hhea.number_of_h_metrics, maxp.num_glyphs).ok()
-    })();
+    let hmtx = super::super::hmtx::HmtxAdvance::for_font(run.font);
     let mut kern_glyphs: Vec<KernGlyph> = glyphs
         .iter()
         .map(|g| KernGlyph {

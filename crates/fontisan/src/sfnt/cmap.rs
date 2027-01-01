@@ -249,6 +249,361 @@ fn find(next: &mut [u32], mut x: u32) -> u32 {
     x
 }
 
+/// The encoding-record preference for the best Unicode cmap subtable:
+/// Windows UCS-4 and Unicode full (format 12) over Windows BMP (format 4),
+/// then the Unicode BMP encodings (`fontTools.getBestCmap` order).
+const BEST_PREFERENCE: [(u16, Option<u16>); 8] = [
+    (3, Some(10)),
+    (0, Some(6)),
+    (0, Some(4)),
+    (3, Some(1)),
+    (0, Some(3)),
+    (0, Some(2)),
+    (0, Some(1)),
+    (0, Some(0)),
+];
+
+/// Ranking of a candidate subtable for the best Unicode cmap: format 12
+/// subtables win over format 4 ones, then the [`BEST_PREFERENCE`] order,
+/// then any remaining record in record order.
+fn best_rank(platform: u16, encoding: u16, format: u16) -> (u8, u16, u8) {
+    let format_rank = match format {
+        12 => 0,
+        4 => 1,
+        _ => 2,
+    };
+    let pref = BEST_PREFERENCE
+        .iter()
+        .position(|&(p, e)| p == platform && e.is_none_or(|e| e == encoding))
+        .unwrap_or(BEST_PREFERENCE.len());
+    (format_rank, pref as u16, 0)
+}
+
+fn read_records(data: &[u8], num_tables: u16) -> Vec<Record> {
+    let mut out = Vec::new();
+    let mut off = 4;
+    for _ in 0..num_tables {
+        if off + 8 > data.len() {
+            break;
+        }
+        let d = &data[off..off + 8];
+        out.push(Record {
+            platform_id: u16::from_be_bytes([d[0], d[1]]),
+            encoding_id: u16::from_be_bytes([d[2], d[3]]),
+            offset: u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
+        });
+        off += 8;
+    }
+    out
+}
+
+fn raw_subtable<'a>(data: &'a [u8], r: &Record) -> Option<&'a [u8]> {
+    let off = r.offset as usize;
+    (off < data.len()).then(|| &data[off..])
+}
+
+/// The best Unicode cmap encoding record (`(record, subtable format)`) of raw
+/// `cmap` table bytes: format 12 `(0,4)` / `(3,10)` over format 4 `(3,1)`,
+/// both formats decoded by this module; `None` when no record holds a format 4
+/// or 12 subtable.
+fn best_record(data: &[u8]) -> Option<(Record, u16)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([data[2], data[3]]);
+    let mut best: Option<((u8, u16, u8), Record, u16)> = None;
+    for r in read_records(data, num_tables) {
+        let Some(sub) = raw_subtable(data, &r) else {
+            continue;
+        };
+        let Some(format) = be16(sub, 0) else {
+            continue;
+        };
+        if !matches!(format, 4 | 12) {
+            continue;
+        }
+        let rank = best_rank(r.platform_id, r.encoding_id, format);
+        if best.as_ref().is_none_or(|(b, _, _)| rank < *b) {
+            best = Some((rank, r, format));
+        }
+    }
+    best.map(|(_, r, f)| (r, f))
+}
+
+/// Decode the best Unicode cmap subtable of raw `cmap` table bytes into
+/// sorted `(codepoint, glyph)` pairs (gid 0 dropped).
+fn decode_best(data: &[u8]) -> Vec<(u32, u32)> {
+    let Some((r, format)) = best_record(data) else {
+        return Vec::new();
+    };
+    let Some(sub) = raw_subtable(data, &r) else {
+        return Vec::new();
+    };
+    let mut m: Vec<(u32, u32)> = Vec::new();
+    match format {
+        4 => format4(sub, &mut m),
+        12 => format12(sub, &mut m),
+        _ => {}
+    }
+    m
+}
+
+struct Seg4 {
+    start: u16,
+    end: u16,
+    delta: u16,
+    range: u16,
+    index: usize,
+}
+
+enum BestKind<'a> {
+    /// A well-formed, sorted, disjoint format 4 subtable.
+    Format4 {
+        sub: &'a [u8],
+        segs: Vec<Seg4>,
+        range_pos: usize,
+        length: usize,
+    },
+    /// A well-formed, sorted, disjoint format 12 subtable: `count` 12-byte
+    /// groups starting at byte 16.
+    Format12 { sub: &'a [u8], count: usize },
+    /// Any other selected subtable: the decoded mapping, binary searched.
+    Decoded(Vec<(u32, u32)>),
+}
+
+/// A borrowed lookup over the best Unicode cmap subtable of `cmap` table bytes
+/// (the [`Cmap::mappings`] selection without its Ruby-parity quirks), used by
+/// `Font::glyph_for` and the text shaper so a lookup does not decode the whole
+/// map on every call.
+pub(crate) struct BestCmap<'a> {
+    kind: Option<BestKind<'a>>,
+}
+
+impl<'a> BestCmap<'a> {
+    pub(crate) fn parse(data: &'a [u8]) -> Self {
+        let Some((r, format)) = best_record(data) else {
+            return Self { kind: None };
+        };
+        let Some(sub) = raw_subtable(data, &r) else {
+            return Self { kind: None };
+        };
+        let kind = match format {
+            12 => {
+                parse_format12_lookup(sub).unwrap_or_else(|| BestKind::Decoded(decode_best(data)))
+            }
+            4 => parse_format4_lookup(sub).unwrap_or_else(|| BestKind::Decoded(decode_best(data))),
+            _ => BestKind::Decoded(Vec::new()),
+        };
+        Self { kind: Some(kind) }
+    }
+
+    /// Glyph id for `cp` (0 = unmapped), matching the decoded mapping of the
+    /// best subtable.
+    pub(crate) fn glyph(&self, cp: u32) -> u32 {
+        match &self.kind {
+            None => 0,
+            Some(BestKind::Format12 { sub, count }) => {
+                // Groups are sorted and disjoint: find the last group whose
+                // startCharCode is <= cp. Only the start code is read during
+                // the search; the end and glyph id once a group is found.
+                let Some(groups) = sub.get(16..16 + count * 12) else {
+                    return 0;
+                };
+                let start_at = |i: usize| -> u32 {
+                    let at = i * 12;
+                    u32::from_be_bytes([groups[at], groups[at + 1], groups[at + 2], groups[at + 3]])
+                };
+                let mut lo = 0usize;
+                let mut hi = *count;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if start_at(mid) <= cp {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let Some(i) = lo.checked_sub(1) else {
+                    return 0;
+                };
+                let at = i * 12;
+                let start = start_at(i);
+                let end = u32::from_be_bytes([
+                    groups[at + 4],
+                    groups[at + 5],
+                    groups[at + 6],
+                    groups[at + 7],
+                ])
+                .min(MAX_CODEPOINT);
+                if cp > end {
+                    return 0;
+                }
+                let gid = u32::from_be_bytes([
+                    groups[at + 8],
+                    groups[at + 9],
+                    groups[at + 10],
+                    groups[at + 11],
+                ]);
+                let gid = (u64::from(gid) + u64::from(cp - start)).min(u64::from(u32::MAX));
+                if gid == 0 { 0 } else { gid as u32 }
+            }
+            Some(BestKind::Format4 {
+                sub,
+                segs,
+                range_pos,
+                length,
+            }) => {
+                if cp > u32::from(u16::MAX) {
+                    return 0;
+                }
+                let code = cp as u16;
+                let i = segs.partition_point(|s| s.end < code);
+                let Some(seg) = segs.get(i) else {
+                    return 0;
+                };
+                if code < seg.start {
+                    return 0;
+                }
+                let glyph = if seg.range == 0 {
+                    code.wrapping_add(seg.delta)
+                } else {
+                    let at = range_pos
+                        + seg.index * 2
+                        + usize::from(seg.range)
+                        + usize::from(code - seg.start) * 2;
+                    if at + 2 > *length {
+                        return 0;
+                    }
+                    match be16(sub, at) {
+                        Some(0) | None => return 0,
+                        Some(g) => g.wrapping_add(seg.delta),
+                    }
+                };
+                u32::from(glyph)
+            }
+            Some(BestKind::Decoded(m)) => m
+                .binary_search_by_key(&cp, |&(c, _)| c)
+                .ok()
+                .map_or(0, |i| m[i].1),
+        }
+    }
+}
+
+/// Parse a format 12 subtable into sorted disjoint groups; `None` (fall back to
+/// the decoded mapping) when the table is malformed, unsorted or overlapping.
+fn parse_format12_lookup(sub: &[u8]) -> Option<BestKind<'_>> {
+    if sub.len() < 16 {
+        return None;
+    }
+    let length = be32(sub, 4)? as usize;
+    if length > sub.len() {
+        return None;
+    }
+    let count = be32(sub, 12)? as usize;
+    // Groups are read while they fit inside the declared length; a hostile
+    // count cannot allocate past the table and the loop is bounded by it.
+    let mut actual = 0usize;
+    let mut off = 16usize;
+    let mut prev_end: Option<u32> = None;
+    for _ in 0..count {
+        if off + 12 > length {
+            break;
+        }
+        let start = be32(sub, off)?;
+        let end = be32(sub, off + 4)?.min(MAX_CODEPOINT);
+        if start > end {
+            return None;
+        }
+        if prev_end.is_some_and(|p| start <= p) {
+            return None;
+        }
+        prev_end = Some(end);
+        actual += 1;
+        off += 12;
+    }
+    Some(BestKind::Format12 { sub, count: actual })
+}
+
+/// Parse a format 4 subtable into sorted disjoint segments; `None` (fall back
+/// to the decoded mapping) when the table is malformed, unsorted or overlapping.
+fn parse_format4_lookup(sub: &[u8]) -> Option<BestKind<'_>> {
+    if sub.len() < 14 {
+        return None;
+    }
+    let length = usize::from(be16(sub, 2)?);
+    if length > sub.len() {
+        return None;
+    }
+    let seg_count = usize::from(be16(sub, 6)?) / 2;
+    let read_count = |start: usize| -> usize {
+        (0..seg_count)
+            .map(|i| start + i * 2)
+            .take_while(|o| o + 2 <= length)
+            .count()
+    };
+    let n_ends = read_count(14);
+    let starts_at = 14 + seg_count * 2 + 2;
+    let deltas_at = 14 + seg_count * 4 + 2;
+    let range_pos = 14 + seg_count * 6 + 2;
+    let n_starts = read_count(starts_at);
+    let n_deltas = read_count(deltas_at);
+    let n_ranges = read_count(range_pos);
+    let usable = n_ends.min(n_starts).min(n_deltas).min(n_ranges);
+    let mut segs = Vec::with_capacity(usable);
+    let mut prev_end: Option<u16> = None;
+    for i in 0..usable {
+        let start = be16(sub, starts_at + i * 2)?;
+        let end = be16(sub, 14 + i * 2)?;
+        let delta = be16(sub, deltas_at + i * 2)?;
+        let range = be16(sub, range_pos + i * 2)?;
+        if start == 0xFFFF || start > end {
+            continue;
+        }
+        if prev_end.is_some_and(|p| start <= p) {
+            return None;
+        }
+        prev_end = Some(end);
+        segs.push(Seg4 {
+            start,
+            end,
+            delta,
+            range,
+            index: i,
+        });
+    }
+    Some(BestKind::Format4 {
+        sub,
+        segs,
+        range_pos,
+        length,
+    })
+}
+
+/// Sorted inclusive codepoint ranges of sorted `(codepoint, glyph)` pairs,
+/// merging adjacent codepoints.
+fn ranges_of(m: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &(cp, _) in m {
+        match out.last_mut() {
+            Some(last) if last.1.checked_add(1) == Some(cp) => last.1 = cp,
+            _ => out.push((cp, cp)),
+        }
+    }
+    out
+}
+
+/// The best Unicode cmap mapping of raw `cmap` table bytes (format 12 over
+/// format 4), sorted `(codepoint, glyph)` pairs.
+pub(crate) fn best_mappings_of(data: &[u8]) -> Vec<(u32, u32)> {
+    decode_best(data)
+}
+
+/// Sorted inclusive coverage ranges of raw `cmap` table bytes through the best
+/// Unicode cmap.
+pub(crate) fn coverage_ranges_of(data: &[u8]) -> Vec<(u32, u32)> {
+    ranges_of(&decode_best(data))
+}
+
 impl Cmap {
     pub(crate) fn parse(raw: &[u8]) -> Result<Self, Error> {
         if raw.is_empty() {
@@ -264,27 +619,12 @@ impl Cmap {
 
     /// Encoding records, stopping at the first one that does not fit.
     fn records(&self) -> Vec<Record> {
-        let mut out = Vec::new();
-        let mut off = 4;
-        for _ in 0..self.num_tables {
-            if off + 8 > self.data.len() {
-                break;
-            }
-            let d = &self.data[off..off + 8];
-            out.push(Record {
-                platform_id: u16::from_be_bytes([d[0], d[1]]),
-                encoding_id: u16::from_be_bytes([d[2], d[3]]),
-                offset: u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
-            });
-            off += 8;
-        }
-        out
+        read_records(&self.data, self.num_tables)
     }
 
     /// The record's subtable bytes, `None` when the offset is past the table.
     fn subtable(&self, r: &Record) -> Option<&[u8]> {
-        let off = r.offset as usize;
-        (off < self.data.len()).then(|| &self.data[off..])
+        raw_subtable(&self.data, r)
     }
 
     /// Every encoding record's decoded mapping, in record order, for the
@@ -352,6 +692,20 @@ impl Cmap {
             _ => {}
         }
         m
+    }
+
+    /// `(codepoint, glyph)` pairs of the best Unicode cmap subtable: a format
+    /// 12 `(3,10)` / `(0,4)` subtable wins over a format 4 `(3,1)` one (the
+    /// fontTools/skrifa selection), unlike [`Cmap::mappings`] which reproduces
+    /// the Ruby reference's `(3,10) -> (3,1) -> platform 0` order. Sorted by
+    /// codepoint, gid 0 dropped.
+    pub fn best_mappings(&self) -> Vec<(u32, u32)> {
+        decode_best(&self.data)
+    }
+
+    /// Distinct codepoints of the best Unicode cmap subtable.
+    pub fn best_codepoints(&self) -> Vec<u32> {
+        self.best_mappings().into_iter().map(|(c, _)| c).collect()
     }
 }
 
@@ -691,6 +1045,105 @@ mod tests {
             Cmap::parse(&raw).unwrap().mappings(),
             vec![(0x41, 0x42), (0x42, 0x43), (0x43, 0x44)]
         );
+    }
+
+    /// `cmap` table with explicit `(platform, encoding, subtable)` records.
+    fn cmap_with(records: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut raw = vec![0, 0];
+        raw.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut off = 4 + 8 * records.len();
+        let mut body = Vec::new();
+        for (platform, encoding, sub) in records {
+            raw.extend_from_slice(&platform.to_be_bytes());
+            raw.extend_from_slice(&encoding.to_be_bytes());
+            raw.extend_from_slice(&(off as u32).to_be_bytes());
+            off += sub.len();
+            body.extend_from_slice(sub);
+        }
+        raw.extend_from_slice(&body);
+        raw
+    }
+
+    /// A format 12 subtable with one group per `(start, end, gid)`.
+    fn format12_sub(groups: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut sub = vec![0, 12, 0, 0];
+        let len = 16 + 12 * groups.len() as u32;
+        sub.extend_from_slice(&len.to_be_bytes());
+        sub.extend_from_slice(&0u32.to_be_bytes());
+        sub.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for &(start, end, gid) in groups {
+            sub.extend_from_slice(&start.to_be_bytes());
+            sub.extend_from_slice(&end.to_be_bytes());
+            sub.extend_from_slice(&gid.to_be_bytes());
+        }
+        sub
+    }
+
+    #[test]
+    fn best_mappings_prefers_format_12_over_format_4() {
+        let f4 = format4_cmap(&[(0x41, 0x43, 1)], None);
+        let f4_sub = f4[12..].to_vec();
+        // (3,1) format 4 maps A..C to 0x42..; (0,4) format 12 maps A to 5 and
+        // a supplementary codepoint to 41317.
+        let raw = cmap_with(&[
+            (3, 1, f4_sub.clone()),
+            (
+                0,
+                4,
+                format12_sub(&[(0x41, 0x41, 5), (0x20021, 0x20021, 41317)]),
+            ),
+        ]);
+        let cmap = Cmap::parse(&raw).unwrap();
+        // Ruby-parity selection is unchanged: (3,1) format 4 wins.
+        assert_eq!(
+            cmap.mappings(),
+            vec![(0x41, 0x42), (0x42, 0x43), (0x43, 0x44)]
+        );
+        // Best Unicode cmap: format 12 (0,4) beats format 4 (3,1).
+        assert_eq!(cmap.best_mappings(), vec![(0x41, 5), (0x20021, 41317)]);
+        let best = BestCmap::parse(&raw);
+        assert_eq!(best.glyph(0x41), 5);
+        assert_eq!(best.glyph(0x20021), 41317);
+        assert_eq!(best.glyph(0x42), 0);
+        assert_eq!(best.glyph(0x10FFFF), 0);
+
+        // A (3,10) format 12 subtable beats (0,4) format 12.
+        let raw = cmap_with(&[
+            (0, 4, format12_sub(&[(0x41, 0x41, 5)])),
+            (3, 10, format12_sub(&[(0x41, 0x41, 9)])),
+            (3, 1, f4_sub),
+        ]);
+        let cmap = Cmap::parse(&raw).unwrap();
+        assert_eq!(cmap.best_mappings(), vec![(0x41, 9)]);
+        assert_eq!(BestCmap::parse(&raw).glyph(0x41), 9);
+    }
+
+    #[test]
+    fn best_cmap_falls_back_to_decoded_overlapping_tables() {
+        // Overlapping format 12 groups: later group wins. The fast lookup
+        // refuses the unsorted/overlapping table and binary searches the
+        // decoded mapping instead.
+        let raw = cmap_with(&[(3, 10, format12_sub(&[(0x41, 0x45, 10), (0x43, 0x47, 20)]))]);
+        let cmap = Cmap::parse(&raw).unwrap();
+        let want = cmap.best_mappings();
+        assert_eq!(want.len(), 7);
+        let best = BestCmap::parse(&raw);
+        for cp in 0x40..=0x48 {
+            let decoded = want.iter().find(|&&(c, _)| c == cp).map_or(0, |&(_, g)| g);
+            assert_eq!(best.glyph(cp), decoded, "U+{cp:04X}");
+        }
+
+        // Overlapping format 4 segments (last wins) also take the fallback.
+        let f4 = format4_cmap(&[(0, 0xFFFE, 1), (0x41, 0x43, 2)], None);
+        let best = BestCmap::parse(&f4);
+        let mappings = Cmap::parse(&f4).unwrap().best_mappings();
+        for cp in [0u32, 0x40, 0x41, 0x42, 0x43, 0x44, 0xFFFD] {
+            let decoded = mappings
+                .iter()
+                .find(|&&(c, _)| c == cp)
+                .map_or(0, |&(_, g)| g);
+            assert_eq!(best.glyph(cp), decoded, "U+{cp:04X}");
+        }
     }
 
     /// flip_cmap: a subtable declaring more bytes than the cmap holds is dropped, as

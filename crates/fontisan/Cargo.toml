@@ -54,6 +54,10 @@ name = "abi"
 harness = false
 required-features = ["ffi"]
 
+[[bench]]
+name = "shape"
+harness = false
+
 [[test]]
 name = "ffi_abi"
 required-features = ["ffi"]
